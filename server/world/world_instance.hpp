@@ -577,7 +577,7 @@ class WorldInstance {
   void remove_orphans();
   void update_petals(double dt, const TickTasks& tasks);
   void update_mobs(double dt, const TickTasks& tasks);
-  void update_projectiles(double dt);
+  void update_projectiles(double dt, const TickTasks& tasks);
   void update_statuses(double dt, const TickTasks& tasks);
   // Placement and targeting share a lazy broad phase across ticks. Spawns,
   // erasures and tracked movement maintain it even outside an EntityQuery.
@@ -634,8 +634,11 @@ class WorldInstance {
                                     core::Vec2 position, double radius, core::Vec2 velocity,
                                     double lifetime, core::LifeId owner_life,
                                     core::AccountId owner);
+  struct DerivedStats;
+  [[nodiscard]] DerivedStats derive_player_stats(core::LifeId life) const;
+  void apply_player_stats(core::LifeId life, const DerivedStats& derived);
   void recompute_player_stats(core::LifeId life);
-  void update_mana(double dt);
+  void update_mana(double dt, const TickTasks& tasks);
   [[nodiscard]] Petal mimic_target(Petal preceding, Rarity rarity) const;
   void resolve_mimics(core::LifeId life, bool swapped = false);
   [[nodiscard]] double mana_cost(const PetalSlot& slot) const;
@@ -665,7 +668,7 @@ class WorldInstance {
   void apply_petal_on_hit(core::LifeId life);
   void explode_petal(core::EntityId entity, EntityProfile& petal, core::Vec2 position);
   EntityProfile& health_owner(EntityProfile& part);
-  void update_ground_petals(double dt);
+  void update_ground_petals(double dt, const TickTasks& tasks);
   void refresh_web_slow(const TickTasks& tasks);
   [[nodiscard]] const MobBehavior& behavior(Mob kind) const;
   [[nodiscard]] const PetalBehavior& petal_behavior(Petal kind) const;

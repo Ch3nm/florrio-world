@@ -1,5 +1,6 @@
 #include "world/world_instance.hpp"
 
+#include "world/combat/candidates.hpp"
 #include "world/combat_math.hpp"
 #include "world/interactions.hpp"
 
@@ -36,41 +37,43 @@ double web_slow_factor(Rarity web, Rarity target, bool electric, bool hostile) {
 }
 
 }  // namespace
-void WorldInstance::update_projectiles(double dt) {
+void WorldInstance::update_projectiles(double dt, const TickTasks& tasks) {
   const InteractionRules interactions(*this);
-  EntityQuery targets(*this);
-  std::vector<std::size_t> nearby;
-  std::map<core::LifeId, std::uint32_t> antennae;
-  bool antennae_ready{};
-  std::vector<core::EntityId> expired;
-  std::vector<core::EntityId> landed_webs;
-  for (auto& [entity, value] : profiles_) {
-    auto* body = store_.find(entity);
-    if (value.web_flight && body && body->alive) {
-      EntityQuery::Track track{targets, entity};
-      const double decay = std::pow(limits::spring_damping_per_ms, dt * 1000);
-      const auto next_velocity = value.velocity * decay;
+  const auto& targets = live_index();
+  enum class End { pending, flying, expired, orphan, landed };
+  struct Flight {
+    sim::Body* live;
+    sim::Body next;
+    End end{End::pending};
+  };
+  struct Block {
+    std::vector<Flight> flights;
+    std::vector<std::size_t> nearby;
+  };
+  const double damping = std::pow(limits::spring_damping_per_ms, dt * 1000);
+  const double damped_travel = limits::spring_integral_ms / 1000.0 * (1 - damping);
+  const auto advance = [&](Flight& flight, EntityProfile& value, std::vector<std::size_t>& nearby) {
+    flight.end = End::flying;
+    auto* body = &flight.next;
+    if (value.web_flight) {
+      const auto next_velocity = value.velocity * damping;
       // LOCAL-FIT: the recording brackets a near-10 terminal speed, but one
       // flight survives an extra tick; its exact landing phase is unresolved.
       if (next_velocity.length() <= petal_behavior(value.petal).param("settleSpeed", 10)) {
         // The ground descriptor uses the previous flying-petal position.
-        landed_webs.push_back(entity);
+        flight.end = End::landed;
       } else {
         value.previous_position = body->position;
-        body->position += value.velocity * (limits::spring_integral_ms / 1000.0 * (1 - decay));
+        body->position += value.velocity * damped_travel;
         value.velocity = next_velocity;
       }
-      continue;
+      return;
     }
-    if (value.kind != EntityKind::projectile || !body || !body->alive) {
-      continue;
-    }
-    EntityQuery::Track track{targets, entity};
     if (value.projectile_attached) {
       const auto* source = store_.find(value.projectile_source);
       if (!source || !source->alive) {
-        expired.push_back(entity);
-        continue;
+        flight.end = End::orphan;
+        return;
       }
       if (const auto* owner = profile(value.projectile_source);
           owner && (owner->mob == Mob::hornet || owner->mob == Mob::wasp)) {
@@ -87,10 +90,7 @@ void WorldInstance::update_projectiles(double dt) {
       body->facing = value.native_projectile_type == 9
                          ? core::rotate(value.projectile_heading, angle)
                          : core::normalized_or(body->position - source->position, {1, 0}, 1e-9);
-      continue;  // The finite attached seeds start their TTL only on release.
-    }
-    if (!value.owner_life.valid() && !value.hostile) {
-      continue;  // display fixture
+      return;  // The finite attached seeds start their TTL only on release.
     }
     const bool carrot_flight = value.petal == Petal::carrot && value.owner_life.valid();
     const bool missile_flight = (value.petal == Petal::missile || carrot_flight) &&
@@ -116,19 +116,12 @@ void WorldInstance::update_projectiles(double dt) {
     }
     auto thrust_heading = core::normalized_or(value.velocity, body->facing, 1e-9);
     if (value.petal == Petal::mecha_missile && value.owner_life.valid()) {
-      if (!antennae_ready) {
-        for (const auto& slot : petal_slots_) {
-          if (slot.loadout_slot >= active_loadout_slots || slot.kind != Petal::mecha_antennae ||
-              !petal_enabled(slot) || petals_disabled(slot.owner_life, slot.kind)) {
-            continue;
-          }
-          auto& rarity = antennae[slot.owner_life];
-          rarity = std::max(rarity, client_rarity(slot.rarity));
-        }
-        antennae_ready = true;
-      }
-      const auto found = antennae.find(value.owner_life);
-      value.homing = found != antennae.end() && found->second >= client_rarity(value.rarity);
+      value.homing = std::ranges::any_of(petal_indices(value.owner_life), [&](auto index) {
+        const auto& antenna = petal_slots_[index];
+        return antenna.loadout_slot < active_loadout_slots && antenna.kind == Petal::mecha_antennae &&
+               client_rarity(antenna.rarity) >= client_rarity(value.rarity) &&
+               petal_enabled(antenna) && !petals_disabled(antenna.owner_life, antenna.kind);
+      });
     }
     if (value.native_projectile_type == 11 && value.homing) {
       // The sideways launch can put the missile well outside its own search
@@ -155,13 +148,13 @@ void WorldInstance::update_projectiles(double dt) {
       double best_distance = std::numeric_limits<double>::max();
       const auto search_homing = [&](core::Vec2 query_center) {
         targets.query(core::aabb_around(query_center, search_range), nearby);
-        for (const auto slot : nearby) {
-          const auto* other = store_.find_slot(slot);
+        for (const auto candidate : nearby) {
+          const auto* other = store_.find_slot(candidate);
           if (!other) {
             continue;
           }
           const auto* other_profile = profile(other->id);
-          if (!other_profile || other->id == entity || !other->alive || other_profile->health <= 0 ||
+          if (!other_profile || other->id == body->id || !other->alive || other_profile->health <= 0 ||
               mob_underground(other->id)) {
             continue;
           }
@@ -224,18 +217,14 @@ void WorldInstance::update_projectiles(double dt) {
       const auto drive = heading * value.projectile_cruise_speed;
       body->facing = core::normalized_or(drive + value.petal_projectile_inertia,
                                          value.projectile_heading, 1e-9);
-      const double decay = std::pow(limits::spring_damping_per_ms, dt * 1000);
-      body->position += drive * dt +
-                        value.petal_projectile_inertia *
-                            (limits::spring_integral_ms / 1000.0 * (1 - decay));
-      value.petal_projectile_inertia = value.petal_projectile_inertia * decay;
+      body->position += drive * dt + value.petal_projectile_inertia * damped_travel;
+      value.petal_projectile_inertia = value.petal_projectile_inertia * damping;
       value.velocity = drive + value.petal_projectile_inertia;
     } else if (missile_flight) {
-      const double decay = std::pow(limits::spring_damping_per_ms, dt * 1000);
       const auto displacement =
           value.projectile_heading * (value.projectile_cruise_speed * dt) +
-          value.petal_projectile_inertia * (limits::spring_integral_ms / 1000.0 * (1 - decay));
-      value.petal_projectile_inertia = value.petal_projectile_inertia * decay;
+          value.petal_projectile_inertia * damped_travel;
+      value.petal_projectile_inertia = value.petal_projectile_inertia * damping;
       if (carrot_flight) {
         // Wiki: Carrot redirects shortly before wall contact; fall back to
         // tighter clearance when launched right beside a wall.
@@ -259,13 +248,11 @@ void WorldInstance::update_projectiles(double dt) {
           value.projectile_heading * value.projectile_cruise_speed + value.petal_projectile_inertia;
       body->facing = value.projectile_heading;
     } else if (mecha_flight) {
-      const double decay = std::pow(limits::spring_damping_per_ms, dt * 1000);
       if (!launch_step) {
         value.velocity += thrust_heading * (value.petal_projectile_acceleration * dt);
       }
-      body->position +=
-          value.velocity * (limits::spring_integral_ms / 1000.0 * (1 - decay));
-      value.velocity = value.velocity * decay;
+      body->position += value.velocity * damped_travel;
+      value.velocity = value.velocity * damping;
       if (!launch_step) {
         body->facing = core::normalized_or(value.velocity, body->facing, 1e-9);
       }
@@ -274,36 +261,69 @@ void WorldInstance::update_projectiles(double dt) {
       const double speed = value.velocity.length();
       const auto heading = core::normalized_or(value.velocity, body->facing, 1e-9);
       const double cruise = value.projectile_cruise_speed;
-      const double decay =
-          native_launch_clock ? std::pow(limits::spring_damping_per_ms, dt * 1000)
-                              : std::exp(-response * dt);
+      const double decay = native_launch_clock ? damping : std::exp(-response * dt);
       // Garden-3 Hornet and Jungle-2 Mantis independently resolve the native
       // .992/ms retention and 125ms kernel for their 1400-unit launch boost.
-      const double travel = native_launch_clock
-                                ? limits::spring_integral_ms / 1000.0 * (1 - decay)
-                                : (1 - decay) / response;
+      const double travel = native_launch_clock ? damped_travel : (1 - decay) / response;
       body->position += heading * (cruise * dt + (speed - cruise) * travel);
       value.velocity = heading * (cruise + (speed - cruise) * decay);
     } else if (value.native_projectile_type == 8) {
       // Ocean-3 Pearls start stationary and retain collision impulses under
       // the same 125 ms, .992/ms damping kernel as flowers and mobs.
-      const double decay = std::pow(limits::spring_damping_per_ms, dt * 1000);
-      body->position +=
-          value.velocity * (limits::spring_integral_ms / 1000.0 * (1 - decay));
-      value.velocity = value.velocity * decay;
+      body->position += value.velocity * damped_travel;
+      value.velocity = value.velocity * damping;
     } else {
       body->position += value.velocity * dt;
     }
     if (value.lifetime <= (missile_flight || mecha_flight ? 1e-9 : 0)) {
-      record(event::ProjectileExpired{}, entity, body->life, body->position);
-      expired.push_back(entity);
+      flight.end = End::expired;
+    }
+  };
+  const auto moving = [&](core::EntityId id) {
+    const auto* source = profile(id);
+    return source && (source->kind == EntityKind::projectile || source->web_flight);
+  };
+  const auto needs_live_positions = [&](const EntityProfile& value) {
+    if (value.web_flight) return false;
+    if (value.projectile_attached) return moving(value.projectile_source);
+    if (!value.homing && value.petal != Petal::mecha_missile) return false;
+    if (value.native_projectile_type == 11) return moving(value.attraction_target);
+    // Wild and PvP seekers can lock onto earlier shots and flying webs.
+    // Ordinary player guidance only targets mobs, stationary in this pass.
+    return !value.owner.valid() ||
+           interactions.attacks_player_side(InteractionRules::Source::projectile, value);
+  };
+  auto blocks = tasks.collect<Block>(profiles_.slot_count(), 256,
+                                     [&](std::size_t slot, Block& block) {
+    auto* entry = profiles_.find_slot(slot);
+    if (!entry) return;
+    auto& [entity, value] = *entry;
+    if (!value.web_flight && value.kind != EntityKind::projectile) return;
+    if (!value.web_flight && !value.projectile_attached && !value.owner_life.valid() &&
+        !value.hostile) return;  // Display fixture.
+    auto* live = store_.find(entity);
+    if (!live || !live->alive) return;
+    auto& flight = block.flights.emplace_back(Flight{live, *live});
+    if (!needs_live_positions(value)) advance(flight, value, block.nearby);
+  });
+  auto flights = blocks | std::views::transform(&Block::flights) | std::views::join;
+  std::vector<std::size_t> nearby;
+  for (auto& flight : flights) {
+    const auto& body = flight.next;
+    if (flight.end == End::pending) advance(flight, profiles_.at(body.id), nearby);
+    if (flight.end == End::flying || flight.end == End::expired) {
+      *flight.live = body;
+      refresh_entity_query(body.id);
+    }
+    if (flight.end == End::expired) {
+      record(event::ProjectileExpired{}, body.id, body.life, body.position);
     }
   }
-  for (const auto entity : expired) {
-    erase_entity(entity);
+  for (const auto& flight : flights) {
+    if (flight.end == End::expired || flight.end == End::orphan) erase_entity(flight.next.id);
   }
-  for (const auto entity : landed_webs) {
-    break_petal(entity, PetalBreakCause::web_landed);
+  for (const auto& flight : flights) {
+    if (flight.end == End::landed) break_petal(flight.next.id, PetalBreakCause::web_landed);
   }
 }
 
@@ -610,12 +630,18 @@ void WorldInstance::refresh_web_slow(const TickTasks& tasks) {
   }
 }
 
-void WorldInstance::update_ground_petals(double dt) {
+void WorldInstance::update_ground_petals(double dt, const TickTasks& tasks) {
   const InteractionRules interactions(*this);
+  struct Source {
+    const sim::Body* body;
+    const EntityProfile* value;
+    double radius;
+    bool electric;
+  };
+  std::vector<Source> sources;
   std::vector<core::EntityId> expired;
-  std::vector<std::size_t> candidates;
   std::map<std::tuple<core::EntityId, core::LifeId, core::EntityId>, DamageEvent> electric_damage;
-  for (auto& [entity, value] : profiles_) {
+  for (const auto& [entity, value] : profiles_) {
     if (value.kind != EntityKind::petal || value.orbit) {
       continue;
     }
@@ -638,9 +664,14 @@ void WorldInstance::update_ground_petals(double dt) {
     if (ability == PetalAbility::web && (value.petal != Petal::electric_web || value.damage <= 0)) {
       continue;
     }
-    const double radius = std::max(value.effect_radius, value.radius);
+    sources.push_back({body, &value, std::max(value.effect_radius, value.radius),
+                       ability == PetalAbility::web});
+  }
+  const auto detect = [&](const Source& source, auto& hits) {
+    const auto& [body, value, radius, electric] = source;
+    const auto start = hits.size();
     const auto apply_effect = [&](const sim::Body& other) {
-      if (other.id == entity || !other.alive) {
+      if (other.id == body->id || !other.alive) {
         return;
       }
       auto* part = profile(other.id);
@@ -648,7 +679,7 @@ void WorldInstance::update_ground_petals(double dt) {
         return;
       }
       const auto* target = &health_owner(*part);
-      if (!interactions.can_target(AttackSource::effect(value), *target, Attack::ground)) {
+      if (!interactions.can_target(AttackSource::effect(*value), *target, Attack::ground)) {
         return;
       }
       if (target->kind == EntityKind::mob) {
@@ -660,40 +691,54 @@ void WorldInstance::update_ground_petals(double dt) {
           return;
         }
       }
+      hits.push_back(other.id.slot);
+    };
+    const auto area = core::aabb_around(body->position, radius);
+    if (area.valid() && area.intersects(map_->bounds())) {
+      snapshot_grid_.for_each(area, [&](std::uint32_t candidate) {
+        const auto* entry = profiles_.find_slot(candidate);
+        if (!entry || !InteractionRules::in_contact_index(entry->second, true)) return;
+        if (const auto* other = store_.find_slot(candidate)) {
+          apply_effect(*other);
+        }
+      });
+      std::sort(hits.begin() + static_cast<std::ptrdiff_t>(start), hits.end());
+    } else {
+      store_.for_each(apply_effect);
+    }
+  };
+  // Bound temporary hit lists even for a field of overlapping webs. No slot
+  // is retired until all windows have queued their damage.
+  constexpr std::size_t slot_budget = 1024 * 1024;
+  const auto window = std::max<std::size_t>(1, slot_budget / (store_.size() + 1));
+  for (std::size_t begin = 0; begin < sources.size(); begin += window) {
+    const auto count = std::min(window, sources.size() - begin);
+    const ContactCandidates<16> hits(tasks, count, [&](std::size_t i, auto& pool) {
+      detect(sources[begin + i], pool);
+    });
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto& source = sources[begin + i];
+      const auto& value = *source.value;
       DamageEvent event;
-      event.target = other.id;
-      event.attacker = entity;
+      event.attacker = source.body->id;
       event.owner = value.owner;
       event.attacker_life = value.owner_life;
       event.amount = -value.damage * dt;
       event.interval_seconds = dt;
-      if (ability == PetalAbility::web) {
-        event.kind = DamageKind::lightning;
-        event.cause = DamageCause::electric_web;
-        const auto key = std::tuple{other.id, value.owner_life,
-                                    value.owner_life.valid() ? core::EntityId{} : entity};
+      event.kind = source.electric ? DamageKind::lightning : DamageKind::poison;
+      event.cause = source.electric ? DamageCause::electric_web
+                                   : value.hostile ? DamageCause::mob_pollen : DamageCause::pollen_poison;
+      for (const auto slot : hits[i]) {
+        event.target = store_.find_slot(slot)->id;
+        if (!source.electric) {
+          apply_damage(event);
+          continue;
+        }
+        const auto key = std::tuple{event.target, value.owner_life,
+                                    value.owner_life.valid() ? core::EntityId{} : event.attacker};
         auto [entry, inserted] = electric_damage.try_emplace(key, event);
-        if (!inserted && event.amount < entry->second.amount) {
-          entry->second = event;
-        }
-      } else {
-        event.kind = DamageKind::poison;
-        event.cause = value.hostile ? DamageCause::mob_pollen : DamageCause::pollen_poison;
-        apply_damage(event);
+        if (!inserted && event.amount < entry->second.amount) entry->second = event;
       }
-    };
-    const auto area = core::aabb_around(body->position, radius);
-    if (area.valid() && area.intersects(map_->bounds())) {
-      snapshot_grid_.query(area, candidates);
-      for (const auto candidate : candidates) {
-        const auto* entry = profiles_.find_slot(candidate);
-        if (!entry || !InteractionRules::in_contact_index(entry->second, true)) continue;
-        if (const auto* other = store_.find_slot(candidate)) {
-          apply_effect(*other);
-        }
-      }
-    } else {
-      store_.for_each(apply_effect);
     }
   }
   for (const auto& [key, event] : electric_damage) {

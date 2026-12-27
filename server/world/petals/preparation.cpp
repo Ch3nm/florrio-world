@@ -105,13 +105,15 @@ void WorldInstance::prepare_petals(PetalPass& pass, double dt, const TickTasks& 
   tasks.for_each(petal_slots_.size(), 64, [&](std::size_t i) {
     enabled[i] = petal_enabled(petal_slots_[i]);
   });
-  // Mob positions do not advance until after this ability pass. Index them
-  // once so ordinary petal attraction never scans all world entities per petal.
+  // Attraction and missile aim share stationary bodies. Missiles also
+  // target structures excluded by the narrower attraction rule.
   if (!petal_slots_.empty()) {
     snapshot_grid_.clear();
     for (const auto& [id, candidate] : profiles_) {
-      if (!pass.interactions.can_target(AttackSource::any_player(), candidate,
-                                        InteractionRules::Attack::attraction)) {
+      if ((candidate.kind != EntityKind::player && candidate.kind != EntityKind::mob) ||
+          candidate.health <= 0 ||
+          !pass.interactions.can_target(AttackSource::any_player(), candidate,
+                                        InteractionRules::Attack::direct)) {
         continue;
       }
       if (mob_underground(id)) {

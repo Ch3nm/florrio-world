@@ -10,7 +10,7 @@ namespace florr::world {
 
 // Each block appends to its own pool. Reading the slices in source order
 // preserves the original contact order regardless of which worker ran first.
-template <std::size_t BlockSize>
+template <std::size_t BlockSize, typename Candidate = std::size_t>
 class ContactCandidates {
  public:
   template <typename Collect>
@@ -27,7 +27,7 @@ class ContactCandidates {
     });
   }
 
-  std::span<const std::size_t> operator[](std::size_t i) const {
+  std::span<const Candidate> operator[](std::size_t i) const {
     const auto& block = blocks_[i / BlockSize];
     const auto row = i % BlockSize;
     const auto begin = block.offsets[row];
@@ -36,7 +36,7 @@ class ContactCandidates {
 
  private:
   struct Block {
-    std::vector<std::size_t> slots;
+    std::vector<Candidate> slots;
     std::array<std::size_t, BlockSize + 1> offsets{};
   };
   std::vector<Block> blocks_;

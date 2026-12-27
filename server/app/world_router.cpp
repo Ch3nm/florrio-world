@@ -54,8 +54,7 @@ class WorldRouter::Workers {
     for (const auto& [name, instance] : worlds) {
       instance->map().prepare_navigation();
       const auto entities = std::as_const(*instance).bodies().size();
-      concurrency =
-          std::max(concurrency, 1 + entities / limits::entities_per_worker_helper);
+      concurrency += entities / limits::entities_per_worker_helper;
       auto job = std::make_unique<Job>();
       job->instance = instance;
       job->timing = &timings[timing_group(name)];
@@ -126,19 +125,20 @@ class WorldRouter::Workers {
   }
   void parallel(std::size_t count, const world::TickTasks::Block& visit) {
     std::unique_lock lock(mutex_);
-    const auto idle = threads_.size() > remaining_ ? threads_.size() - remaining_ : 0;
-    if (count < 4 || threads_.size() < 2 || (!idle && count < 16)) {
+    if (count < 2 || threads_.size() < 2) {
       lock.unlock();
       for (std::size_t i = 0; i < count; ++i) visit(i);
       return;
     }
-    // Keep the batch available while this map drains it. Once queued maps
-    // finish, their workers can join the remaining large batches instead of
-    // leaving the slowest map to finish alone at the barrier.
-    Batch batch(visit, count, std::min(count / 2 - 1, threads_.size() - 1));
+    // Publish even when all lanes are busy: a worker finishing another map
+    // can join mid-batch. Count actual sleepers, not unfinished jobs (which
+    // include projections run by the owner and exclude active helpers).
+    const auto helpers = std::min(std::max<std::size_t>(1, (count - 1) / 2), threads_.size() - 1);
+    Batch batch(visit, count, helpers);
     batches_.push_back(&batch);
+    const auto wake = std::min(sleeping_, helpers);
     lock.unlock();
-    for (std::size_t i = 0; i < std::min(idle, batch.helper_limit); ++i) work_ready_.notify_one();
+    for (std::size_t i = 0; i < wake; ++i) work_ready_.notify_one();
     drain(batch);
     lock.lock();
     std::erase(batches_, &batch);
@@ -173,15 +173,17 @@ class WorldRouter::Workers {
   };
   void run(const std::vector<std::unique_ptr<Job>>& jobs, bool assist,
            const world::WorldInstance::CallbackDispatcher& dispatch) {
+    const std::size_t first = assist && !jobs.empty() ? 1 : 0;
+    std::size_t wake;
     {
       std::lock_guard lock(mutex_);
-      for (std::size_t i = assist ? 1 : 0; i < jobs.size(); ++i) queue_.push_back(jobs[i].get());
-      remaining_ += jobs.size();
+      for (std::size_t i = first; i < jobs.size(); ++i) queue_.push_back(jobs[i].get());
+      wake = std::min(sleeping_, jobs.size() - first);
     }
-    work_ready_.notify_all();
+    for (std::size_t i = 0; i < wake; ++i) work_ready_.notify_one();
     // The assisting owner takes the first projection job. In particular the
     // session's SQLite connection stays on its owner while grids are prepared.
-    if (assist && !jobs.empty()) execute(*jobs.front());
+    if (first) execute(*jobs.front());
     // Each batch retains ownership of its own jobs and drains effects in map
     // order. Another publication may submit jobs while this batch is waiting.
     for (const auto& job : jobs) {
@@ -244,18 +246,19 @@ class WorldRouter::Workers {
     job.elapsed = elapsed;
     job.error = error;
     job.done = true;
-    --remaining_;
     state_changed_.notify_all();
   }
   void work() {
     for (;;) {
       std::unique_lock lock(mutex_);
       Batch* batch{};
+      ++sleeping_;
       work_ready_.wait(lock, [&] {
         if (stopping_ || !queue_.empty()) return true;
         batch = available_batch();
         return batch != nullptr;
       });
+      --sleeping_;
       if (stopping_) return;
       if (batch) {
         ++batch->helpers;
@@ -278,7 +281,7 @@ class WorldRouter::Workers {
   std::vector<Batch*> batches_;
   std::condition_variable work_ready_, state_changed_;
   std::deque<Job*> queue_;
-  std::size_t remaining_{};
+  std::size_t sleeping_{};
   bool stopping_{};
   std::vector<std::jthread> threads_;
 };

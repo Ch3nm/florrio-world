@@ -14,6 +14,26 @@ namespace {
 // durations. Retain a six-second sight grace and 15s cumulative Honey exposure.
 constexpr double local_honey_immunity_exposure_seconds = 15.0;
 constexpr double fallback_aggro_radius = 550;
+
+double aggro_radius(const EntityProfile& mob, const MobBehavior& value) {
+  static constexpr std::array<MobParameters::Key, rarity_count> rarity_keys{
+      "aggroRadiusRarity0", "aggroRadiusRarity1", "aggroRadiusRarity2", "aggroRadiusRarity3",
+      "aggroRadiusRarity4", "aggroRadiusRarity5", "aggroRadiusRarity6", "aggroRadiusRarity7",
+      "aggroRadiusRarity8", "aggroRadiusRarity9"};
+  const double fallback = mob.aggro_radius > 0 ? mob.aggro_radius : fallback_aggro_radius;
+  double radius = value.mechanic("aggroRadius", fallback);
+  radius += mob.radius * value.mechanic("aggroRadiusPerRadius", 0);
+  radius *= value.mechanic("aggroRadiusScale", 1.0);
+  radius *= std::pow(value.mechanic("aggroRadiusRarityScale", 1.0), client_rarity(mob.rarity));
+  return value.mechanic(rarity_keys.at(client_rarity(mob.rarity)), radius);
+}
+
+bool seeks_target(const EntityProfile& mob, const MobBehavior& value, const MobBrain& brain) {
+  return value.aggro == MobAggro::aggressive || brain.aggro ||
+         (value.mechanics.contains("sightAggroMinRarity") &&
+          client_rarity(mob.rarity) >= value.mechanic("sightAggroMinRarity")) ||
+         (value.aggro == MobAggro::passive && brain.provoked);
+}
 }  // namespace
 
 bool WorldInstance::aggro_protected(const EntityProfile& target) const {
@@ -121,6 +141,81 @@ void WorldInstance::collect_mob_targets(MobTargets& candidates) {
   }
 }
 
+bool WorldInstance::MobTargets::visible(const sim::Body& body, const EntityProfile& mob,
+                                        bool friendly, const sim::Body& other,
+                                        const EntityProfile& candidate) const {
+  if (world.aggro_protected(candidate)) return false;
+  if (candidate.invisible &&
+      (candidate.kind != EntityKind::mob || !friendly || !world.can_see_ghost(mob.owner, candidate))) {
+    return false;
+  }
+  if (mob.kind == EntityKind::mob && mob.invisible && candidate.owner.valid() &&
+      !world.can_see_ghost(candidate.owner, mob)) {
+    return false;
+  }
+  if (mob.mob == Mob::mecha_flower && candidate.kind == EntityKind::mob &&
+      is_mecha_mob(candidate.mob)) {
+    return false;
+  }
+  if (candidate.kind == EntityKind::player &&
+      (candidate.status.burrow_until > world.elapsed_ || world.map_->petals_disabled(other.position))) {
+    return false;
+  }
+  // Sewers Fly 45089875 loses alert at a corner even inside retention range.
+  return world.map_->has_line_of_sight(body.position, other.position);
+}
+
+WorldInstance::MobTargets::PlayerMatch WorldInstance::MobTargets::nearest_player(
+    const sim::Body& body, const EntityProfile& mob, double radius, double padding) const {
+  PlayerMatch best;
+  const auto consider = [&](const PlayerTarget& player) {
+    const auto& target = *player.profile;
+    const auto offset = player.body->position - body.position;
+    const auto extra = target.radius * padding;
+    const auto limit = std::min(radius * player.visibility, best.distance) + extra;
+    if (std::abs(offset.x) > limit || std::abs(offset.y) > limit) return;
+    const double distance = offset.length() - extra;
+    // Grid traversal is unordered. Break ties by the original account order.
+    if (distance >= radius * player.visibility || distance > best.distance ||
+        (distance == best.distance && best.player && &player >= best.player)) return;
+    if (!player.body->alive || target.health <= 0 ||
+        !visible(body, mob, false, *player.body, target)) return;
+    best = {&player, distance};
+  };
+  if (indexed_visibility > 0 && padding == 0) {
+    world.snapshot_grid_.for_each(core::aabb_around(body.position, radius * indexed_visibility),
+                                  [&](std::uint32_t i) { consider(player_targets[i]); });
+  } else {
+    for (const auto& player : player_targets) consider(player);
+  }
+  return best;
+}
+
+void WorldInstance::MobTargets::prepare_sight(const TickTasks& tasks) {
+  if (!tasks.dispatch || !lod_grid || world.mob_brains_.slot_count() < 512) return;
+  // Only flowers are stationary throughout AI. Summons, Honey and existing
+  // locks are resolved live. A moved or recycled mob misses sample() on use.
+  samples.resize(world.mob_brains_.slot_count());
+  tasks.for_each(samples.size(), 128, [&](std::size_t slot) {
+    const auto* body = world.store_.find_slot(slot);
+    const auto* brain = body ? world.mob_brains_.find(body->id) : nullptr;
+    if (!brain || !body->alive) return;
+    auto& result = samples[slot];
+    result.position = body->position;
+    result.generation = body->id.generation;
+    result.due = lod_due(body->position, body->id.slot, world.tick_);
+    if (!result.due || player_targets.empty() || brain->target.valid() || brain->segment_index ||
+        !brain->behavior) return;
+    const auto* mob = world.profile(body->id);
+    const auto& value = *brain->behavior;
+    if (!mob || mob->health <= 0 || InteractionRules::uses_summon_ai(*mob, value) ||
+        !seeks_target(*mob, value, *brain)) return;
+    result.match = nearest_player(*body, *mob, aggro_radius(*mob, value),
+                                  value.mechanic("aggroIncludesTargetRadius", 0));
+    result.searched = true;
+  });
+}
+
 const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::EntityId entity,
                                                   EntityProfile& mob, MobBrain& brain,
                                                   sim::Body* body, double mob_dt) {
@@ -185,28 +280,7 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
            std::max(candidate.effect_radius, candidate.radius) + mob.radius;
   };
   const auto visible_target = [&](const sim::Body& other, const EntityProfile& candidate) {
-    if (aggro_protected(candidate)) {
-      return false;
-    }
-    if (candidate.invisible) {
-      if (candidate.kind != EntityKind::mob || !friendly || !can_see_ghost(mob.owner, candidate)) {
-        return false;
-      }
-    }
-    if (mob.kind == EntityKind::mob && mob.invisible && candidate.owner.valid() &&
-        !can_see_ghost(candidate.owner, mob)) {
-      return false;
-    }
-    if (mob.mob == Mob::mecha_flower && candidate.kind == EntityKind::mob &&
-        is_mecha_mob(candidate.mob)) {
-      return false;
-    }
-    if (candidate.kind == EntityKind::player &&
-        (candidate.status.burrow_until > elapsed_ || map_->petals_disabled(other.position))) {
-      return false;
-    }
-    // Sewers Fly 45089875 loses alert at a corner even inside retention range.
-    return map_->has_line_of_sight(body->position, other.position);
+    return candidates.visible(*body, mob, friendly, other, candidate);
   };
 
   // Retain or acquire a target.
@@ -254,18 +328,6 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
     if (brain.special_projectile.valid()) erase_entity(brain.special_projectile);
     brain.special_projectile = {};
   }
-  const auto aggro_radius = [&] {
-    static constexpr std::array<MobParameters::Key, rarity_count> rarity_keys{
-        "aggroRadiusRarity0", "aggroRadiusRarity1", "aggroRadiusRarity2", "aggroRadiusRarity3",
-        "aggroRadiusRarity4", "aggroRadiusRarity5", "aggroRadiusRarity6", "aggroRadiusRarity7",
-        "aggroRadiusRarity8", "aggroRadiusRarity9"};
-    const double fallback = mob.aggro_radius > 0 ? mob.aggro_radius : fallback_aggro_radius;
-    double radius = value.mechanic("aggroRadius", fallback);
-    radius += mob.radius * value.mechanic("aggroRadiusPerRadius", 0);
-    radius *= value.mechanic("aggroRadiusScale", 1.0);
-    radius *= std::pow(value.mechanic("aggroRadiusRarityScale", 1.0), client_rarity(mob.rarity));
-    return value.mechanic(rarity_keys.at(client_rarity(mob.rarity)), radius);
-  };
   if (target && value.mechanic("retainTargetUntilDeath", 0) == 0 && !brain.attached.valid()) {
     const auto* candidate = profile(brain.target);
     if (candidate && candidate->kind == EntityKind::petal &&
@@ -282,7 +344,7 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
       // than the generic six-second out-of-sight grace.
       // Poo changes acquisition only; equipping it cannot shorten this range.
       const double retention =
-          (aggro_radius() + target_radius) * value.mechanic("aggroRetentionScale", 1);
+          (aggro_radius(mob, value) + target_radius) * value.mechanic("aggroRetentionScale", 1);
       const bool bulb_retained =
           mob.mob == Mob::moth && candidate && candidate->kind == EntityKind::player &&
           player_attracts_with_bulb(candidate->owner_life, body->position, mob.radius);
@@ -324,24 +386,29 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
       (!candidates.player_targets.empty() || !candidates.summoned_targets.empty() ||
        (mob.mob == Mob::mecha_flower && !candidates.non_mecha_generations.empty()) ||
        mob.mob == Mob::gambler) &&
-      (value.aggro == MobAggro::aggressive || brain.aggro ||
-       (value.mechanics.contains("sightAggroMinRarity") &&
-        client_rarity(mob.rarity) >= value.mechanic("sightAggroMinRarity")) ||
-       (value.aggro == MobAggro::passive && brain.provoked))) {
-    double best = std::numeric_limits<double>::infinity();
-    const double radius = aggro_radius();
+      seeks_target(mob, value, brain)) {
+    const double radius = aggro_radius(mob, value);
     const double target_radius_factor = value.mechanic("aggroIncludesTargetRadius", 0);
-    const auto consider = [&](const sim::Body& candidate, const EntityProfile& target_profile,
-                              double visibility) {
+    const auto* sample = candidates.sample(*body);
+    const auto match = sample && sample->searched
+                           ? sample->match
+                           : candidates.nearest_player(*body, mob, radius, target_radius_factor);
+    double best = match.distance;
+    if (match.player) {
+      brain.target = match.player->body->id;
+      brain.aggro = true;
+      brain.memory_until = elapsed_ + aggro_memory;
+    }
+    const auto consider = [&](const sim::Body& candidate, const EntityProfile& target_profile) {
       if (candidate.id == entity || !candidate.alive || target_profile.health <= 0) {
         return;
       }
       const auto offset = candidate.position - body->position;
       const auto padding = target_profile.radius * target_radius_factor;
-      const auto limit = std::min(radius * visibility, best) + padding;
+      const auto limit = std::min(radius, best) + padding;
       if (std::abs(offset.x) > limit || std::abs(offset.y) > limit) return;
       const double distance = offset.length() - padding;
-      if (distance < radius * visibility && distance < best &&
+      if (distance < radius && distance < best &&
           visible_target(candidate, target_profile)) {
         best = distance;
         brain.target = candidate.id;
@@ -349,18 +416,6 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
         brain.memory_until = elapsed_ + aggro_memory;
       }
     };
-    if (candidates.indexed_visibility > 0 && target_radius_factor == 0) {
-      const double reach = radius * candidates.indexed_visibility;
-      snapshot_grid_.query(core::aabb_around(body->position, reach), candidates.nearby_targets);
-      for (const auto i : candidates.nearby_targets) {
-        const auto& player = candidates.player_targets[i];
-        consider(*player.body, *player.profile, player.visibility);
-      }
-    } else {
-      for (const auto& player : candidates.player_targets) {
-        consider(*player.body, *player.profile, player.visibility);
-      }
-    }
     const auto consider_mobs = [&](const std::vector<std::uint32_t>& generations) {
       const double extra = target_radius_factor > 1
                                ? (target_radius_factor - 1) * targets.maximum_radius() : 0;
@@ -375,7 +430,7 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
       for (const auto slot : candidates.nearby_targets) {
         const auto* other = store_.find_slot(slot);
         if (!other || (!generations.empty() && other->id.generation != generations[slot])) continue;
-        if (const auto* candidate = profile(other->id)) consider(*other, *candidate, 1);
+        if (const auto* candidate = profile(other->id)) consider(*other, *candidate);
       }
     };
     if (mob.mob == Mob::gambler) {
@@ -385,14 +440,14 @@ const sim::Body* WorldInstance::select_mob_target(MobTargets& candidates, core::
     } else {
       for (const auto id : candidates.summoned_targets) {
         const auto* other = store_.find(id);
-        if (const auto* candidate = profile(id); other && candidate) consider(*other, *candidate, 1);
+        if (const auto* candidate = profile(id); other && candidate) consider(*other, *candidate);
       }
     }
     if (mob.mob == Mob::mecha_flower && !candidates.non_mecha_generations.empty()) {
       consider_mobs(candidates.non_mecha_generations);
     }
   } else if (!target && friendly && !always_passive) {
-    const double radius = aggro_radius();
+    const double radius = aggro_radius(mob, value);
     const auto* owner = mob.owner_life.valid() ? players_.find_life(mob.owner_life) : nullptr;
     const auto* owner_body =
         owner && owner->phase == sim::PlayerPhase::alive ? store_.find(owner->body) : nullptr;

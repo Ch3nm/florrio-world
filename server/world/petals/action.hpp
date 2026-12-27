@@ -134,12 +134,17 @@ struct WorldInstance::PetalAction {
   sim::Body* body;
   EntityProfile* value;
   const PlayerStats& life_stats;
-  const TalentEffects& talents;
+  struct {
+    double medic, reach, summoner;
+  } talents;
   core::Vec2 orbit_target;
   double dt;
   bool activate;
   PetalPass& pass;
+  core::EntityId missile_target{};
 
+  [[nodiscard]] core::Vec2 radial_heading() const;
+  void acquire_missile_target(const WorldInstance& world);
   void detach() const {
     slot.entity = {};
     slot.start_reload(slot.reload_seconds * life_stats.reload_multiplier);

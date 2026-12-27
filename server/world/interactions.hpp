@@ -116,7 +116,7 @@ class InteractionRules {
     bool underground;
     bool ordinary_flower;
   };
-  enum class Response {
+  enum class Response : std::uint8_t {
     ignore,
     separate,
     impulse
@@ -126,9 +126,13 @@ class InteractionRules {
   [[nodiscard]] bool collides_with_friendly_effects(const Collider& body) const;
   [[nodiscard]] std::optional<Collider> collider(const sim::Body& body,
                                                  const EntityProfile& value) const;
+  // No result means the pair needs live positions or an ordered squad lookup.
+  [[nodiscard]] std::optional<Response> fixed_collision(const Collider& a, const Collider& b) const;
   [[nodiscard]] Response collision(const Collider& a, const Collider& b);
 
  private:
+  [[nodiscard]] std::optional<Response> classify_collision(const Collider& a, const Collider& b,
+                                                           InteractionRules* ordered) const;
   [[nodiscard]] bool squadmates(core::AccountId first, core::AccountId second);
   [[nodiscard]] bool contact_layer(const sim::Body& body, const EntityProfile& value) const;
   [[nodiscard]] static bool player_side_target(const EntityProfile& target);

@@ -368,7 +368,7 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
   // bodies moved by these two passes. The shared index is built lazily once and
   // then kept current by movement tracks plus spawn/erase hooks.
   update_statuses(dt, tasks);
-  update_mana(dt);
+  update_mana(dt, tasks);
   update_petals(dt, tasks);
   pyramid_light_dirty_ = true;
   if (rescue_queue_.size() > 1) {
@@ -401,11 +401,11 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
   update_mobs(dt, tasks);
   update_npcs(dt);
   apply_unique_corruption_aura();
-  update_projectiles(dt);
+  update_projectiles(dt, tasks);
   // Ground effects only enqueue damage and retire expired petals. Both passes
   // can use the same frozen positions; stale slots are checked against store_.
   rebuild_snapshot();
-  update_ground_petals(dt);
+  update_ground_petals(dt, tasks);
   update_checkpoints();
   resolve_contacts(dt, tasks);
   apply_health_changes();

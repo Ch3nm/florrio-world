@@ -4,11 +4,15 @@
 #include "world/natural_spawn_rarity.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -295,6 +299,66 @@ void identical_simulation_and_external_effects(std::size_t threads, double dt, b
         "deferred cross-map level did not apply");
 }
 
+void projection_lends_idle_workers(bool initially_saturated) {
+  using namespace std::chrono_literals;
+  world::WorldInstance instance(core::WorldInstanceId(1), map("a"), 7, catalog());
+  app::WorldRouter router(instance, catalog(), 2);
+  const auto& tasks = router.capture_tasks(2);
+  const auto owner = std::this_thread::get_id();
+  std::counting_semaphore<2> started(0), release(0);
+  std::binary_semaphore helped(0);
+  std::atomic<unsigned> visited{};
+  std::atomic<bool> helper_seen{};
+  const auto busy = [&] {
+    started.release();
+    release.acquire();
+  };
+  const std::array<std::function<void()>, 3> jobs{
+      [&] {
+        started.acquire();
+        if (initially_saturated) started.acquire();
+        tasks.for_each(4, 1, [&](std::size_t i) {
+          if (std::this_thread::get_id() != owner && !helper_seen.exchange(true)) helped.release();
+          if (i == 0 && std::this_thread::get_id() == owner) {
+            if (initially_saturated) release.release();
+            (void)helped.try_acquire_for(2s);
+          }
+          visited.fetch_or(1u << i);
+        });
+        release.release();
+      },
+      busy, busy};
+  router.project(std::span(jobs).first(initially_saturated ? 3 : 2));
+  check(helper_seen && visited == 15, "owner projection left an idle worker asleep");
+
+  bool caught{};
+  try {
+    tasks.for_each(32, 1, [](std::size_t i) {
+      if (i == 3) throw 17;
+    });
+  } catch (int value) {
+    caught = value == 17;
+  }
+  visited = 0;
+  tasks.for_each(32, 1, [&](std::size_t) { ++visited; });
+  check(caught && visited == 32, "failed batch did not join or pool could not be reused");
+}
+
+void multiple_crowded_worlds() {
+  world::WorldInstance primary(core::WorldInstanceId(1), map("a"), 7, catalog());
+  app::WorldRouter router(primary, catalog(), 4);
+  router.register_map(std::make_shared<const world::GardenMap>(map("b")));
+  check(router.restore_map(core::AccountId(2), "b"), "second map not activated");
+  for (auto* instance : {&primary, router.world_for(core::AccountId(2))}) {
+    for (unsigned i = 0; i < 512; ++i) {
+      instance->spawn_mob(world::Mob::rock, {400.0 + (i % 32) * 100, 400.0 + (i / 32) * 100},
+                          20, 100);
+    }
+  }
+  router.step(.03);
+  check(router.worker_threads() == 4, "two busy maps did not each budget a helper");
+}
+
 void crowded_world(std::size_t threads) {
   world::WorldInstance serial(core::WorldInstanceId(1), map("a"), 7, catalog());
   world::WorldInstance parallel(core::WorldInstanceId(1), map("a"), 7, catalog());
@@ -491,6 +555,53 @@ void mixed_web_field() {
   }
 }
 
+void projectiles_and_overlapping_webs() {
+  world::WorldInstance serial(core::WorldInstanceId(1), map("a"), 19, catalog());
+  world::WorldInstance parallel(core::WorldInstanceId(1), map("a"), 19, catalog());
+  app::WorldRouter router(parallel, catalog(), 4);
+  const core::AccountId account(1);
+  core::EntityId rock, first_shot, last_web;
+  for (auto* instance : {&serial, &parallel}) {
+    instance->enqueue_loadout(account, {});
+    instance->enqueue_join(account, core::ConnectionId(1));
+    instance->step(.05);
+    const auto life = instance->players().find_account(account)->life;
+    const core::Vec2 point{900, 512};
+    rock = instance->spawn_mob(world::Mob::rock, point, 20, 10000);
+    instance->profile(rock)->armor = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+      const auto shot = instance->spawn_entity(world::EntityKind::projectile, "Homing",
+          {1400.0 + (i % 32) * 30, 400.0 + (i / 32) * 30}, 2, 1, account, life);
+      if (!i) first_shot = shot;
+      auto& value = *instance->profile(shot);
+      value.lifetime = .08;
+      value.homing = true;
+      value.velocity = {0, 100};
+      if (i % 16 == 0) {
+        last_web = instance->spawn_entity(world::EntityKind::petal, "Web", point, 80, 1,
+                                           account, life);
+        auto& web = *instance->profile(last_web);
+        web.petal = world::Petal::electric_web;
+        web.damage = i == 1008 ? 80 : 20;
+        web.lifetime = instance->elapsed() + .09;
+      }
+    }
+  }
+  serial.step(.05);
+  router.step(.05);
+  check(serial.digest() == parallel.digest() && parallel.profile(first_shot) &&
+            parallel.profile(first_shot)->velocity.x < 0 && parallel.profile(rock)->health == 9996,
+        "homing or strongest web across blocks was lost");
+  serial.step(.05);
+  router.step(.05);
+  check(serial.digest() == parallel.digest() && !parallel.profile(first_shot) &&
+            !parallel.profile(last_web) && parallel.profile(rock)->health == 9996,
+        "expiration repeated ground damage or left a spent projectile");
+  check(std::ranges::count_if(parallel.events(), [](const auto& event) {
+          return event.template is<world::event::ProjectileExpired>();
+        }) == 1024, "projectile retirement events missing or duplicated");
+}
+
 void exceptions_join_workers_and_release_dispatchers(bool overlap = false) {
   Fixture fixture(2);
   fixture.router.step(0.06);
@@ -550,9 +661,13 @@ int main() {
     }
     exceptions_join_workers_and_release_dispatchers();
     exceptions_join_workers_and_release_dispatchers(true);
+    projection_lends_idle_workers(false);
+    projection_lends_idle_workers(true);
+    multiple_crowded_worlds();
     crowded_world(4);
     mass_rewards_and_summons();
     mixed_web_field();
+    projectiles_and_overlapping_webs();
     natural_super_eternal_conversion();
     natural_super_cooldowns(1);
     natural_super_cooldowns(3);

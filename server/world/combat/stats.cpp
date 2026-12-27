@@ -51,22 +51,38 @@ bool WorldInstance::spend_mana(const PetalSlot& slot, double cost, ManaUse cause
   return true;
 }
 
-void WorldInstance::update_mana(double dt) {
-  for (const auto& [account, player] : players_.present()) {
-    (void)account;
-    if (player.phase != sim::PlayerPhase::alive) {
-      continue;
+struct WorldInstance::DerivedStats {
+  PlayerStats stats;
+  double damage, max_health;
+};
+
+void WorldInstance::update_mana(double dt, const TickTasks& tasks) {
+  const auto commit = [&](core::LifeId life, const DerivedStats& derived) {
+    apply_player_stats(life, derived);
+    auto& mana = mana_[life];
+    const auto& stats = derived.stats;
+    mana = stats.max_mana > 0 ? std::clamp(mana + stats.mana_regen * dt, 0.0, stats.max_mana) : 0;
+  };
+  constexpr std::size_t grain = 16;
+  if (!tasks.dispatch || players_.present().size() < 2 * grain) {
+    for (const auto& [account, player] : players_.present()) {
+      if (player.phase == sim::PlayerPhase::alive) {
+        commit(player.life, derive_player_stats(player.life));
+      }
     }
-    recompute_player_stats(player.life);
-    const auto found = stats_.find(player.life);
-    const double maximum = found == stats_.end() ? 0.0 : found->second.max_mana;
-    auto& mana = mana_[player.life];
-    if (maximum <= 0) {
-      mana = 0;
-      continue;
-    }
-    mana = std::clamp(mana + found->second.mana_regen * dt, 0.0, maximum);
+    return;
   }
+  std::vector<core::LifeId> lives;
+  lives.reserve(players_.present().size());
+  for (const auto& [account, player] : players_.present()) {
+    if (player.phase == sim::PlayerPhase::alive) lives.push_back(player.life);
+  }
+  std::vector<DerivedStats> results(lives.size());
+  tasks.for_each(lives.size(), grain, [&](std::size_t i) {
+    results[i] = derive_player_stats(lives[i]);
+  });
+  // Radius increases compete for space. Commit them in the original account order.
+  for (std::size_t i = 0; i < lives.size(); ++i) commit(lives[i], results[i]);
 }
 
 int WorldInstance::absorb_charges(core::LifeId life) const {
@@ -112,6 +128,10 @@ const WorldInstance::PetalSlot* WorldInstance::active_root(core::LifeId life) co
 }
 
 void WorldInstance::recompute_player_stats(core::LifeId life) {
+  apply_player_stats(life, derive_player_stats(life));
+}
+
+WorldInstance::DerivedStats WorldInstance::derive_player_stats(core::LifeId life) const {
   PlayerStats result;
   const auto* owner = players_.find_life(life);
   const auto* owner_body = owner ? store_.find(owner->body) : nullptr;
@@ -294,26 +314,30 @@ void WorldInstance::recompute_player_stats(core::LifeId life) {
   result.evasion = std::clamp(result.evasion, 0.0, std::nextafter(1.0, 0.0));
   result.collision_resistance = std::clamp(result.collision_resistance, 0.0, 0.95);
   result.poison_resistance = std::clamp(result.poison_resistance, 0.0, 1.0);
+  const auto level = owner ? player_level(owner->account) : 1;
+  return {result, level_base_stats(level).body_damage * talent.body_damage + result.body_damage,
+          (level_health(level, talent.health) + result.max_health_bonus) * health_multiplier};
+}
+
+void WorldInstance::apply_player_stats(core::LifeId life, const DerivedStats& derived) {
+  const auto& result = derived.stats;
   stats_[life] = result;
   if (const auto* player = players_.find_life(life)) {
     if (auto* value = profile(player->body)) {
       value->armor = result.armor;
-      const auto base = level_base_stats(player_level(player->account));
-      value->damage = base.body_damage * talent.body_damage + result.body_damage;
+      value->damage = derived.damage;
       const double radius = player_radius + result.size_delta;
       const auto* body = store_.find(player->body);
       // Air/Soil growth waits until the larger disc fits, as described by the
       // original petal rules. Never strand an enlarged flower inside a wall.
-      if (radius <= value->radius ||
-          (body && position_available(body->position, radius, body->id))) {
+      if (radius < value->radius ||
+          (radius > value->radius && body && position_available(body->position, radius, body->id))) {
         value->radius = radius;
         refresh_entity_query(player->body);
       }
       value->display_radius = value->radius;
       value->evasion = result.evasion;
-      const double maximum =
-          (level_health(player_level(player->account), talent.health) + result.max_health_bonus) *
-          health_multiplier;
+      const double maximum = derived.max_health;
       const double previous_maximum = value->max_health;
       value->max_health = maximum;
       // Health-affecting loadout changes preserve the flower's health percentage.

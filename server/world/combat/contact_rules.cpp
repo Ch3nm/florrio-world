@@ -354,13 +354,29 @@ InteractionRules::collider(const sim::Body& body, const EntityProfile& value) co
                   value.kind == EntityKind::player && !corrupted(body.life)};
 }
 
+std::optional<InteractionRules::Response> InteractionRules::fixed_collision(
+    const Collider& left, const Collider& right) const {
+  return classify_collision(left, right, nullptr);
+}
+
 InteractionRules::Response InteractionRules::collision(const Collider& left,
                                                        const Collider& right) {
+  return *classify_collision(left, right, this);
+}
+
+std::optional<InteractionRules::Response> InteractionRules::classify_collision(
+    const Collider& left, const Collider& right, InteractionRules* ordered) const {
   const auto& a = *left.profile;
   const auto& b = *right.profile;
   if (left.underground != right.underground || (!left.dynamic && !right.dynamic) ||
       invisible_ghost_blocked(world_, a, b)) {
     return Response::ignore;
+  }
+  // Portal proximity and Unique Corruption eligibility can change after
+  // earlier pushes. Two owners may also need the session's squad reader.
+  if (!ordered && ((a.owner.valid() && b.owner.valid()) ||
+                   (a.kind == EntityKind::player && b.kind == EntityKind::player))) {
+    return std::nullopt;
   }
   if (a.kind == EntityKind::player && b.kind == EntityKind::player && !pvp_target(a.owner, b)) {
     const auto near_portal = [&](const EntityProfile& player_profile, core::EntityId id) {
@@ -407,7 +423,7 @@ InteractionRules::Response InteractionRules::collision(const Collider& left,
   if (both_mobs) {
     if (a.owner.valid() && b.owner.valid() && a.owner != b.owner &&
         !(pvp_corrupted_account(a.owner) && pvp_corrupted_account(b.owner)) &&
-        squadmates(a.owner, b.owner)) {
+        ordered->squadmates(a.owner, b.owner)) {
       return Response::ignore;
     }
     if ((a.mob == Mob::ant_hole || b.mob == Mob::ant_hole) && a.owner == b.owner) {

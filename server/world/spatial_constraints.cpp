@@ -292,7 +292,11 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
 
   // Freeze candidate lists before any correction in this contact pass.
   // Sort the retained slots so each pair is resolved once in ascending order.
-  const ContactCandidates<128> pairs(tasks, bodies.size(), [&](std::size_t first, auto& pool) {
+  struct Pair {
+    std::uint32_t index;
+    std::optional<InteractionRules::Response> response;
+  };
+  const ContactCandidates<128, Pair> pairs(tasks, bodies.size(), [&](std::size_t first, auto& pool) {
     const auto start = pool.size();
     auto& entry = *bodies[first];
     const auto& value = *entry.profile;
@@ -306,14 +310,17 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
     const auto consider = [&](std::uint32_t slot) {
       const auto second = body_by_slot[slot];
       if (second > first + 1 && (!effect || bodies[second - 1]->accepts_friendly_effects)) {
-        pool.push_back(second - 1);
+        const auto response = interactions.fixed_collision(entry.collider, bodies[second - 1]->collider);
+        if (response != InteractionRules::Response::ignore) {
+          pool.push_back({static_cast<std::uint32_t>(second - 1), response});
+        }
       }
     };
     snapshot_grid_.for_each(area, consider);
     if (entry.accepts_friendly_effects) {
       friendly_effect_grid_.for_each(area, consider);
     }
-    std::sort(pool.begin() + static_cast<std::ptrdiff_t>(start), pool.end());
+    std::ranges::sort(std::span(pool).subspan(start), {}, &Pair::index);
   });
   const auto push = [&](ContactBody& entry, core::Vec2 displacement) {
     if (!entry.collider.dynamic) {
@@ -370,11 +377,12 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
   };
   for (std::size_t first = 0; first < bodies.size(); ++first) {
     auto& left = *bodies[first];
-    for (const auto second : pairs[first]) {
-      auto& right = *bodies[second];
+    for (const auto& pair : pairs[first]) {
+      auto& right = *bodies[pair.index];
       auto& a = *left.profile;
       auto& b = *right.profile;
-      const auto response = interactions.collision(left.collider, right.collider);
+      const auto response = pair.response ? *pair.response
+                                          : interactions.collision(left.collider, right.collider);
       if (response == InteractionRules::Response::ignore) {
         continue;
       }

@@ -126,31 +126,9 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
     hatch_ant_egg(egg);
   }
   collect_mob_targets(candidates);
-  // Only the geometric visibility test is independent. A preceding mob can
-  // move a follower or spawn a replacement, so validate its position on use.
-  struct LodSample {
-    core::Vec2 position;
-    std::uint32_t generation{};
-    bool due{};
-  };
-  std::vector<LodSample> lod;
-  if (tasks.dispatch && candidates.lod_grid && mob_brains_.slot_count() >= 1024) {
-    lod.resize(mob_brains_.slot_count());
-    tasks.for_each(lod.size(), 256, [&](std::size_t slot) {
-      const auto* body = store_.find_slot(slot);
-      if (!body || !mob_brains_.find(body->id)) return;
-      lod[slot] = {body->position, body->id.generation,
-                   candidates.lod_due(body->position, body->id.slot, tick_)};
-    });
-  }
+  candidates.prepare_sight(tasks);
   const auto due = [&](const sim::Body& body) {
-    if (body.id.slot < lod.size()) {
-      const auto& sample = lod[body.id.slot];
-      if (sample.generation == body.id.generation && sample.position.x == body.position.x &&
-          sample.position.y == body.position.y) {
-        return sample.due;
-      }
-    }
+    if (const auto* sample = candidates.sample(body)) return sample->due;
     return candidates.lod_due(body.position, body.id.slot, tick_);
   };
   std::vector<std::vector<core::EntityId>> segments;

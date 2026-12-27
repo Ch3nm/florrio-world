@@ -31,7 +31,8 @@ struct TickTasks {
   template <typename Result, typename Visit>
   std::vector<Result> collect(std::size_t count, std::size_t grain, Visit visit) const {
     if (!count) return {};
-    // The router drains fewer than four blocks inline.
+    // Small reductions cost more in temporary vectors and joins than they
+    // save. Direct for_each work can still use two lanes.
     if (!dispatch || count <= 3 * grain) grain = count;
     std::vector<Result> results((count + grain - 1) / grain);
     for_each(results.size(), 1, [&](std::size_t i) {

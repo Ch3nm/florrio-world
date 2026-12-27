@@ -102,29 +102,29 @@ void WorldInstance::update_petals(double dt, const TickTasks& tasks) {
   // Reloads can create or retire an anchor in this pass. Resolve it only after
   // preparation, and retain its identity so Bubble uses the same live body.
   for (const auto& [slot, behavior] : pass.active_petals) {
-    (void)behavior;
+    if (slot->kind == Petal::faster && elapsed_ >= slot->attack_timer) {
+      slot->attack_timer = elapsed_ + behavior->param("jitterInterval", 0.25);
+      slot->ability_timer = rng_.unit(core::RngStream::effects) * tau;
+    }
+    if (slot->kind != Petal::moon) continue;
     const auto* value = profile(slot->entity);
-    if (slot->kind == Petal::moon && value && value->health > 0) {
+    if (value && value->health > 0) {
       pass.orbit_anchors.emplace(slot->owner_life, slot->entity);
     }
   }
-  for (const auto& [active, behavior] : pass.active_petals) {
+  // Each orbit owns its slot and profile. Bodies stay stationary until all
+  // attraction queries have finished; ability effects run in slot order.
+  const auto plan = [&](std::size_t i) -> std::optional<PetalAction> {
+    const auto& [active, behavior] = pass.active_petals[i];
     auto& slot = *active;
     const auto* player = players_.find_life(slot.owner_life);
     auto* owner = player ? store_.find(player->body) : nullptr;
     const auto* owner_profile = player ? profile(player->body) : nullptr;
     auto* body = store_.find(slot.entity);
     auto* value = profile(slot.entity);
-    if (!player || !owner || !owner_profile || !body || !value) {
-      continue;
-    }
-    EntityQuery::Track track{pass.targets, slot.entity};
-    if (value->health <= 0) {
-      break_petal(slot.entity, PetalBreakCause::health_depleted);
-      continue;
-    }
+    if (!player || !owner || !owner_profile || !body || !value) return {};
     const auto& behavior_value = *behavior;
-    const auto& life_stats = stats(player->life);
+    const auto& life_stats = stats_.at(player->life);
     const auto talents = talent_stats(player->account);
     if (slot.kind == Petal::clay) {
       // Factory radius changes use the flower's preceding movement interval,
@@ -241,10 +241,6 @@ void WorldInstance::update_petals(double dt, const TickTasks& tasks) {
       // LOCAL-CHOICE: Faster makes small irregular movements within its orbit.
       // Randomize only a bounded target offset; the orbit spring keeps motion
       // smooth and the offset can never accumulate into a drifting orbit.
-      if (elapsed_ >= slot.attack_timer) {
-        slot.attack_timer = elapsed_ + behavior_value.param("jitterInterval", 0.25);
-        slot.ability_timer = rng_.unit(core::RngStream::effects) * tau;
-      }
       orbit_target += core::Vec2{std::cos(slot.ability_timer), std::sin(slot.ability_timer)} *
                       behavior_value.param("jitterRadius", 4.0);
     }
@@ -275,53 +271,6 @@ void WorldInstance::update_petals(double dt, const TickTasks& tasks) {
       orbit_target += core::Vec2{std::cos(slot.phase), std::sin(slot.phase)} * cluster_radius;
       orbit_target += core::Vec2{std::cos(angle), std::sin(angle)} * cluster_radius;
     }
-    if (owner_profile->status.burrow_until > elapsed_ && !wearable) {
-      body->position =
-          advance_orbit_spring(body->position, orbit_target, value->orbit_velocity, dt);
-      continue;
-    }
-    if (slot.kind == Petal::root) {
-      const double interval = std::max(0.001, rarity_attribute(rules, "interval", 2.0));
-      const int limit = static_cast<int>(rarity_attribute(rules, "limit", 10.0));
-      if (slot.attack_timer <= 0) {
-        slot.attack_timer = elapsed_ - dt + interval;
-      }
-      const int before = slot.charges;
-      while (elapsed_ + 1e-9 >= slot.attack_timer) {
-        slot.charges = std::min(limit, slot.charges + 1);
-        slot.attack_timer += interval;
-      }
-      if (slot.charges != before) {
-        recompute_player_stats(slot.owner_life);
-      }
-    }
-    if (slot.kind == Petal::powder) {
-      const int cap = static_cast<int>(
-          rarity_attribute(rules, "max_mob_rarity_index",
-                           std::max(0, static_cast<int>(client_rarity(slot.rarity)) - 2)));
-      // LOCAL-CHOICE: the wiki specifies proximity, but gives no numeric range.
-      const double range = behavior_value.param("mobDetectionRadius", 600.0);
-      bool disabled = false;
-      pass.targets.query(core::aabb_around(owner->position, range), pass.nearby_targets);
-      for (const auto other_slot : pass.nearby_targets) {
-        const auto* other = store_.find_slot(other_slot);
-        if (!other) {
-          continue;
-        }
-        const auto* candidate = profile(other->id);
-        if (candidate && other->alive && is_hostile_mob_body(*candidate) &&
-            static_cast<int>(client_rarity(candidate->rarity)) > cap &&
-            (other->position - owner->position).length() < range + candidate->radius) {
-          disabled = true;
-          break;
-        }
-      }
-      if (disabled) {
-        break_petal(slot.entity, PetalBreakCause::powder_mob_rarity);
-        recompute_player_stats(slot.owner_life);
-        continue;
-      }
-    }
     // Lentil affects ordinary damaging petals (including itself), never fired
     // projectiles. Its exported bonus is already a
     // distance; multiplying it by eight inflated Ultra Lentils' reach.
@@ -334,7 +283,8 @@ void WorldInstance::update_petals(double dt, const TickTasks& tasks) {
         behavior_value.ability != PetalAbility::radiation &&
         (behavior_value.ability != PetalAbility::knockback || slot.kind == Petal::heavy) &&
         (behavior_value.ability != PetalAbility::debuff_aura || slot.kind == Petal::bur);
-    if (attracted) {
+    const bool burrowed = owner_profile->status.burrow_until > elapsed_ && !wearable;
+    if (attracted && !burrowed) {
       // LOCAL-FIT: 27*sqrt(radius/40) approximates Desert's acquisition
       // cutoffs at radii40/65/280/295/370/385 and the no-Lentil Sewers
       // controls. Marginal counterexamples and force ambiguity are retained
@@ -414,33 +364,87 @@ void WorldInstance::update_petals(double dt, const TickTasks& tasks) {
       if (found) {
         orbit_target = best_point;
       }
-    } else {
+    } else if (!burrowed) {
       value->attraction_target = {};
       value->attraction_until = 0;
     }
-    PetalAction action{slot,
-                       behavior_value,
-                       rules ? &*rules : nullptr,
-                       player,
-                       owner,
-                       owner_profile,
-                       moon ? moon : owner,
-                       moon_profile ? moon_profile : owner_profile,
-                       body,
-                       value,
-                       life_stats,
-                       talents,
-                       orbit_target,
-                       dt,
-                       activation_satisfied(behavior_value.activation, *player),
-                       pass};
+    PetalAction action{slot, behavior_value, rules ? &*rules : nullptr, player, owner, owner_profile,
+                       moon ? moon : owner, moon_profile ? moon_profile : owner_profile, body, value,
+                       life_stats, {talents.medic, talents.reach, talents.summoner}, orbit_target,
+                       dt, activation_satisfied(behavior_value.activation, *player), pass};
+    if ((slot.kind == Petal::missile || slot.kind == Petal::magic_missile) &&
+        !burrowed && action.ready()) {
+      action.acquire_missile_target(*this);
+    }
+    return action;
+  };
+  const auto commit = [&](PetalAction& action) {
+    auto& slot = action.slot;
+    auto* value = profile(slot.entity);
+    if (!value || value != action.value) return;
+    EntityQuery::Track track{pass.targets, slot.entity};
+    if (value->health <= 0) {
+      break_petal(slot.entity, PetalBreakCause::health_depleted);
+      return;
+    }
+    const bool wearable = petal_definition(slot.kind).passive;
+    if (action.owner_profile->status.burrow_until > elapsed_ && !wearable) {
+      action.advance_orbit();
+      return;
+    }
+    if (slot.kind == Petal::root) {
+      const double interval = std::max(0.001, rarity_attribute(action.rules, "interval", 2.0));
+      const int limit = static_cast<int>(rarity_attribute(action.rules, "limit", 10.0));
+      if (slot.attack_timer <= 0) slot.attack_timer = elapsed_ - dt + interval;
+      const int before = slot.charges;
+      while (elapsed_ + 1e-9 >= slot.attack_timer) {
+        slot.charges = std::min(limit, slot.charges + 1);
+        slot.attack_timer += interval;
+      }
+      if (slot.charges != before) recompute_player_stats(slot.owner_life);
+    }
+    if (slot.kind == Petal::powder) {
+      const int cap = static_cast<int>(
+          rarity_attribute(action.rules, "max_mob_rarity_index",
+                           std::max(0, static_cast<int>(client_rarity(slot.rarity)) - 2)));
+      // LOCAL-CHOICE: the wiki specifies proximity, but gives no numeric range.
+      const double range = action.behavior.param("mobDetectionRadius", 600.0);
+      const auto origin = action.owner->position;
+      pass.targets.query(core::aabb_around(origin, range), pass.nearby_targets);
+      for (const auto other_slot : pass.nearby_targets) {
+        const auto* other = store_.find_slot(other_slot);
+        if (!other) continue;
+        const auto* candidate = profile(other->id);
+        if (candidate && other->alive && is_hostile_mob_body(*candidate) &&
+            static_cast<int>(client_rarity(candidate->rarity)) > cap &&
+            (other->position - origin).length() < range + candidate->radius) {
+          break_petal(slot.entity, PetalBreakCause::powder_mob_rarity);
+          recompute_player_stats(slot.owner_life);
+          return;
+        }
+      }
+    }
     apply_ability(action);
     // Only wearables attach to the flower. Other petals can cross map geometry.
     if (wearable) {
       if (auto* current = store_.find(slot.entity)) {
-        current->position = owner->position;
+        current->position = action.owner->position;
         value->orbit_velocity = {};
       }
+    }
+  };
+  constexpr std::size_t grain = 32;
+  if (tasks.dispatch && pass.active_petals.size() >= 2 * grain) {
+    std::vector<std::optional<PetalAction>> actions(pass.active_petals.size());
+    tasks.for_each(actions.size(), grain, [&](std::size_t i) {
+      if (auto action = plan(i)) actions[i].emplace(*action);
+    });
+    for (auto& action : actions) {
+      if (action) commit(*action);
+    }
+  } else {
+    for (std::size_t i = 0; i < pass.active_petals.size(); ++i) {
+      if (auto action = plan(i)) commit(*action);
     }
   }
 
