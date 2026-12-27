@@ -6,7 +6,8 @@ const state = {
   users: [],
   usersPage: 0,
   usersPageSize: 10,
-  maxLevel: 320,
+  maxLevel: 200,
+  selfId: '',
   catalog: [],
   mobs: [],
   inventories: { user: [], starter: [], settings: [], broadcast: [] },
@@ -14,6 +15,7 @@ const state = {
   starter: null,
   settings: null,
   audit: [],
+  opsStatus: null,
   lastBroadcast: null,
   authorized: false,
   loading: false,
@@ -22,9 +24,10 @@ const state = {
   broadcastSending: false,
   auditLoading: false,
   auditUndoingId: 0,
+  opsLoading: false,
   view: 'users',
   performanceLoading: false,
-  syncedAt: { users: '', performance: '', settings: '', audit: '' },
+  syncedAt: { users: '', performance: '', settings: '', audit: '', ops: '' },
 };
 const errors = {
   'invalid-token': '当前账号未登录或已失效，请先在同一地址登录游戏。',
@@ -62,6 +65,17 @@ const errors = {
   'already-undone': '该操作已被撤销。',
   'not-confined': '该玩家当前未被禁足，也不在地狱中。',
   'invalid-random-count': '随机抽取人数须为 1 至 100000 之间的整数。',
+  'invalid-delay': '倒计时须为 0 至 300 之间的整数秒。',
+  'lifecycle-unavailable': '当前运行模式不支持进程启停控制。',
+  'no-scheduled-action': '当前没有计划中的重启或关服任务。',
+  'cannot-demote-self': '不能撤销自己的管理员权限。',
+  'cannot-kick-self': '不能踢出当前正在操作的自己。',
+  'player-offline': '目标玩家当前不在线。',
+  'player-not-playing': '目标玩家尚未进入地图。',
+  'player-not-alive': '目标玩家当前未处于存活状态。',
+  'invalid-destination': '目标坐标无效或位于墙体内部。',
+  'already-shifting': '金字塔正在流沙换图中，请稍候。',
+  'unsupported-map-action': '该地图不支持此操作。',
 };
 
 /* ==================== THEME & TOAST ==================== */
@@ -1052,6 +1066,142 @@ async function releaseHel(moveToGarden) {
 }
 $('release-hel-only')?.addEventListener('click', () => releaseHel(false));
 $('release-hel-garden')?.addEventListener('click', () => releaseHel(true));
+
+const defaultTeleportMaps = [
+  'garden',
+  'desert',
+  'ocean',
+  'jungle',
+  'ant_hell',
+  'sewers',
+  'pyramid',
+  'factory',
+  'hel',
+  'training_grounds',
+];
+
+function populateUserTeleportMaps(mapIds = defaultTeleportMaps) {
+  const select = $('user-op-map');
+  if (!select) return;
+  const previous = select.value;
+  select.replaceChildren();
+  for (const id of mapIds) {
+    const option = document.createElement('option');
+    option.value = id;
+    option.textContent = `${mapName(id)} (${id})`;
+    select.append(option);
+  }
+  if (previous && mapIds.includes(previous)) select.value = previous;
+}
+populateUserTeleportMaps();
+
+function renderUserOps() {
+  const user = state.user;
+  if (!user || !$('user-ops-panel')) return;
+  const isSelf = Boolean(state.selfId && user.id === state.selfId);
+  const online = Boolean(user.online);
+  $('user-ops-hint').textContent = isSelf
+    ? '当前账号（自己）'
+    : online
+      ? `在线 · ${user.map ? mapName(user.map) : '大厅'}`
+      : '离线（仅账号级操作可用）';
+  $('user-op-heal').disabled = state.saving || !online;
+  $('user-op-kill').disabled = state.saving || !online;
+  $('user-op-kick').disabled = state.saving || !online || isSelf;
+  $('user-op-map').disabled = state.saving || !online;
+  $('user-op-teleport').disabled = state.saving || !online;
+  $('user-op-reset-talents').disabled = state.saving;
+  const toggleAdmin = $('user-op-toggle-admin');
+  toggleAdmin.textContent = user.isAdmin ? '撤销管理员' : '设为管理员';
+  toggleAdmin.classList.toggle('danger', Boolean(user.isAdmin));
+  toggleAdmin.disabled = state.saving || (isSelf && Boolean(user.isAdmin));
+  toggleAdmin.title = isSelf && user.isAdmin ? '不能撤销自己的管理员权限' : '';
+}
+
+async function runUserOp(route, options, confirmText, successFormatter) {
+  const user = state.user;
+  if (!user || state.saving) return;
+  if (confirmText && !window.confirm(confirmText)) return;
+  state.saving = true;
+  renderUserOps();
+  message('user-ops-status', '');
+  try {
+    const result = await api(`users/${user.id}/${route}`, options);
+    const note = successFormatter(result, user);
+    message('user-ops-status', note);
+    toast(note);
+    await refreshUsers();
+    if (state.user?.id === user.id) {
+      const refreshed = await api('users/' + user.id);
+      state.user = { ...state.user, ...refreshed };
+      $('editor-meta').textContent =
+        `${state.user.online ? '在线' : '离线'} · ${state.user.map ? mapName(state.user.map) : '无地图'} · ${state.user.guild?.name || '无公会'}`;
+      renderBan();
+      renderHel();
+    }
+  } catch (error) {
+    message('user-ops-status', error.message, true);
+  } finally {
+    state.saving = false;
+    renderUserOps();
+    renderUsers();
+  }
+}
+
+$('user-op-heal')?.addEventListener('click', () =>
+  runUserOp('heal', { method: 'POST', body: '{}' }, '', (r) => `已恢复满血 / 复活（#${r.auditId}）。`),
+);
+$('user-op-kill')?.addEventListener('click', () =>
+  runUserOp(
+    'kill',
+    { method: 'POST', body: '{}' },
+    `确定强制击杀在线玩家 ${state.user?.name || state.user?.id} 吗？`,
+    (r) => `已击杀该玩家（#${r.auditId}）。`,
+  ),
+);
+$('user-op-kick')?.addEventListener('click', () => {
+  const user = state.user;
+  if (!user) return;
+  const reason = window.prompt(`踢出在线玩家 ${user.name || user.id} 的原因（可留空）：`, '');
+  if (reason === null) return;
+  runUserOp(
+    'kick',
+    { method: 'POST', body: JSON.stringify({ reason: reason.trim() }) },
+    '',
+    (r) => `已踢出玩家，断开 ${r.kicked} 个连接（#${r.auditId}）。`,
+  );
+});
+$('user-op-teleport')?.addEventListener('click', () => {
+  const map = $('user-op-map')?.value;
+  if (!map) return;
+  runUserOp(
+    'teleport',
+    { method: 'POST', body: JSON.stringify({ map }) },
+    '',
+    (r) => `已传送至 ${mapName(r.map)}（#${r.auditId}）。`,
+  );
+});
+$('user-op-reset-talents')?.addEventListener('click', () =>
+  runUserOp(
+    'reset-talents',
+    { method: 'POST', body: '{}' },
+    `确定重置 ${state.user?.name || state.user?.id} 的全部天赋点吗？（支持在操作记录中撤销）`,
+    (r) => `已重置玩家天赋（#${r.auditId}，可在操作记录中撤销）。`,
+  ),
+);
+$('user-op-toggle-admin')?.addEventListener('click', () => {
+  const user = state.user;
+  if (!user) return;
+  const nextAdmin = !user.isAdmin;
+  runUserOp(
+    'admin',
+    { method: 'PATCH', body: JSON.stringify({ isAdmin: nextAdmin }) },
+    nextAdmin
+      ? `确定授予 ${user.name || user.id} 管理员权限吗？`
+      : `确定撤销 ${user.name || user.id} 的管理员权限吗？`,
+    (r) => `${r.isAdmin ? '已授予' : '已撤销'}管理员权限（#${r.auditId}）。`,
+  );
+});
 function renderForgedUniques(forgedUniques) {
   const panel = $('user-forged-uniques-panel');
   const list = $('user-forged-uniques');
@@ -1147,6 +1297,7 @@ async function loadUser(id) {
   $('ban-fields').disabled = true;
   message('ban-status', '');
   message('hel-status', '');
+  message('user-ops-status', '');
   message('user-status', '');
   try {
     const user = await api('users/' + id);
@@ -1160,6 +1311,7 @@ async function loadUser(id) {
     }
     renderBan();
     renderHel();
+    renderUserOps();
     renderForgedUniques(user.forgedUniques);
     $('editor-placeholder').hidden = true;
     $('editor-content').hidden = false;
@@ -1448,18 +1600,21 @@ function updateRefresh() {
   const spawn = state.view === 'spawn';
   const settings = state.view === 'settings';
   const audit = state.view === 'audit';
+  const ops = state.view === 'ops';
   const label = performance ? '刷新性能数据'
     : spawn ? '刷新地图'
       : settings ? '刷新全局设置'
-        : audit ? '刷新操作记录' : '刷新用户列表';
+        : ops ? '刷新运维状态'
+          : audit ? '刷新操作记录' : '刷新用户列表';
   $('refresh').disabled = performance ? state.performanceLoading
     : spawn ? spawnEditor.loading
-      : audit ? state.auditLoading : state.loading;
+      : ops ? state.opsLoading
+        : audit ? state.auditLoading : state.loading;
   $('refresh').title = label;
   $('refresh').setAttribute('aria-label', label);
   $('sync-time').textContent = spawn
     ? ''
-    : state.syncedAt[performance ? 'performance' : settings ? 'settings' : audit ? 'audit' : 'users'];
+    : state.syncedAt[performance ? 'performance' : settings ? 'settings' : ops ? 'ops' : audit ? 'audit' : 'users'];
 }
 
 /* ==================== PERFORMANCE & TREND CHART ==================== */
@@ -2120,6 +2275,19 @@ const auditActionLabels = {
   settings: '全局设置',
   shop_refresh: '商店刷新',
   unique_cooldown: 'Unique 冷却',
+  server_restart: '计划重启',
+  server_shutdown: '计划关服',
+  server_cancel: '取消启停',
+  clear_mobs: '地图清怪',
+  clear_drops: '地图清掉落',
+  heal_map: '全图治疗',
+  pyramid_shift: '金字塔换图',
+  kick: '踢出玩家',
+  kill_player: '击杀玩家',
+  heal_player: '玩家治疗',
+  teleport: '传送玩家',
+  admin_role: '管理员权限',
+  reset_talents: '重置天赋',
 };
 
 function formatAuditTime(raw) {
@@ -2277,10 +2445,186 @@ for (const [id, ev] of [
   $(id)?.addEventListener(ev, renderAudit);
 }
 
+/* ==================== OPS CONTROL ==================== */
+function formatUptime(totalSeconds) {
+  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  if (days > 0) return `${days}天 ${hours}时 ${mins}分`;
+  if (hours > 0) return `${hours}时 ${mins}分 ${rem}秒`;
+  if (mins > 0) return `${mins}分 ${rem}秒`;
+  return `${rem} 秒`;
+}
+
+function renderOpsStatus() {
+  const st = state.opsStatus;
+  if (!st) return;
+  $('ops-uptime').textContent = formatUptime(st.uptimeSeconds);
+  $('ops-online').textContent = `${st.onlinePlayers} / ${st.activeConnections}`;
+  $('ops-worlds').textContent = `${st.activeWorlds} / ${st.maps.length}`;
+  $('ops-entities').textContent = `${st.totalMobs} / ${st.totalDrops}`;
+
+  const banner = $('ops-scheduled-banner');
+  if (st.scheduled) {
+    banner.hidden = false;
+    const action = st.scheduled.mode === 'restart' ? '重启' : '关闭';
+    $('ops-scheduled-title').textContent = `已计划在 ${st.scheduled.remainingSeconds} 秒后${action}服务器`;
+    const parts = [];
+    if (st.scheduled.requestedBy) parts.push(`发起人：${st.scheduled.requestedBy}`);
+    if (st.scheduled.reason) parts.push(`原因：${st.scheduled.reason}`);
+    $('ops-scheduled-detail').textContent = parts.join(' · ') || '全服倒计时播报进行中';
+  } else {
+    banner.hidden = true;
+  }
+
+  const mapIds = st.maps.map((m) => m.id).filter((id) => !id.startsWith('mound-'));
+  if (mapIds.length) populateUserTeleportMaps(mapIds);
+
+  const tbody = $('ops-maps-list');
+  tbody.replaceChildren();
+  for (const map of st.maps) {
+    const row = document.createElement('tr');
+    const nameCell = cell(row, '');
+    const title = document.createElement('div');
+    title.textContent = mapName(map.id);
+    const idSub = document.createElement('span');
+    idSub.className = 'user-id';
+    idSub.textContent = map.id;
+    nameCell.append(title, idSub);
+
+    const statusCell = cell(row, '');
+    const pill = document.createElement('span');
+    pill.className = 'ops-status-pill ' + (map.loaded ? 'loaded' : 'dormant');
+    pill.textContent = map.pyramidChanging ? '换图中' : map.loaded ? '运行中' : '休眠';
+    statusCell.append(pill);
+
+    cell(row, map.loaded ? map.tick.toLocaleString('zh-CN') : '—', 'number');
+    cell(row, map.loaded ? String(map.players) : '—', 'number');
+    cell(row, map.loaded ? `${map.mobs}${map.rareMobs ? ` (${map.rareMobs})` : ''}` : '—', 'number');
+    cell(row, map.loaded ? String(map.drops) : '—', 'number');
+
+    const actionsCell = cell(row, '', 'ops-map-actions');
+    const makeBtn = (label, handler, cls = '') => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = cls ? `chip-btn ${cls}` : 'chip-btn';
+      btn.textContent = label;
+      btn.disabled = !map.loaded;
+      btn.addEventListener('click', handler);
+      return btn;
+    };
+    actionsCell.append(
+      makeBtn('清普通怪', () => runMapOp(map.id, 'clear-mobs', { includeRare: false }, `确定清理 ${mapName(map.id)} 的普通野生怪物吗？`)),
+      makeBtn('清全部怪', () => runMapOp(map.id, 'clear-mobs', { includeRare: true }, `确定清理 ${mapName(map.id)} 包括 Super/Eternal 在内的全部野生怪物吗？`), 'danger'),
+      makeBtn('清掉落', () => runMapOp(map.id, 'clear-drops', {}, `确定清理 ${mapName(map.id)} 的全部地面掉落物吗？`)),
+      makeBtn('全体满血', () => runMapOp(map.id, 'heal-all', {}, '')),
+    );
+    if (map.id === 'pyramid') {
+      const shiftBtn = makeBtn(
+        '强制换图',
+        () => runMapOp('pyramid', 'shift', {}, '确定立即触发金字塔流沙换图吗？'),
+        'accent',
+      );
+      if (map.pyramidChanging) shiftBtn.disabled = true;
+      actionsCell.append(shiftBtn);
+    }
+    tbody.append(row);
+  }
+}
+
+async function loadOpsStatus() {
+  if (state.opsLoading || !state.authorized) return;
+  state.opsLoading = true;
+  updateRefresh();
+  try {
+    state.opsStatus = await api('server/status');
+    state.syncedAt.ops = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    renderOpsStatus();
+    message('ops-status', '');
+  } catch (error) {
+    message('ops-status', error.message, true);
+  } finally {
+    state.opsLoading = false;
+    updateRefresh();
+  }
+}
+
+async function runMapOp(mapId, op, body, confirmText) {
+  if (confirmText && !window.confirm(confirmText)) return;
+  message('ops-status', '');
+  try {
+    const result = await api(`maps/${mapId}/${op}`, { method: 'POST', body: JSON.stringify(body) });
+    let text = '操作已完成';
+    if (op === 'clear-mobs') text = `已清理 ${mapName(mapId)} 共 ${result.cleared} 只怪物（#${result.auditId}）。`;
+    else if (op === 'clear-drops') text = `已清理 ${mapName(mapId)} 共 ${result.cleared} 项掉落物（#${result.auditId}）。`;
+    else if (op === 'heal-all') text = `已为 ${mapName(mapId)} 共 ${result.healed} 名玩家满血/复活（#${result.auditId}）。`;
+    else if (op === 'shift') text = `已强制触发金字塔流沙换图（#${result.auditId}）。`;
+    message('ops-status', text);
+    toast(text);
+    await loadOpsStatus();
+  } catch (error) {
+    message('ops-status', error.message, true);
+    toast(error.message, true);
+  }
+}
+
+async function triggerServerLifecycle(mode) {
+  const delay = Number($('ops-delay')?.value);
+  const reason = ($('ops-reason')?.value || '').trim();
+  if (!Number.isInteger(delay) || delay < 0 || delay > 300) {
+    message('ops-status', errors['invalid-delay'], true);
+    return;
+  }
+  const label = mode === 'restart' ? '重启' : '关闭';
+  const promptText = delay === 0
+    ? `确定立即${label}服务器吗？所有在线连接将断开。`
+    : `确定计划在 ${delay} 秒后${label}服务器吗？将立即向全服玩家发送倒计时公告。`;
+  if (!window.confirm(promptText)) return;
+  message('ops-status', '');
+  try {
+    const result = await api(`server/${mode}`, {
+      method: 'POST',
+      body: JSON.stringify({ delaySeconds: delay, reason }),
+    });
+    const text = delay === 0
+      ? `已发起立即${label}（#${result.auditId}）。`
+      : `已计划在 ${delay} 秒后${label}服务器（#${result.auditId}），可随时取消。`;
+    message('ops-status', text);
+    toast(text);
+    await loadOpsStatus();
+  } catch (error) {
+    message('ops-status', error.message, true);
+    toast(error.message, true);
+  }
+}
+
+for (const btn of document.querySelectorAll('[data-ops-delay]')) {
+  btn.addEventListener('click', () => {
+    $('ops-delay').value = btn.dataset.opsDelay;
+  });
+}
+$('ops-restart-btn')?.addEventListener('click', () => triggerServerLifecycle('restart'));
+$('ops-shutdown-btn')?.addEventListener('click', () => triggerServerLifecycle('shutdown'));
+$('ops-cancel-lifecycle')?.addEventListener('click', async () => {
+  message('ops-status', '');
+  try {
+    const result = await api('server/cancel-restart', { method: 'POST', body: '{}' });
+    const text = `已取消计划中的服务器启停任务（#${result.auditId}）。`;
+    message('ops-status', text);
+    toast(text);
+    await loadOpsStatus();
+  } catch (error) {
+    message('ops-status', error.message, true);
+    toast(error.message, true);
+  }
+});
+
 /* ==================== TABS & EVENTS ==================== */
 function switchTab(view) {
   state.view = view;
-  for (const name of ['users', 'broadcast', 'spawn', 'notices', 'settings', 'audit', 'performance']) {
+  for (const name of ['users', 'broadcast', 'spawn', 'notices', 'settings', 'ops', 'audit', 'performance']) {
     $(`${name}-view`).hidden = name !== view;
     $(`${name}-tab`).setAttribute('aria-pressed', String(name === view));
   }
@@ -2290,6 +2634,7 @@ function switchTab(view) {
   }
   if (view === 'settings' && !state.starter) loadStarter();
   if (view === 'settings' && !state.settings) loadSettings();
+  if (view === 'ops') loadOpsStatus();
   if (view === 'audit') loadAudit();
   if (view === 'performance') {
     refreshPerformance();
@@ -2303,6 +2648,7 @@ $('broadcast-tab').addEventListener('click', () => switchTab('broadcast'));
 $('spawn-tab').addEventListener('click', () => switchTab('spawn'));
 $('notices-tab').addEventListener('click', () => switchTab('notices'));
 $('settings-tab').addEventListener('click', () => switchTab('settings'));
+$('ops-tab').addEventListener('click', () => switchTab('ops'));
 $('audit-tab').addEventListener('click', () => switchTab('audit'));
 $('performance-tab').addEventListener('click', () => switchTab('performance'));
 
@@ -2333,6 +2679,7 @@ $('users-next-page').addEventListener('click', () => {
 $('refresh').addEventListener('click', () => {
   if (state.view === 'performance') refreshPerformance();
   else if (state.view === 'spawn') spawnEditor.load(true);
+  else if (state.view === 'ops') loadOpsStatus();
   else if (state.view === 'audit') loadAudit();
   else if (state.view === 'settings') {
     loadSettings();
@@ -2375,6 +2722,7 @@ async function start() {
     state.catalog = result.petals.sort((a, b) => a.type - b.type);
     state.mobs = result.mobs.sort((a, b) => a.type - b.type);
     state.maxLevel = result.maxLevel;
+    state.selfId = result.selfId || '';
     $('level').max = result.maxLevel;
     $('initial-level').max = result.maxLevel;
     $('squad-level-limit').max = result.maxLevel - 1;
@@ -2408,9 +2756,11 @@ setInterval(() => {
 }, 3000);
 setInterval(() => {
   if (state.view === 'performance') refreshPerformance();
+  if (state.view === 'ops' && !document.hidden) loadOpsStatus();
 }, 2000);
 document.addEventListener('visibilitychange', () => {
   if (state.view === 'performance' && !document.hidden) refreshPerformance();
+  if (state.view === 'ops' && !document.hidden) loadOpsStatus();
   if (state.view === 'spawn' && !document.hidden) spawnEditor.refreshPlayers();
 });
 start();

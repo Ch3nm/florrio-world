@@ -18,14 +18,14 @@
     {
       "path": "admin.css",
       "contentType": "text/css; charset=utf-8",
-      "bytes": 43984,
-      "sha256": "e8b200860086065ed6bd05e7dfd00c25770a3c662079f774d3ad9796b875269c"
+      "bytes": 45387,
+      "sha256": "a67ddd005c8f3e1d78ec4f700ffb7a094aeedf68b3e7a19fb4a9a6574c952cfd"
     },
     {
       "path": "admin.js",
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 95493,
-      "sha256": "5f2893044c5f56f029dda26ae436eb4d95fcdf0c6d1ee8ab841ef1d85995e91e"
+      "bytes": 109405,
+      "sha256": "0dbb9bcb042fe874e2940cc8ae432b3807cae2d11c3124446908b48016fc8b10"
     },
     {
       "path": "android-chrome-192x192.png",
@@ -1692,8 +1692,8 @@
     {
       "path": "bootstrap.js",
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 14394,
-      "sha256": "e9a027cf0faef8cf50c3f53a2a5d5b0b4022d6282ec51b7ae63d6f6b8127cb41"
+      "bytes": 12150,
+      "sha256": "5263c2075586bcdef2a4ba951eb5d41027a62ca1b2d4b69578cf13bdf3aab513"
     },
     {
       "path": "catalog.js",
