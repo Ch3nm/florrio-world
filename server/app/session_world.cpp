@@ -86,7 +86,7 @@ void Session::leave_world() {
   }
 }
 
-void Session::sync_world() {
+void Session::sync_world(bool force_home_reset) {
   if (!state_) {
     return;
   }
@@ -113,7 +113,7 @@ void Session::sync_world() {
     return;
   }
   auto* destination = sessions_.router_->world_for(state_->account);
-  if (!destination || destination == state_->world) {
+  if (!destination || (destination == state_->world && !(force_home_reset && !state_->playing))) {
     persist_world_progress();
     return;
   }
