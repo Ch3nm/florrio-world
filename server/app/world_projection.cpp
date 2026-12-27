@@ -198,6 +198,7 @@ void clear_entity_cache(LogicalSession& state) {
   state.last_shop_projection.reset();
   state.last_hel_scoreboard.clear();
   state.last_rift_time_left.reset();
+  state.last_split_handles.clear();
 }
 
 void clear_hel_scoreboard(LogicalSession& state, std::vector<std::uint32_t>& deleted) {
@@ -291,8 +292,15 @@ wire::Equipment projected_equipment(const LogicalSession& state,
     }
     return result;
   }
-  if (entity.owner == state.account) {
+  if (entity.owner == state.active_account()) {
     return state.equipment;
+  }
+  if (state.is_split()) {
+    for (const auto& part : state.split_parts) {
+      if (part.account == entity.owner) {
+        return part.equipment;
+      }
+    }
   }
   wire::Equipment result{};
   if (const auto* saved = published_world(state)->loadout(entity.owner)) {
@@ -520,7 +528,7 @@ void append_petal_slots(LogicalSession& state, std::vector<Bytes>& records) {
   constexpr auto full_health = std::numeric_limits<std::uint8_t>::max();
   constexpr auto ready = std::numeric_limits<std::uint16_t>::max();
   const auto slots = published_world(state)->petal_slot_status(state.life);
-  const auto count = published_world(state)->talent_stats(state.account).slots;
+  const auto count = published_world(state)->talent_stats(state.active_account()).slots;
   for (std::size_t slot = 0; slot < std::min(count, slots.size()); ++slot) {
     // Recorded exhausted charge petals send zero alongside their recharge.
     // Preserve a positive byte for a living petal whose tiny HP floors to zero:
@@ -578,7 +586,7 @@ void append_npc_interaction(LogicalSession& state, std::vector<Bytes>& records, 
   std::optional<wire::AssemblerOffer> offer;
   if (state.playing &&
       state.transfer_animation == LogicalSession::TransferAnimation::none) {
-    if (const auto npc = published_world(state)->nearby_npc(state.account)) {
+    if (const auto npc = published_world(state)->nearby_npc(state.active_account())) {
       switch (npc->map_object) {
         case world::MapObjectKind::trader: flags |= wire::npc_interaction::trader; break;
         case world::MapObjectKind::oracle: flags |= wire::npc_interaction::oracle; break;
@@ -615,6 +623,40 @@ Bytes death_source_record(const LogicalSession& state) {
                                     world::client_rarity(rarity));
   }
   return wire::death_source_delta(view_handle);
+}
+
+bool all_split_parts_dead(const LogicalSession& state) {
+  if (!state.is_split()) return true;
+  const auto world = published_world(state);
+  for (const auto& part : state.split_parts) {
+    const auto* rec = world->players().find_account(part.account);
+    if (rec && rec->phase == sim::PlayerPhase::alive) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<std::uint32_t> collect_split_handles(const LogicalSession& state) {
+  std::vector<std::uint32_t> handles;
+  if (!state.is_split()) return handles;
+  handles.reserve(state.split_parts.size() > 1 ? state.split_parts.size() - 1 : 0);
+  const auto world = published_world(state);
+  // Native client.wasm (f2242, f1558, f1247, f581) already processes view_follow
+  // (the currently controlled flower) separately and iterates view field 48 for
+  // the OTHER split bodies only; including view_follow duplicates self in the
+  // left-side HUD with a zero-length spinning arrow.
+  for (std::size_t idx = 0; idx < state.split_parts.size(); ++idx) {
+    if (idx == state.active_split_part) continue;
+    const auto& part = state.split_parts[idx];
+    const auto* rec = world->players().find_account(part.account);
+    const auto body = rec && rec->body.valid() ? rec->body : part.body;
+    if (const auto handle = visible_handle(state, body);
+        handle && handle != state.entity_handle) {
+      handles.push_back(handle);
+    }
+  }
+  return handles;
 }
 
 std::uint8_t projected_health_flags(const world::WorldEntityView& entity) {
@@ -765,7 +807,7 @@ std::vector<Bytes> world_entity_records(LogicalSession& state, const world::Worl
     if (entity.effect_flags && entity.id != state.body) {
       records.push_back(wire::entity_effect_flags_delta(handle, entity.effect_flags));
     }
-    if (entity.id == state.body && !entity.alive) {
+    if (entity.id == state.body && !entity.alive && all_split_parts_dead(state)) {
       records.push_back(death_source_record(state));
     }
     if (entity.kind == Kind::player) {
@@ -781,11 +823,14 @@ std::vector<Bytes> world_entity_records(LogicalSession& state, const world::Worl
       append_player_status_labels(records, handle, entity);
       records.push_back(wire::player_face_delta(handle, entity.attack, entity.defend, entity.facing,
                                                 entity.appearance_flags));
+      if (entity.flower_skin) {
+        records.push_back(wire::player_skin_delta(handle, entity.flower_skin));
+      }
       const auto talents = projected_talents(state, entity);
       records.push_back(wire::player_talents_delta(handle, talents));
       state.last_talents[entity.id] = talents;
       const auto equipment = projected_equipment(state, entity);
-      records.push_back(wire::equipment_delta(handle, equipment, entity.owner == state.account
+      records.push_back(wire::equipment_delta(handle, equipment, entity.owner == state.active_account()
           ? std::optional{state.selected_loadout} : std::nullopt));
       state.last_equipment[entity.id] = equipment;
     } else if (entity.npc_equipment) {
@@ -820,7 +865,7 @@ bool always_visible_other_petal(world::Petal kind) {
 }
 
 bool hidden_other_petal(const LogicalSession& state, const world::WorldEntityView& entity) {
-  return state.hide_other_petals && entity.owner.valid() && entity.owner != state.account &&
+  return state.hide_other_petals && entity.owner.valid() && !state.owns_account(entity.owner) &&
          (entity.kind == world::EntityKind::petal || entity.kind == world::EntityKind::projectile) &&
          !always_visible_other_petal(entity.petal);
 }
@@ -832,6 +877,15 @@ std::vector<const world::WorldEntityView*> world_interest_entities(const Logical
   PhaseTimer timer{phases.aoi};
   auto ids = published_world(state)->observer_interest(state.account, center, world_interest_extents(state));
   const auto interest_count = ids.size();
+  // Always keep sibling split flowers in the projected view so view field48 handles stay valid.
+  if (state.is_split()) {
+    for (const auto& part : state.split_parts) {
+      const auto* player = published_world(state)->players().find_account(part.account);
+      if (player && player->body.valid()) {
+        ids.push_back(player->body);
+      }
+    }
+  }
   // Native squad/guild minimap references need flower transforms beyond vision.
   for (const auto* accounts : {&state.squad_accounts, &state.guild_accounts}) {
     for (const auto account : *accounts) {
@@ -938,6 +992,11 @@ std::vector<Bytes> world_baseline_records(LogicalSession& state, PhaseDurations&
     state.view_zoom = static_cast<float>(1 / (1 + world->player_stats(state.life).vision_delta));
     state.view_flags = rift_view_flags(state);
     records.push_back(wire::view_delta(32770, state.entity_handle, state.view_flags, state.view_zoom));
+    auto split_handles = collect_split_handles(state);
+    if (!split_handles.empty()) {
+      records.push_back(wire::view_split_entities_delta(view_handle, split_handles));
+    }
+    state.last_split_handles = std::move(split_handles);
     state.follow_pending = false;
     state.world_baseline = true;
   }
@@ -1029,6 +1088,9 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
       if (last->rarity != entity.rarity) {
         records.push_back(wire::player_rarity_delta(handle, world::client_rarity(entity.rarity)));
       }
+      if (last->flower_skin != entity.flower_skin) {
+        records.push_back(wire::player_skin_delta(handle, entity.flower_skin));
+      }
       const auto talents = projected_talents(state, entity);
       if (const auto prior = state.last_talents.find(entity.id);
           prior == state.last_talents.end() || prior->second != talents) {
@@ -1041,7 +1103,7 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
       const auto equipment = projected_equipment(state, entity);
       if (const auto prior = state.last_equipment.find(entity.id);
           prior == state.last_equipment.end() || prior->second != equipment) {
-        records.push_back(wire::equipment_delta(handle, equipment, entity.owner == state.account
+        records.push_back(wire::equipment_delta(handle, equipment, entity.owner == state.active_account()
             ? std::optional{state.selected_loadout} : std::nullopt));
         state.last_equipment[entity.id] = equipment;
       }
@@ -1129,7 +1191,7 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
         last->shield != entity.shield || last->invulnerable != entity.invulnerable) {
       records.push_back(wire::health_delta(handle, entity.health, entity.max_health,
                                            projected_health_flags(entity), entity.shield));
-      if (entity.id == state.body && !entity.alive) {
+      if (entity.id == state.body && !entity.alive && all_split_parts_dead(state)) {
         records.push_back(death_source_record(state));
       }
     }
@@ -1243,6 +1305,11 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
       state.view_flags = flags;
       records.push_back(wire::view_delta(view_handle, state.entity_handle, flags, zoom));
       state.follow_pending = false;
+    }
+    auto split_handles = collect_split_handles(state);
+    if (split_handles != state.last_split_handles) {
+      records.push_back(wire::view_split_entities_delta(view_handle, split_handles));
+      state.last_split_handles = std::move(split_handles);
     }
   }
   append_hel_scoreboard(state, records, deleted);

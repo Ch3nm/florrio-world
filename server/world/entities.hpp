@@ -405,6 +405,7 @@ struct WorldEntityView {
   PlayerStatusBars status_bars{};
   bool invisible{};
   std::optional<Rarity> goggles_rarity;
+  std::uint8_t flower_skin{};
 };
 
 struct PetalStateView {

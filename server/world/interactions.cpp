@@ -15,7 +15,7 @@ InteractionRules::Relation InteractionRules::relation(core::AccountId first,
   if (!first.valid() || !second.valid()) {
     return Relation::unowned;
   }
-  if (first == second) {
+  if (world_.owner_account(first) == world_.owner_account(second)) {
     return Relation::same_owner;
   }
   return pvp_ ? Relation::enemy : Relation::ally;
@@ -121,7 +121,8 @@ bool InteractionRules::pvp_candidate(const EntityProfile& target) const {
 }
 
 bool InteractionRules::pvp_target(core::AccountId owner, const EntityProfile& target) const {
-  if (!owner.valid() || owner == target.owner || !pvp_candidate(target)) {
+  if (!owner.valid() || world_.owner_account(owner) == world_.owner_account(target.owner) ||
+      !pvp_candidate(target)) {
     return false;
   }
   if (pvp_) {

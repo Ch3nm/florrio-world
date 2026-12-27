@@ -143,6 +143,39 @@ struct LogicalSession {
   std::uint64_t publisher_connection{};
   core::LifeId life;
   core::EntityId body;
+  struct SplitPartState {
+    core::AccountId account;
+    core::ConnectionId connection;
+    core::LifeId life;
+    core::EntityId body;
+    wire::Equipment equipment{};
+    core::TalentSet talents;
+    std::uint8_t selected_loadout{};
+  };
+  std::vector<SplitPartState> split_parts;
+  std::size_t active_split_part{};
+  std::vector<std::uint32_t> last_split_handles;
+  std::uint32_t base_player_handle{limits::first_player_entity_handle};
+  [[nodiscard]] bool is_split() const { return split_parts.size() >= 2; }
+  [[nodiscard]] core::AccountId active_account() const {
+    return is_split() && active_split_part < split_parts.size()
+               ? split_parts[active_split_part].account
+               : account;
+  }
+  [[nodiscard]] core::ConnectionId active_connection(std::uint64_t fallback = 0) const {
+    const auto base = core::ConnectionId(control_connection != 0 ? control_connection : fallback);
+    if (is_split() && active_split_part > 0 && active_split_part < split_parts.size()) {
+      return world::split_part_connection(base, static_cast<std::uint8_t>(active_split_part));
+    }
+    return base;
+  }
+  [[nodiscard]] bool owns_account(core::AccountId id) const {
+    if (id == account) return true;
+    for (const auto& part : split_parts) {
+      if (part.account == id) return true;
+    }
+    return false;
+  }
   struct PendingForge {
     std::string operation;
     std::uint32_t type{};
@@ -191,6 +224,7 @@ struct LogicalSession {
   };
   std::map<core::EntityId, RetiringEntity> retiring_entities;
   std::uint64_t profile_version{}, sent_profile_version{}, event_cursor{};
+  bool profile_refresh_pending{};
   // A later profile must not postpone retirement of an earlier, acknowledged one.
   struct ProfileDelivery {
     std::uint32_t tick;
@@ -603,6 +637,15 @@ class Session {
   void handle_passkey(const wire::ClientRequest& request, Feedback& feedback);
   void handle_settings(const wire::ClientRequest& request, Feedback& feedback);
   void handle_equipment(const wire::ClientRequest& request, Feedback& feedback);
+  void begin_split(std::uint8_t splitter_rarity);
+  void sync_split_world();
+  void cycle_split_part();
+  void unsplit_session(bool preserve_active_position = true);
+  bool handle_split_equipment(const wire::ClientRequest& request,
+                              const std::vector<store::EquipmentEntry>& items,
+                              std::optional<std::uint32_t> loadout_index, Feedback& feedback);
+  bool handle_split_talents(const wire::ClientRequest& request,
+                            std::optional<std::uint32_t> talent, Feedback& feedback);
   void handle_npc(const wire::ClientRequest& request, Feedback& feedback);
   void finish_forge();
   Result unsupported(std::uint64_t code, std::string reason);

@@ -1126,6 +1126,7 @@ void WorldRouter::finish_step(std::exception_ptr error) {
   for (const auto& [name, instance] : worlds_) {
     (void)name;
     for (const auto& [account, player] : instance->players().present()) {
+      if (instance->owner_account(account) != account) continue;
       // Departed records remain in old instances. They must not cancel the
       // active instance's entrance timer when those maps advance together.
       if (world_for(account) != instance) continue;

@@ -87,7 +87,7 @@ std::optional<SocialRequest> decode_social(std::uint32_t code,
 }
 core::Vec2 social_position(const LogicalSession& state) {
   if (state.world) {
-    if (const auto* player = published_world(state)->players().find_account(state.account)) {
+    if (const auto* player = published_world(state)->players().find_account(state.active_account())) {
       if (const auto* body = published_world(state)->bodies().find(player->body)) return body->position;
     }
   }
@@ -165,13 +165,13 @@ world::WorldInstance* Sessions::squad_scope(world::WorldInstance* instance) cons
 }
 bool Sessions::squad_eligible(const LogicalSession& state) const {
   const auto* world = social_world(state);
-  return state.playing && world && squads_allowed(read_world(world));
+  return !state.is_split() && state.playing && world && squads_allowed(read_world(world));
 }
 void Sessions::reconcile_squads() {
   std::vector<std::string> departed;
   for (const auto& [identity, id] : squad_members_) {
     const auto player = present(identity);
-    if (!player) {
+    if (!player || player->is_split()) {
       departed.push_back(identity);
       continue;
     }
@@ -188,7 +188,7 @@ void Sessions::reconcile_squads() {
     if (entry.second.squad && !squads_.contains(entry.second.squad)) return true;
     const auto recipient = present(entry.first);
     const auto inviter = present(entry.second.inviter);
-    if (!recipient || !inviter) return true;
+    if (!recipient || !inviter || recipient->is_split() || inviter->is_split()) return true;
     auto* recipient_world = social_world(*recipient);
     auto* inviter_world = social_world(*inviter);
     return !squads_allowed(read_world(recipient_world)) ||
@@ -624,6 +624,14 @@ bool Sessions::invite_squad(LogicalSession& state, const std::string& target) {
     queue_social(state, localized_notice("Chat/CommandError/SquadsNotAllowedInThisMode"));
     return false;
   }
+  if (state.is_split()) {
+    queue_social(state, localized_notice("Chat/Squad/Error/SplittedCannotSquad"));
+    return false;
+  }
+  if (recipient->is_split()) {
+    queue_social(state, localized_notice("Chat/Squad/Error/CannotInviteSplitted"));
+    return false;
+  }
   if (!squad_eligible(state)) {
     queue_social(state, localized_notice("Chat/CommandError/MustHaveFlower"));
     return false;
@@ -704,6 +712,11 @@ void Sessions::join_squad(Squad& squad, LogicalSession& state) {
   queue_social(state, localized_notice("Chat/Squad/Joined"));
 }
 void Sessions::accept_squad(LogicalSession& state) {
+  if (state.is_split()) {
+    squad_invites_.erase(state.identity);
+    queue_social(state, localized_notice("Chat/Squad/Error/SplittedCannotSquad"));
+    return;
+  }
   if (!squads_allowed(read_world(social_world(state)))) {
     squad_invites_.erase(state.identity);
     queue_social(state, localized_notice("Chat/Squad/Error/NotAllowed"));
@@ -720,6 +733,11 @@ void Sessions::accept_squad(LogicalSession& state) {
   if (!inviter) {
     squad_invites_.erase(invite);
     queue_social(state, localized_notice("Chat/CommandError/TargetDisconnected"));
+    return;
+  }
+  if (inviter->is_split()) {
+    squad_invites_.erase(invite);
+    queue_social(state, localized_notice("Chat/Squad/Error/CannotInviteSplitted"));
     return;
   }
   const auto inviter_membership = squad_members_.find(invite->second.inviter);
@@ -825,7 +843,7 @@ void Sessions::accept_squad(LogicalSession& state) {
   join_squad(squads_.at(squad_id), state);
 }
 void Sessions::match_squad(LogicalSession& state) {
-  if (!state.social_settings.auto_join_squads || !state.playing ||
+  if (state.is_split() || !state.social_settings.auto_join_squads || !state.playing ||
       state.squad_auto_after > std::chrono::steady_clock::now() ||
       squad_members_.contains(state.identity) || squad_invites_.contains(state.identity)) return;
   const auto alive = [&](const LogicalSession& session, const world::WorldInstance* world) {
@@ -840,8 +858,8 @@ void Sessions::match_squad(LogicalSession& state) {
     SquadCandidates candidates;
     for (const auto& [identity, weak] : by_identity_) {
       auto candidate = weak.lock();
-      if (!candidate || !candidate->playing || candidate->connections.empty() ||
-          !candidate->social_settings.auto_join_squads) continue;
+      if (!candidate || candidate->is_split() || !candidate->playing ||
+          candidate->connections.empty() || !candidate->social_settings.auto_join_squads) continue;
       const auto* instance = social_world(*candidate);
       if (alive(*candidate, instance)) candidates[instance].push_back(std::move(candidate));
     }

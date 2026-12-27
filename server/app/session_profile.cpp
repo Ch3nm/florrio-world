@@ -32,7 +32,22 @@ wire::Equipment stored_equipment(store::Guests& guests, const std::string& ident
 void refresh_loadout(LogicalSession& state, store::Guests& guests) {
   state.last_equipment.erase(state.body);
   state.last_talents.erase(state.body);
-  state.equipment = stored_equipment(guests, state.identity);
+  const auto persisted = stored_equipment(guests, state.identity);
+  if (state.is_split()) {
+    auto& primary = state.split_parts[0];
+    primary.equipment = persisted;
+    primary.talents = guests.talents(state.identity);
+    state.last_equipment.erase(primary.body);
+    state.last_talents.erase(primary.body);
+    if (state.active_split_part == 0) {
+      state.equipment = persisted;
+    }
+    if (state.world) {
+      state.world->enqueue_loadout(state.account, world_loadout(persisted));
+    }
+    return;
+  }
+  state.equipment = persisted;
   state.deferred_equipment_resize =
       !guests.transient() &&
       guests.equipment_slots(state.identity) !=
@@ -190,6 +205,7 @@ bool Session::append_profile_commands(std::vector<wire::ReliableCommand>& comman
   commands.push_back({++state.reliable_sequence, wire::profile_command(profile)});
   state.sent_profile_version = state.profile_version;
   state.ban_profile_pending = false;
+  state.profile_refresh_pending = false;
   state.track_profile(tick);
   return true;
 }
@@ -230,6 +246,13 @@ wire::GuestProfile stored_profile(store::Guests& guests, const LogicalSession& s
   }
   if (read_version) *read_version = cached->version;
   auto result = cached->profile;
+  if (state.is_split() && state.active_split_part > 0 &&
+      state.active_split_part < state.split_parts.size()) {
+    result.talents.fill(0);
+    for (const auto id : state.split_parts[state.active_split_part].talents) {
+      result.talents.at(id / 8) |= static_cast<std::uint8_t>(1u << (id % 8));
+    }
+  }
   if (guests.transient()) result.experience = 0;
   result.nickname = state.name;
   result.ban_until = state.ban_until;
@@ -309,6 +332,11 @@ void Sessions::bind_identity(LogicalSession& state, const std::string& identity)
   guests_.settle_equipment_slots(identity);
   state.equipment = stored_equipment(guests_, identity);
   state.deferred_equipment_resize = false;
+  state.split_parts.clear();
+  state.active_split_part = 0;
+  state.last_split_handles.clear();
+  state.base_player_handle = limits::first_player_entity_handle;
+  state.entity_handle = state.base_player_handle;
   const auto saved_world = guests_.world_progress(identity);
   if (router_) {
     router_->restore_hel_until(state.account, guests_.hel_until(identity));
