@@ -120,7 +120,10 @@ try {
 
   const manager = await pageFor(admin);
   const stale = await pageFor(admin);
+  await reporter.bringToFront();
   await reporter.locator('.replies summary').click();
+  // Opening the panel starts a fetch that temporarily disables the reply form.
+  await text(reporter, '.replies > .message', '暂无回复。');
   await reporter.locator('.reply-input').fill('<img src=x onerror=alert(1)>\n普通玩家回复');
   await reporter.getByRole('button', { name: '发送回复' }).click();
   await text(reporter, '.reply-list', '普通玩家回复');
@@ -141,6 +144,7 @@ try {
   await text(anonymous, '.reply-list', '普通玩家回复');
   assert.equal(await anonymous.locator('.reply-form').count(), 0);
   await manager.locator('.replies summary').click();
+  await text(manager, '.reply-list', '普通玩家回复');
   await manager.locator('.reply-input').fill('管理员回复：正在排查');
   await manager.getByRole('button', { name: '发送回复' }).click();
   await text(manager, '.reply-list', '正在排查');
@@ -170,6 +174,8 @@ try {
     await layout(settings);
     await settings.screenshot({ path: path.join(output, `reward-settings-${width}.png`), fullPage: true });
   }
+  await settings.close();
+  await manager.bringToFront();
   await manager.getByRole('button', { name: '发放奖励', exact: true }).click();
   await text(manager, '.reward', rewardLabel);
   assert.equal(await manager.getByRole('button', { name: '发放奖励', exact: true }).count(), 0);
@@ -327,6 +333,7 @@ try {
   await manager.locator('.moderation').first().waitFor({ state: 'hidden' });
   assert.ok(await manager.locator('#submit').isEnabled());
   await manager.locator('.replies summary').first().click();
+  await text(manager, '.replies[open] > .message', '暂无回复。');
   await manager.locator('.reply-input').first().fill('权限撤销后仍可回复');
   await manager.getByRole('button', { name: '发送回复' }).first().click();
   await text(manager, '.reply-list', '权限撤销后仍可回复');

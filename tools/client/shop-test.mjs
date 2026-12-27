@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { launchBrowser, observedPage } from './browser.mjs';
 import { startWorldHost } from './serve.mjs';
-import { readNativeUi, skipNativePasskey } from './native-ui.mjs';
+import { readNativeUi, skipNativePasskey, toolbarButton } from './native-ui.mjs';
 
 // Seed only the isolated server database. Every shop pixel, click, request and
 // account update below uses the unmodified client.
@@ -82,7 +82,11 @@ try {
     await until(async () => (await (await fetch(host.url + 'world/test/state')).json()).connections,
       rows => rows.some(row => row.session?.playing), 'native Ready');
   };
-  const openShop = async () => { await clickAt(164, 27); await label("Today's offers:"); };
+  const openShop = async () => {
+    const button = await toolbarButton(page, 'Shop');
+    await clickAt(button.x, button.y);
+    await label("Today's offers:");
+  };
   await enter();
   await until(native, row => row.stars === 5000, 'login Stars in native profile');
   assert.equal(profile().stars, 5000);

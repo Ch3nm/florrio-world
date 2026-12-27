@@ -4,8 +4,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { observedPage } from './browser.mjs';
 import { readWorld, waitWorld } from './world-observation.mjs';
 import { readCombatScene } from './combat-observation.mjs';
-import { readPortalScene, startPortalMotionSampling, waitMapScene } from './map-observation.mjs';
-import { readNativeUi } from './native-ui.mjs';
+import { hasPortalOvershoot, readPortalScene, startPortalMotionSampling, waitMapScene } from './map-observation.mjs';
+import { toolbarButton } from './native-ui.mjs';
 import { runtimeLayout } from './runtime-layout.mjs';
 
 const MAPS = [
@@ -109,21 +109,6 @@ export function travelCases({
   };
   const fixture = (observed, name, extra = '') =>
     post(`fixture?name=${name}&group=${observed.group}${extra}`);
-  const toolbarButton = async (observed, tooltip) => {
-    // Optional native toolbar controls move Abandon between columns. Hover the
-    // actual controls and require the native tooltip before choosing a target.
-    const seen = [];
-    for (let x = 27; x < 400; x += 46) {
-      const since = await observed.page.evaluate(() => performance.now());
-      await observed.page.mouse.move(x, 27);
-      await observed.page.waitForTimeout(120);
-      const labels = (await readNativeUi(observed.page)).filter(label => label.at > since);
-      seen.push({ x, labels: labels.filter(label => label.y < 100).map(label => label.text) });
-      const label = labels.find(label => label.text === tooltip);
-      if (label) return { x, y: 27, tooltip: label, seen };
-    }
-    throw new Error(`Original toolbar tooltip ${tooltip} was absent: ${JSON.stringify(seen)}`);
-  };
   const transfer = async (observed, map, mapType, key, prepareDestination) => {
     // Controlled-clock cases must apply any queued reconnect/controller change
     // before requesting an authority transfer.
@@ -665,6 +650,13 @@ export function travelCases({
       const garden = await readPortalScene(observed.page);
       assert.equal(garden.portals.length, gardenGates, 'Enabled Garden gates were not projected');
       stages.push({ stage: 'garden', scene: garden });
+      // Clear both maps before the gate transfer. A mob can break a sampled
+      // petal mid-spin or kill the flower during reconnect. The fixture also
+      // moves the player to spawn, so apply it before entering at the gate.
+      assert.equal((await fixture(observed, 'empty')).queued, true);
+      await transfer(observed, 'training_grounds', 0, 'portal-setup-training');
+      assert.equal((await fixture(observed, 'empty')).queued, true);
+      await transfer(observed, 'garden', 1, 'portal-setup-garden');
       await post(
         `transfer?group=${observed.group}&map=training_grounds&warp=to_garden&operation=portal-training`,
       );
@@ -709,8 +701,7 @@ export function travelCases({
           const gate = scene.portals[0];
           const dx = gate.x - scene.player.x, dy = gate.y - scene.player.y;
           const length = Math.max(1, Math.hypot(dx, dy));
-          // Aim at the actual gate. A straight horizontal return can miss a
-          // 100-unit entrance after a Bee's vertical contact impulse.
+          // Aim at the actual gate even if the departure was off-center.
           await observed.page.mouse.move(640 + 350 * dx / length + (entrancePointer++ % 2),
             450 + 350 * dy / length);
           await observed.page.evaluate(() => new Promise(resolve =>
@@ -756,16 +747,13 @@ export function travelCases({
         frames.map(() => spinning.portals[0]));
       const radii = frames.map(frame => Math.hypot(
         frame.player.x - spinning.portals[0].x, frame.player.y - spinning.portals[0].y));
-      const minimumRadius = Math.min(...radii);
-      const closest = radii.indexOf(minimumRadius);
-      const radiusAfterCrossing = Math.max(...radii.slice(closest));
       stages.push({ stage: 'departure', before: spinning, visibleSpin, totalRotation, flowerOrbit,
         radii, sourceMotion, motionSamples: frames });
       // The recordings first fall inward, overshoot, then orbit. Requiring a
       // constant -10.6rad/s from entrance incorrectly accepted the old fake circle.
       assert.ok(flowerOrbit < -4,
         `Spinning flower froze instead of orbiting its source portal: ${flowerOrbit}`);
-      assert.ok(minimumRadius < radii[0] * .6 && radiusAfterCrossing > minimumRadius + 8,
+      assert.ok(hasPortalOvershoot(radii),
         `Entrance lost its inward acceleration and overshoot: ${JSON.stringify(radii)}`);
       assert.ok(sourceMotion.every(value => value.mapId === 'training_grounds' && value.playing),
         'Source authority left the world before its visible entrance charge');
@@ -776,7 +764,7 @@ export function travelCases({
         'Only the presentation moved; the authoritative source flower froze');
       assert.ok(spinning.petals.length > 0, 'Expected live source petals before transfer');
       const petalOrbits = spinning.petals.map(({ handle }) => {
-        const points = frames.map((frame) => frame.petals.find((petal) => petal.handle === handle));
+        const points = frames.map((frame) => frame.petals.find((petal) => petal?.handle === handle));
         assert.ok(points.every(Boolean), 'Source petal vanished during visible spin');
         const angle = sweep(points, frames.map((frame) => frame.player));
         assert.ok(angle > 0.6, `Petal ${handle} stopped orbiting its flower: ${angle}`);
@@ -874,7 +862,7 @@ export function travelCases({
       const submapBefore = await session(observed.group);
       assert.equal(submapBefore.mapId, 'training_grounds',
         'Brief reconnect must retain the destination submap');
-      const submapAbandon = await toolbarButton(observed, 'Abandon game');
+      const submapAbandon = await toolbarButton(observed.page, 'Abandon game');
       await observed.page.mouse.click(submapAbandon.x, submapAbandon.y, { delay: 60 });
       await waitWorld(observed.page,
         world => world.mapType === 0 && world.viewFlags === 4 && !world.followedEntity,
@@ -918,7 +906,7 @@ export function travelCases({
 
       await post(`transfer?group=${observed.group}&map=training_grounds&warp=to_garden&operation=portal-leave-source`);
       await waitMapScene(observed.page, 0);
-      const abandon = await toolbarButton(observed, 'Abandon game');
+      const abandon = await toolbarButton(observed.page, 'Abandon game');
       stages.push({ stage: 'abandon-control', abandon });
       await observed.page.mouse.move(640, 450);
       await post(`transfer?group=${observed.group}&map=garden&operation=portal-exit`);
@@ -961,6 +949,8 @@ export function travelCases({
       'current controller after transfer/reconnect');
     try {
       const first = await transfer(observed, 'desert', 2, 'reconnect-desert');
+      // Keep the transferred life out of random combat while sockets reconnect.
+      assert.equal((await fixture(observed, 'empty')).queued, true);
       const beforeReplay = await connected();
       const operationReplay = await post(
         `transfer?group=${observed.group}&map=desert&operation=reconnect-desert`,

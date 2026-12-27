@@ -74,11 +74,19 @@ try {
     await page.mouse.up();
     await page.waitForTimeout(350);
   };
+  const inventoryPetal = async text => {
+    // Drops can shift the Common row. Ignore the same labels on equipped slots.
+    const label = await until(async () => (await readNativeUi(page, 150))
+      .find(item => item.text === text && item.x < 415 && item.y > 800),
+      Boolean, `inventory ${text}`);
+    return [label.x, label.y - 12];
+  };
   const inventory = async open => {
     await page.waitForTimeout(550);
-    const shown = (await readNativeUi(page, 100)).some(label => label.text === 'Inventory');
-    if (shown !== open) {
-      const target = open ? [33, 742] : [390, 702];
+    const title = (await readNativeUi(page, 100)).find(label => label.text === 'Inventory');
+    if (Boolean(title) !== open) {
+      // The close button follows the title as the number of rarity rows changes.
+      const target = open ? [33, 742] : [390, title.y];
       await page.mouse.move(...target);
       await page.waitForTimeout(100);
       await page.mouse.click(...target, { delay: 80 });
@@ -113,7 +121,7 @@ try {
   await until(async () => sql('SELECT slot FROM equipment WHERE slot=1'),
     rows => rows.length === 0, 'unlocked petal removal control');
   await inventory(true);
-  await drag([209, 846], [573, 801]);
+  await drag(await inventoryPetal('Basic'), [573, 801]);
   await until(async () => sql('SELECT type FROM equipment WHERE slot=1'),
     rows => rows[0]?.type === 1, 'unlocked petal replacement control');
   await inventory(false);
@@ -145,7 +153,7 @@ try {
   await drag([506, 801], [245, 730]);
   await snapshot('remove-locked');
   await inventory(true);
-  await drag([269, 846], [506, 801]);
+  await drag(await inventoryPetal('Rose'), [506, 801]);
   await snapshot('replace-locked');
   await inventory(false);
   await page.mouse.move(640, 450);

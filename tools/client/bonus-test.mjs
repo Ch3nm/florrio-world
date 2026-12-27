@@ -5,10 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { launchBrowser, observedPage } from './browser.mjs';
 import { startWorldHost } from './serve.mjs';
-import { readNativeUi, skipNativePasskey } from './native-ui.mjs';
+import { readNativeUi, skipNativePasskey, toolbarButton } from './native-ui.mjs';
 
-// Only the isolated database fixture is seeded. Controls, network requests and
-// all Bonus pixels belong to the original client.
+// Use a disposable profile and an empty world. Bonus controls, requests and
+// pixels belong to the original client.
 const temporary = await mkdtemp(path.join(os.tmpdir(), 'world-bonus-browser-'));
 const database = path.join(temporary, 'guests.sqlite');
 const output = path.resolve(process.env.WORLD_BONUS_OUTPUT || 'reports/local/bonus');
@@ -75,13 +75,20 @@ try {
       await click('Ready');
       await page.waitForTimeout(400);
       const state = await (await fetch(host.url + 'world/test/state')).json();
-      if (state.connections.some(c => c.session?.playing && c.session.life)) return;
+      const player = state.connections.find(c => c.session?.playing && c.session.life);
+      if (!player) continue;
+      // Keep random combat from killing the flower while the Shop is open.
+      const fixture = await fetch(host.url + `world/test/fixture?name=empty&group=${player.session.group}`,
+        { method: 'POST' });
+      assert.equal(fixture.status, 200);
+      assert.equal((await fixture.json()).queued, true);
+      return;
     }
     throw new Error('Original Ready did not spawn a flower');
   };
   const openBonus = async () => {
-    // The native Shop entry is the star icon in the 1280x900 world view.
-    await clickAt(164, 27);
+    const button = await toolbarButton(page, 'Shop');
+    await clickAt(button.x, button.y);
     await click('Bonus');
     await label('Earn bonus drops');
   };
