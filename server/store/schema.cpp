@@ -497,6 +497,19 @@ constexpr const char* migrations[] = {
     "FROM world_settings;"
     "DROP TABLE world_settings;"
     "ALTER TABLE world_settings_new RENAME TO world_settings;",
+
+    // Version 48: per-account talent presets (slots 0..4) and extended UI preferences.
+    "CREATE TABLE IF NOT EXISTS talent_presets("
+    "account TEXT NOT NULL REFERENCES profiles(account) ON DELETE CASCADE,"
+    "slot INTEGER NOT NULL CHECK(typeof(slot)='integer' AND slot BETWEEN 0 AND 4),"
+    "talents TEXT NOT NULL,"
+    "PRIMARY KEY(account,slot));"
+    "CREATE TABLE IF NOT EXISTS player_ui_preferences("
+    "account TEXT PRIMARY KEY REFERENCES profiles(account) ON DELETE CASCADE,"
+    "auto_switch_talents INTEGER NOT NULL DEFAULT 0 CHECK(auto_switch_talents IN(0,1)),"
+    "hide_low_rarity_drops INTEGER NOT NULL DEFAULT 0 CHECK(hide_low_rarity_drops IN(0,1)),"
+    "active_talent_preset INTEGER NOT NULL DEFAULT -1 "
+    "CHECK(typeof(active_talent_preset)='integer' AND active_talent_preset BETWEEN -1 AND 4));",
 };
 constexpr int latest_schema = static_cast<int>(std::size(migrations));
 

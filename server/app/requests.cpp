@@ -575,8 +575,15 @@ void Session::handle_settings(const wire::ClientRequest& request, Feedback& feed
     }
     if (!outcome.error.empty()) {
       feedback.reject(outcome.error);
-    } else if (settings.hide_other_petals) {
-      state_->hide_other_petals = *settings.hide_other_petals;
+    } else {
+      if (settings.hide_other_petals) {
+        state_->hide_other_petals = *settings.hide_other_petals;
+      }
+      if (outcome.committed && !outcome.replayed && state_->ui_preferences.auto_switch_talents &&
+          loadouts.size() == 1 && loadouts[0].index < 5) {
+        sessions_.guests_.save_talent_preset(state_->identity, loadouts[0].index, std::nullopt,
+                                             false);
+      }
     }
     feedback.settings_changed = true;
   }
@@ -656,6 +663,26 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
                             ? state_->world->locked_bandage_slot(state_->account)
                             : std::nullopt;
     if (valid) {
+      if (request.command == client_command::select_loadout && loadout_index &&
+          *loadout_index < 5 && state_->ui_preferences.auto_switch_talents) {
+        const auto saved_settings = sessions_.guests_.settings(state_->identity);
+        if (saved_settings.auto_save && state_->selected_loadout < 5 &&
+            state_->selected_loadout != *loadout_index) {
+          sessions_.guests_.save_talent_preset(state_->identity, state_->selected_loadout,
+                                               std::nullopt, false);
+        }
+        const auto switched = sessions_.guests_.apply_talent_preset(
+            state_->identity, *loadout_index,
+            locked ? static_cast<std::uint32_t>(*locked + 1) : 0);
+        if (switched.committed) {
+          state_->ui_preferences.active_talent_preset = static_cast<int>(*loadout_index);
+          if (state_->world) {
+            state_->world->enqueue_talents(state_->account,
+                                           sessions_.guests_.talents(state_->identity));
+          }
+          clear_petal_slots(*state_, state_->pending_deletions);
+        }
+      }
       outcome = sessions_.guests_.change_equipment(
           state_->identity, key, equipment_operation(request.command), items, loadout_index, locked);
     } else {

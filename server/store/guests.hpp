@@ -298,6 +298,19 @@ struct SocialSettings {
   bool operator==(const SocialSettings&) const = default;
 };
 
+struct PlayerUiPreferences {
+  bool auto_switch_talents{false};
+  bool hide_low_rarity_drops{false};
+  int active_talent_preset{-1};
+  bool operator==(const PlayerUiPreferences&) const = default;
+};
+
+struct TalentPreset {
+  std::uint32_t slot{};
+  core::TalentSet talents;
+  bool operator==(const TalentPreset&) const = default;
+};
+
 struct EconomyResult {
   bool committed{}, replayed{}, success{};
   std::uint64_t version{};
@@ -629,6 +642,15 @@ class Guests {
   EconomyResult change_talents(const std::string& token, const std::string& key,
                               std::optional<std::uint32_t> talent, bool unlock = true,
                               std::uint32_t minimum_slots = 0);
+  [[nodiscard]] PlayerUiPreferences ui_preferences(const std::string& token) const;
+  bool save_ui_preferences(const std::string& token, const PlayerUiPreferences& preferences);
+  [[nodiscard]] std::vector<TalentPreset> talent_presets(const std::string& token) const;
+  bool save_talent_preset(const std::string& token, std::uint32_t slot,
+                          std::optional<core::TalentSet> explicit_talents = std::nullopt,
+                          bool set_active = true);
+  bool delete_talent_preset(const std::string& token, std::uint32_t slot);
+  EconomyResult apply_talent_preset(const std::string& token, std::uint32_t slot,
+                                    std::uint32_t minimum_slots = 0);
   // The permanent nickname is empty until the original client's name dialog
   // commits once. A committed name is never replaced by a later request.
   [[nodiscard]] std::string name(const std::string& token) const;

@@ -5246,6 +5246,92 @@ void ankh_teleport_camera_sync(const std::filesystem::path& path) {
                   observer.snapped_transforms.end(),
           "Other observers must still receive snap_transform for the teleported flower");
 }
+
+void auto_switch_talents_and_hide_low_rarity_drops(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  auto world = florr::test::empty_world();
+  app::Sessions sessions(guests, &world);
+  Client client(sessions);
+  const auto identity = guests.identify("").token;
+  guests.record_mob_defeat(identity, "seed-xp", 1, 0, 50000000);
+  require(guests.pickup(identity, "seed-rose", 5, 0, 6).committed, "Seed roses");
+  client.identify(identity);
+  client.send(requests({{1, client_command::ready, {1}}}));
+  advance(world, client);
+  const auto body = world.players().find_account(client.session.account())->body;
+  const auto origin = world.bodies().find(body)->position;
+
+  // Spawn Epic (below Legendary), Legendary, and Mythic drops nearby.
+  world.spawn_drop(w::Petal::basic, w::Rarity::epic, origin + core::Vec2{220, 0},
+                   client.session.account(), 11);
+  world.spawn_drop(w::Petal::basic, w::Rarity::legendary, origin + core::Vec2{240, 0},
+                   client.session.account(), 12);
+  world.spawn_drop(w::Petal::basic, w::Rarity::mythic, origin + core::Vec2{260, 0},
+                   client.session.account(), 13);
+  advance(world, client);
+  const auto has_drop = [&](std::uint32_t count) {
+    return std::ranges::any_of(client.entities, [&](const auto& entry) {
+      return entry.second.drop && entry.second.drop_count == count;
+    });
+  };
+  require(has_drop(11) && has_drop(12) && has_drop(13),
+          "All drop rarities must be visible before hiding drops below Legendary");
+
+  require(sessions.set_ui_preferences(identity, std::nullopt, true),
+          "Enable hide_low_rarity_drops");
+  advance(world, client);
+  require(!has_drop(11) && has_drop(12) && has_drop(13),
+          "Hiding drops below Legendary must hide Epic while keeping Legendary and Mythic visible");
+
+  require(sessions.set_ui_preferences(identity, std::nullopt, false),
+          "Disable hide_low_rarity_drops");
+  advance(world, client);
+  require(has_drop(11) && has_drop(12) && has_drop(13),
+          "Disabling hide_low_rarity_drops must immediately restore Epic drops");
+
+  // Save Talent Preset 0 = 6 slots + Health 1/2 ({7, 12, 13}) and Preset 1 = Reload 1/2 ({32, 33}).
+  require(guests.save_talent_preset(identity, 0, florr::core::TalentSet{7, 12, 13}, false) &&
+              guests.save_talent_preset(identity, 1, florr::core::TalentSet{32, 33}, false),
+          "Seed two talent presets");
+  const auto applied = sessions.mutate_talent_preset(identity, "load", 0);
+  require(applied.ok && applied.active_slot == 0 &&
+              guests.talents(identity) == florr::core::TalentSet{7, 12, 13},
+          "Loading talent preset 0 via session API must apply immediately");
+  advance(world, client);
+  require(guests.equipment_slots(identity) == 6, "Preset 0 must unlock 6 equipment slots");
+
+  // Enable auto_switch_talents and switch loadouts via native select_loadout.
+  require(sessions.set_ui_preferences(identity, true, std::nullopt),
+          "Enable auto_switch_talents");
+  auto selection = [](std::uint8_t index, const wire::Equipment& equipment) {
+    wire::Writer fields;
+    fields.u8(index);
+    for (const auto& item : equipment) {
+      fields.varuint(item.type);
+      if (item.type) fields.u8(item.rarity);
+    }
+    return fields.bytes;
+  };
+  wire::Equipment eq1{};
+  eq1[0] = {5, 0};
+  client.send(requests({{2, client_command::select_loadout, selection(1, eq1)}}));
+  advance(world, client);
+  require(guests.talents(identity) == florr::core::TalentSet{32, 33} &&
+              guests.ui_preferences(identity).active_talent_preset == 1 &&
+              guests.equipment_slots(identity) == 5,
+          "Switching to Loadout 1 must auto-switch to Talent Preset 1");
+
+  // Switching back to Loadout 0 with a 6th petal in slot 5 must unlock slot 5 via Preset 0 FIRST.
+  wire::Equipment eq0{};
+  for (std::size_t i = 0; i < 6; ++i) eq0[i] = {5, 0};
+  client.send(requests({{3, client_command::select_loadout, selection(0, eq0)}}));
+  advance(world, client);
+  require(guests.talents(identity) == florr::core::TalentSet{7, 12, 13} &&
+              guests.ui_preferences(identity).active_talent_preset == 0 &&
+              guests.equipment_slots(identity) == 6 &&
+              guests.equipment(identity).size() == 6,
+          "Switching to Loadout 0 must restore 6-slot Talent Preset 0 before equipping all 6 petals");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5319,6 +5405,7 @@ int main(int argc, char** argv) {
     ankh_teleport_camera_sync(temporary.path / "ankh-teleport-camera.sqlite");
     mob_gallery_and_progression(temporary.path / "gallery.sqlite");
     pharaoh_gallery_and_progression(temporary.path / "pharaoh-gallery.sqlite");
+    auto_switch_talents_and_hide_low_rarity_drops(temporary.path / "talent-presets-and-drops.sqlite");
     std::cout
         << "Real Garden sessions: Ready, input, Continue, replacement, pickup ACK and restart passed\n";
   } catch (const std::exception& error) {
