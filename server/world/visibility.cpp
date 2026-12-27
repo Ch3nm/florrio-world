@@ -36,7 +36,9 @@ std::optional<WorldEntityView> WorldInstance::view(core::EntityId id) const {
   if (brain) {
     segment_leader = brain->attached.valid() ? brain->attached : brain->leader;
     mob_state = static_cast<std::uint8_t>(
-        (brain->aggro ? 1 : 0) | (brain->lay_pause_until > elapsed_ || brain->defensive ? 2 : 0));
+        (brain->aggro ? 1 : 0) |
+        (brain->lay_pause_until > elapsed_ || brain->defensive ? 2 : 0) |
+        (value->corrupted_digger ? 4 : 0));
     if (brain->shooter_special != ShooterSpecial::none && elapsed_ + 1e-9 < brain->special_started) {
       mob_state |= brain->shooter_special == ShooterSpecial::summon ? 2 : 4;
     }

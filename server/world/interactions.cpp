@@ -104,7 +104,8 @@ bool InteractionRules::player_side_target(const EntityProfile& target) {
       return is_friendly_body(target);
     case EntityKind::petal:
       return !target.hostile && target.health > 0 &&
-             (target.orbit || target.web_flight || target.petal == Petal::wax);
+             (target.orbit || target.web_flight || target.petal == Petal::wax ||
+              target.petal == Petal::moon);
     case EntityKind::drop:
     case EntityKind::npc:
       return false;
@@ -165,7 +166,9 @@ bool InteractionRules::can_target(AttackSource source, const EntityProfile& targ
       }
       [[fallthrough]];
     case Attack::ground:
-      if (target.kind != EntityKind::player && target.kind != EntityKind::mob) {
+      if (target.kind != EntityKind::player && target.kind != EntityKind::mob &&
+          !(target.kind == EntityKind::petal &&
+            (target.petal == Petal::moon || target.petal == Petal::wax))) {
         return false;
       }
       break;
@@ -198,6 +201,9 @@ bool InteractionRules::radiation_target(std::optional<core::LifeId> life,
 }
 
 bool InteractionRules::uses_summon_ai(const EntityProfile& mob, const MobBehavior& behavior) {
+  if (mob.corrupted_digger) {
+    return false;
+  }
   return mob.owner.valid() || behavior.aggro == MobAggro::ally;
 }
 
@@ -211,6 +217,9 @@ bool InteractionRules::summon_target(const EntityProfile& source, const EntityPr
   }
   if (target.invisible && !world_.can_see_ghost(source.owner, target)) {
     return false;
+  }
+  if (target.corrupted_digger) {
+    return true;
   }
   if (target.owner.valid()) {
     switch (relation(source.owner, target.owner)) {
@@ -252,7 +261,9 @@ bool InteractionRules::wild_target(Mob attacker, const EntityProfile& target) co
     return false;
   }
   return is_friendly_body(target) || target.mob == Mob::gambler ||
-         ((attacker == Mob::gambler || attacker == Mob::mecha_flower) && combat_mob(target));
+         ((attacker == Mob::gambler || attacker == Mob::mecha_flower ||
+           attacker == Mob::digger) &&
+          combat_mob(target));
 }
 
 }  // namespace florr::world

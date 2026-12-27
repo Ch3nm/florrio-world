@@ -607,7 +607,7 @@ class Session {
   void append_profile_update(std::vector<Bytes>& frames, std::uint32_t tick);
   void refresh_equipment();
   std::string select_start_map(std::uint32_t selector);
-  void sync_world();
+  void sync_world(bool force_home_reset = false);
   void settle_equipment_slots();
   void persist_world_progress();
 };

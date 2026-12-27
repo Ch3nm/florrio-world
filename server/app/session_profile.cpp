@@ -644,7 +644,7 @@ std::string Session::select_start_map(std::uint32_t selector) {
     return "map-unavailable";
   }
   state_->world_progress_pending = true;
-  sync_world();
+  sync_world(true);
   return {};
 }
 

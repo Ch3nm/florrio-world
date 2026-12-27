@@ -700,7 +700,7 @@ bool WorldRouter::select_start_map(core::AccountId account, const std::string& m
   if (!destination) return false;
   for (const auto& [name, instance] : worlds_) {
     (void)name;
-    if (instance != destination) instance->clear_checkpoint(account);
+    instance->clear_checkpoint(account);
     instance->set_reentry_point(account, std::nullopt);
   }
   selected_maps_[account] = map;
@@ -708,13 +708,11 @@ bool WorldRouter::select_start_map(core::AccountId account, const std::string& m
   // A committed transfer already moved ownership. Abandoning that run from
   // home closes its projection wait so a future run can use portals again.
   confirm_projection(account, *source);
-  if (source != destination) {
-    // A fresh document can reach the home page while its previous document's
-    // player still exists. Release that life before another Ready can join.
-    source->expire_account(account);
-    enter_start_map(account, *destination);
-    release_private_world(account);
-  }
+  // Release any previous/dead life and re-enter the selected start map so even
+  // re-selecting the current map returns the player to its initial spawn point.
+  source->expire_account(account);
+  enter_start_map(account, *destination);
+  release_private_world(account);
   return true;
 }
 void WorldRouter::set_mark_handler(std::function<bool(core::AccountId, double)> handler,
