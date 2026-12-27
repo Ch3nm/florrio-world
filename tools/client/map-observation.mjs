@@ -3,6 +3,17 @@ import { readWorld, readWorldScene } from './world-observation.mjs';
 import { readCombatScene } from './combat-observation.mjs';
 import { runtimeLayout } from './runtime-layout.mjs';
 
+// A later orbit can pass closer to the gate than the first inward swing.
+// Check each rebound against the minimum reached before it.
+export function hasPortalOvershoot(radii) {
+  let closest = Infinity;
+  for (const radius of radii) {
+    closest = Math.min(closest, radius);
+    if (closest < radii[0] * 0.6 && radius > closest + 8) return true;
+  }
+  return false;
+}
+
 // Original f1416 registers portal components; f1986 renders the world.
 // This reads their original state and canvas without calling any client handler.
 export async function readPortalScene(page) {
