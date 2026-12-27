@@ -1760,8 +1760,8 @@
       const u = Math.max(0.55, panel.width / 580);
       const validClose = closeBtn && closeBtn.width >= 12 && closeBtn.width <= 44;
       const borderW = validClose && closeBtn.lineWidth > 0
-        ? Math.max(1.8, Math.min(4.5, closeBtn.lineWidth))
-        : Math.max(2.2, 2.8 * u);
+        ? Math.max(2.5, Math.min(5.5, closeBtn.lineWidth))
+        : Math.max(3.6, 4.4 * u);
       const btnSize = validClose
         ? Math.max(14, Math.min(34, (closeBtn.width + closeBtn.height) / 2))
         : Math.round(21.5 * u);
@@ -1811,36 +1811,37 @@
             pointerY >= rect.top - borderW * 0.5 && pointerY <= rect.bottom + borderW * 0.5;
           if (hover) hoveredBtn = { rect, info, saved, active };
 
+          // Match native florr.io blue button palette (#5a9fdb body, #4981b1 border,
+          // #518fc5 active) and native draw order: stroke() BEFORE fill() so only the
+          // outer half of borderW is visible (~2px crisp border, full bright body).
           const fill = hover
-            ? '#64aee8'
+            ? '#69ace6'
             : active
-              ? '#56a3e3'
-              : saved
-                ? '#4c96d6'
-                : '#4482ba';
-          const border = active ? '#2d5f8f' : '#3872a6';
+              ? '#518fc5'
+              : '#5a9fdb';
+          const border = '#4981b1';
 
           roundedPath(ctx, rect.left, rect.top, btnSize, btnSize, radius);
-          ctx.fillStyle = fill;
-          ctx.fill();
           ctx.lineWidth = borderW;
           ctx.lineJoin = 'round';
           ctx.strokeStyle = border;
           ctx.stroke();
+          ctx.fillStyle = fill;
+          ctx.fill();
 
-          const numSize = Math.max(11, Math.round(btnSize * 0.6));
+          const numSize = Math.max(11, Math.round(btnSize * 0.62));
           ctx.font = `700 ${numSize}px Game, Ubuntu, Microsoft YaHei, sans-serif`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.lineJoin = 'round';
           ctx.miterLimit = 2;
-          ctx.lineWidth = Math.max(1.5, numSize * 0.17);
+          ctx.lineWidth = Math.max(1.5, numSize * 0.16);
           ctx.strokeStyle = '#000000';
           const label = String(slot + 1);
           const cx = rect.left + btnSize / 2;
           const cy = rect.top + btnSize / 2 + 0.5;
           ctx.strokeText(label, cx, cy);
-          ctx.fillStyle = active ? '#ffe869' : saved ? '#ffffff' : '#d2e8fb';
+          ctx.fillStyle = active ? '#ffdf48' : saved ? '#ffffff' : '#dceeff';
           ctx.fillText(label, cx, cy);
         }
 
