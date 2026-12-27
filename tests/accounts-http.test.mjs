@@ -109,9 +109,14 @@ test(
         isLeader: false,
         isOfficer: false,
         officerNames: [],
+        memberNames: [],
       });
       assert.equal((await post('guild-ui', { page: -1 }, authHeaders)).status, 400);
       assert.equal((await post('guild-ui', { page: 'abc' }, authHeaders)).status, 400);
+      assert.equal((await post('guild-ui', { action: 'set-officer', name: '', officer: true }, authHeaders)).status, 400);
+      assert.equal((await post('guild-ui', { action: 'set-officer', name: 'NoSuchPlayer', officer: true }, authHeaders)).status, 404);
+      assert.equal((await post('guild-ui', { action: 'command', command: '' }, authHeaders)).status, 400);
+      assert.equal((await post('guild-ui', { action: 'command', command: '/officers' }, authHeaders)).status, 409);
       const guildPage = await post('guild-ui', { page: 0 }, authHeaders);
       assert.equal(guildPage.status, 200);
       assert.equal((await guildPage.json()).inGuild, false);

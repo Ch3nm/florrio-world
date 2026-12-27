@@ -1174,23 +1174,33 @@
     };
 
     const leaderToOfficer = new Map([
-      ['(Leader)', '(Officer)'],
-      ['（会长）', '（官员）'],
-      ['(公會會長)', '(公會官員)'],
-      ['（リーダー）', '（オフィサー）'],
-      ['(Líder)', '(Oficial)'],
-      ['(Лидер)', '(Офицер)'],
-      ['(Thủ Lĩnh)', '(Sĩ Quan)'],
+      ['(Leader)', { officer: '(Officer)', lang: 'en_US' }],
+      ['（会长）', { officer: '（官员）', lang: 'zh_CN' }],
+      ['(公會會長)', { officer: '(公會官員)', lang: 'zh_TW' }],
+      ['（リーダー）', { officer: '（オフィサー）', lang: 'ja_JP' }],
+      ['(Líder)', { officer: '(Oficial)', lang: 'pt_BR' }],
+      ['(Лидер)', { officer: '(Офицер)', lang: 'ru_RU' }],
+      ['(Thủ Lĩnh)', { officer: '(Sĩ Quan)', lang: 'vi_VN' }],
     ]);
+    const officerButtonLabelByLang = new Map([
+      ['en_US', 'Officer'],
+      ['zh_CN', '官员'],
+      ['zh_TW', '官員'],
+      ['ja_JP', '役員'],
+      ['pt_BR', 'Oficial'],
+      ['ru_RU', 'Офицер'],
+      ['vi_VN', 'Sĩ Quan'],
+    ]);
+    let activeGuildLang = 'en_US';
     const leaderLabels = [...leaderToOfficer.keys()];
     const memberHeaderPatterns = [
-      { re: /^Members? \(\d+\)$/, format: (n, max) => `Members (${n}/${max})` },
-      { re: /^共有\d+个成员$/, format: (n, max) => `共有${n}/${max}个成员` },
-      { re: /^成員數量 \(\d+\)$/, format: (n, max) => `成員數量 (${n}/${max})` },
-      { re: /^メンバー（\d+）$/, format: (n, max) => `メンバー（${n}/${max}）` },
-      { re: /^Membros \(\d+\)$/, format: (n, max) => `Membros (${n}/${max})` },
-      { re: /^Участник(?:и)? \(\d+\)$/, format: (n, max) => `Участники (${n}/${max})` },
-      { re: /^Thành viên \(\d+\)$/, format: (n, max) => `Thành viên (${n}/${max})` },
+      { lang: 'en_US', re: /^Members? \(\d+\)$/, format: (n, max) => `Members (${n}/${max})` },
+      { lang: 'zh_CN', re: /^共有\d+个成员$/, format: (n, max) => `共有${n}/${max}个成员` },
+      { lang: 'zh_TW', re: /^成員數量 \(\d+\)$/, format: (n, max) => `成員數量 (${n}/${max})` },
+      { lang: 'ja_JP', re: /^メンバー（\d+）$/, format: (n, max) => `メンバー（${n}/${max}）` },
+      { lang: 'pt_BR', re: /^Membros \(\d+\)$/, format: (n, max) => `Membros (${n}/${max})` },
+      { lang: 'ru_RU', re: /^Участник(?:и)? \(\d+\)$/, format: (n, max) => `Участники (${n}/${max})` },
+      { lang: 'vi_VN', re: /^Thành viên \(\d+\)$/, format: (n, max) => `Thành viên (${n}/${max})` },
     ];
 
     const leaveButtonLabels = new Set([
@@ -1202,6 +1212,7 @@
       'Покинуть',
       'Rời',
     ]);
+    const guildSlashCommandRe = /^\/(officer|officers|promote|demote|gkick|guild-page)(?:\s|$)/i;
 
     const matchMembersHeader = (text) => {
       for (let i = 0; i < memberHeaderPatterns.length; ++i) {
@@ -1214,10 +1225,12 @@
       for (let i = 0; i < leaderLabels.length; ++i) {
         const label = leaderLabels[i];
         if (text.endsWith(label)) {
+          const info = leaderToOfficer.get(label);
           return {
             prefix: text.slice(0, text.length - label.length).trim(),
             leaderLabel: label,
-            officerLabel: leaderToOfficer.get(label),
+            officerLabel: info.officer,
+            lang: info.lang,
           };
         }
       }
@@ -1239,12 +1252,15 @@
       isLeader: false,
       isOfficer: false,
       officerNames: [],
+      memberNames: [],
     };
     let officerNameSet = new Set();
+    let memberNameMap = new Map();
     let leaderNameLower = '';
     let lastFetchAt = 0;
     let fetchInFlight = false;
     let pagePostInFlight = false;
+    let officerPostInFlight = false;
 
     const applyGuildState = (data) => {
       if (!data || typeof data !== 'object') return;
@@ -1263,8 +1279,17 @@
         isLeader: Boolean(data.isLeader),
         isOfficer: Boolean(data.isOfficer),
         officerNames: Array.isArray(data.officerNames) ? data.officerNames.map(String) : [],
+        memberNames: Array.isArray(data.memberNames) ? data.memberNames.map(String) : [],
       };
       officerNameSet = new Set(guildState.officerNames.map((n) => n.toLowerCase()));
+      memberNameMap = new Map();
+      for (const n of guildState.memberNames) {
+        if (n) memberNameMap.set(n.toLowerCase(), n);
+      }
+      if (guildState.leaderName) memberNameMap.set(guildState.leaderName.toLowerCase(), guildState.leaderName);
+      for (const n of guildState.officerNames) {
+        if (n) memberNameMap.set(n.toLowerCase(), n);
+      }
       leaderNameLower = guildState.leaderName.toLowerCase();
     };
 
@@ -1318,6 +1343,74 @@
       }
     }
 
+    async function requestSetOfficer(targetName, promote) {
+      if (officerPostInFlight || typeof window.fetch !== 'function' || !targetName) return;
+      const token = readToken();
+      if (!token) return;
+      officerPostInFlight = true;
+      const lower = targetName.toLowerCase();
+      const prevOfficers = [...guildState.officerNames];
+      const nextOfficers = promote
+        ? (officerNameSet.has(lower) ? prevOfficers : [...prevOfficers, targetName])
+        : prevOfficers.filter((n) => n.toLowerCase() !== lower);
+      applyGuildState({
+        ...guildState,
+        officerNames: nextOfficers,
+        officerCount: nextOfficers.length,
+      });
+      try {
+        const resp = await window.fetch('/world/accounts/guild-ui', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ action: 'set-officer', name: targetName, officer: Boolean(promote) }),
+          cache: 'no-store',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+        });
+        if (resp.ok) {
+          applyGuildState(await resp.json());
+        } else {
+          applyGuildState({
+            ...guildState,
+            officerNames: prevOfficers,
+            officerCount: prevOfficers.length,
+          });
+        }
+      } catch {
+        applyGuildState({
+          ...guildState,
+          officerNames: prevOfficers,
+          officerCount: prevOfficers.length,
+        });
+      } finally {
+        officerPostInFlight = false;
+        lastFetchAt = performance.now();
+      }
+    }
+
+    async function requestGuildCommand(command) {
+      if (typeof window.fetch !== 'function' || !command) return;
+      const token = readToken();
+      if (!token) return;
+      try {
+        const resp = await window.fetch('/world/accounts/guild-ui', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ action: 'command', command }),
+          cache: 'no-store',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+        });
+        if (resp.ok) applyGuildState(await resp.json());
+      } catch {}
+    }
+
     let reentrant = false;
     let pointerX = -1;
     let pointerY = -1;
@@ -1325,12 +1418,40 @@
     let cursorForced = false;
     let prevBtnRect = null;
     let nextBtnRect = null;
+    let officerBtnRects = [];
     let lastGuildHeader = null;
-    let lastPagerDrawAt = -1e9;
+    let lastScrollBox = null;
+    let lastLeaderColOffset = null;
+    let lastFooterDrawAt = -1e9;
     let lastPressAt = -1e9;
     const recentRowNames = [];
+    const frameMemberRows = [];
     const offscreenTexts = new WeakMap();
     const offscreenRowNames = new WeakMap();
+
+    const parseRgb = (color) => {
+      const s = String(color || '').trim().toLowerCase();
+      if (s.startsWith('#')) {
+        let hex = s.slice(1);
+        if (hex.length === 3) hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
+        if (hex.length >= 6) {
+          return [
+            parseInt(hex.slice(0, 2), 16),
+            parseInt(hex.slice(2, 4), 16),
+            parseInt(hex.slice(4, 6), 16),
+          ];
+        }
+      }
+      const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)/.exec(s);
+      if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+      return null;
+    };
+    const isGuildScrollboxColor = (color) => {
+      const rgb = parseRgb(color);
+      if (!rgb) return false;
+      const [r, g, b] = rgb;
+      return r <= 48 && g >= 140 && g <= 195 && b >= 140 && b <= 195 && Math.abs(g - b) <= 18;
+    };
 
     const parseFontSize = (font) => {
       const m = /(\d+(?:\.\d+)?)px/.exec(String(font || ''));
@@ -1419,6 +1540,41 @@
       if (list.length > 64) list.shift();
     };
 
+    const recordMainMemberRow = (text, box, now) => {
+      if (!guildState.inGuild || !lastGuildHeader || now - lastGuildHeader.time > 80) return;
+      const lower = text.toLowerCase();
+      const canonical = memberNameMap.get(lower);
+      if (!canonical) return;
+      if (box.cy <= lastGuildHeader.cy + 4) return;
+      if (box.left >= lastGuildHeader.cx - 8) return;
+      if (lastScrollBox && now - lastScrollBox.time <= 80) {
+        if (box.left < lastScrollBox.left - 4 || box.left > lastScrollBox.left + lastScrollBox.width * 0.55) return;
+        if (box.bottom < lastScrollBox.top - 4 || box.top > lastScrollBox.bottom + 4) return;
+      }
+      const isLeader = Boolean(leaderNameLower) && lower === leaderNameLower;
+      const isOfficer = !isLeader && officerNameSet.has(lower);
+      if (isLeader || isOfficer) {
+        recentRowNames.push({ isOfficer, isLeader, cy: box.cy, right: box.right, time: now });
+        if (recentRowNames.length > 64) recentRowNames.shift();
+      }
+      for (let i = frameMemberRows.length - 1; i >= 0; --i) {
+        if (frameMemberRows[i].lower === lower && Math.abs(frameMemberRows[i].cy - box.cy) < 10) {
+          frameMemberRows[i].cy = box.cy;
+          frameMemberRows[i].time = now;
+          return;
+        }
+      }
+      frameMemberRows.push({
+        name: canonical,
+        lower,
+        cy: box.cy,
+        height: box.height,
+        isLeader,
+        isOfficer,
+        time: now,
+      });
+    };
+
     const isRowOfficer = (list, cy, fontSize, now) => {
       if (!guildState.inGuild) return false;
       if (guildState.page > 0 && officerNameSet.size > 0) return true;
@@ -1439,20 +1595,130 @@
       return false;
     };
 
+    const drawOfficerToggleButtons = (ctx, leaveBox, now) => {
+      officerBtnRects = [];
+      if (!guildState.inGuild || !guildState.isLeader || !lastGuildHeader || frameMemberRows.length === 0) {
+        return false;
+      }
+      const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
+      if (alpha <= 0.05) return false;
+
+      const u = Math.max(0.45, lastGuildHeader.fontSize / 16);
+      const scrollValid = lastScrollBox && now - lastScrollBox.time <= 80 &&
+        lastScrollBox.top >= lastGuildHeader.cy && lastScrollBox.bottom <= leaveBox.top + 8 * u;
+      const clipLeft = scrollValid ? lastScrollBox.left : 0;
+      const clipTop = scrollValid ? lastScrollBox.top : lastGuildHeader.cy + 11 * u;
+      const clipRight = scrollValid ? lastScrollBox.right : ctx.canvas.width;
+      const clipBottom = scrollValid ? lastScrollBox.bottom : leaveBox.top - 10 * u;
+      if (clipBottom <= clipTop + 10) return false;
+
+      const colCx = lastLeaderColOffset !== null
+        ? lastGuildHeader.cx + lastLeaderColOffset
+        : scrollValid
+          ? lastScrollBox.left + lastScrollBox.width * 0.672
+          : lastGuildHeader.cx + 60 * u;
+      const label = officerButtonLabelByLang.get(activeGuildLang) || 'Officer';
+      const labelSize = Math.max(9, Math.round(11 * u));
+      const btnH = Math.max(13, Math.round(16 * u));
+      const borderW = Math.max(2, 2.8 * u);
+      const btnR = Math.max(2.5, 3 * u);
+      const rects = [];
+      let anyHovered = false;
+
+      reentrant = true;
+      try {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.rect(clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
+        ctx.clip();
+
+        ctx.font = `700 ${labelSize}px Game, Ubuntu, Microsoft YaHei, sans-serif`;
+        const textW = ctx.measureText(label).width;
+        const btnW = Math.max(Math.round(36 * u), Math.ceil(textW + 12 * u));
+
+        for (let i = 0; i < frameMemberRows.length; ++i) {
+          const row = frameMemberRows[i];
+          if (row.isLeader || now - row.time > 80) continue;
+          const left = colCx - btnW / 2;
+          const top = row.cy - btnH / 2;
+          const right = left + btnW;
+          const bottom = top + btnH;
+          if (bottom <= clipTop + 2 || top >= clipBottom - 2) continue;
+
+          const hitTop = Math.max(top, clipTop);
+          const hitBottom = Math.min(bottom, clipBottom);
+          const canToggle = row.isOfficer || guildState.officerCount < guildState.maxOfficers;
+          const hovered = pointerOnCanvas && canToggle &&
+            pointerX >= left - borderW * 0.5 && pointerX <= right + borderW * 0.5 &&
+            pointerY >= hitTop && pointerY <= hitBottom;
+          if (hovered) anyHovered = true;
+
+          const fill = row.isOfficer
+            ? (hovered ? '#f2ca52' : '#e3b536')
+            : canToggle
+              ? (hovered ? '#66999e' : '#4f7d82')
+              : '#415f62';
+          const border = row.isOfficer
+            ? '#ae8822'
+            : canToggle
+              ? '#395e62'
+              : '#2f4749';
+
+          // Native florr.io button order: stroke BEFORE fill for crisp thin outer border.
+          drawRoundedPath(ctx, left, top, btnW, btnH, btnR);
+          ctx.lineWidth = borderW;
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = border;
+          ctx.stroke();
+          ctx.fillStyle = fill;
+          ctx.fill();
+
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.lineJoin = 'round';
+          ctx.miterLimit = 2;
+          ctx.lineWidth = Math.max(1.4, labelSize * 0.18);
+          ctx.strokeStyle = '#000000';
+          ctx.fillStyle = row.isOfficer ? '#ffffff' : canToggle ? '#d8eeee' : '#9ab0b0';
+          ctx.strokeText(label, colCx, row.cy + 0.5 * u);
+          ctx.fillText(label, colCx, row.cy + 0.5 * u);
+
+          rects.push({
+            name: row.name,
+            isOfficer: row.isOfficer,
+            enabled: canToggle,
+            left,
+            top: hitTop,
+            right,
+            bottom: hitBottom,
+            time: now,
+          });
+        }
+        ctx.restore();
+      } finally {
+        reentrant = false;
+      }
+      officerBtnRects = rects;
+      return anyHovered;
+    };
+
     const drawPagerControls = (ctx, centerX, anchorCy, fontSize, now, leaveLeft = Infinity) => {
       if (!guildState.inGuild || guildState.pageCount <= 1) {
         prevBtnRect = null;
         nextBtnRect = null;
-        return;
+        return false;
       }
       const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
-      if (alpha <= 0.01) return;
+      if (alpha <= 0.01) return false;
       const u = Math.max(0.45, fontSize / 16);
       const btnW = 25 * u;
       const btnH = 22 * u;
       const btnR = 4 * u;
       const gap = 6 * u;
       const pageLabel = `${guildState.page + 1}/${guildState.pageCount}`;
+      let anyHovered = false;
 
       reentrant = true;
       try {
@@ -1495,7 +1761,6 @@
           enabled: canNext,
           time: now,
         };
-        lastPagerDrawAt = now;
 
         const overPrev = pointerOnCanvas && canPrev &&
           pointerX >= prevBtnRect.left && pointerX <= prevBtnRect.right &&
@@ -1503,24 +1768,16 @@
         const overNext = pointerOnCanvas && canNext &&
           pointerX >= nextBtnRect.left && pointerX <= nextBtnRect.right &&
           pointerY >= nextBtnRect.top && pointerY <= nextBtnRect.bottom;
-
-        if (ctx.canvas?.style) {
-          if (overPrev || overNext) {
-            ctx.canvas.style.cursor = 'pointer';
-            cursorForced = true;
-          } else if (cursorForced) {
-            if (ctx.canvas.style.cursor === 'pointer') ctx.canvas.style.cursor = 'default';
-            cursorForced = false;
-          }
-        }
+        anyHovered = overPrev || overNext;
 
         const drawBtn = (rect, glyph, enabled, hovered) => {
           drawRoundedPath(ctx, rect.left, rect.top, btnW, btnH, btnR);
-          ctx.fillStyle = !enabled ? '#4e777a' : hovered ? '#6fd6dc' : '#58c4ca';
-          ctx.fill();
-          ctx.lineWidth = Math.max(1.5, 2.2 * u);
+          ctx.lineWidth = Math.max(2, 3 * u);
+          ctx.lineJoin = 'round';
           ctx.strokeStyle = !enabled ? '#38585a' : '#3d8f94';
           ctx.stroke();
+          ctx.fillStyle = !enabled ? '#4e777a' : hovered ? '#6fd6dc' : '#58c4ca';
+          ctx.fill();
 
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
@@ -1548,16 +1805,28 @@
       } finally {
         reentrant = false;
       }
+      return anyHovered;
     };
 
-    const maybeDrawFooterPager = (ctx, leaveBox, now) => {
+    const maybeDrawGuildOverlays = (ctx, leaveBox, now) => {
       if (!guildState.inGuild || !lastGuildHeader || now - lastGuildHeader.time > 60) return;
-      if (now - lastPagerDrawAt < 8) return;
+      if (now - lastFooterDrawAt < 8) return;
       const u = Math.max(0.45, lastGuildHeader.fontSize / 16);
       if (leaveBox.cy <= lastGuildHeader.cy + 80 * u) return;
       if (leaveBox.left <= lastGuildHeader.cx + 20 * u) return;
       if (leaveBox.right > lastGuildHeader.cx + 380 * u) return;
-      drawPagerControls(ctx, lastGuildHeader.cx, leaveBox.cy, lastGuildHeader.fontSize, now, leaveBox.left);
+      lastFooterDrawAt = now;
+      const overOfficer = drawOfficerToggleButtons(ctx, leaveBox, now);
+      const overPager = drawPagerControls(ctx, lastGuildHeader.cx, leaveBox.cy, lastGuildHeader.fontSize, now, leaveBox.left);
+      if (ctx.canvas?.style) {
+        if (overOfficer || overPager) {
+          ctx.canvas.style.cursor = 'pointer';
+          cursorForced = true;
+        } else if (cursorForced) {
+          if (ctx.canvas.style.cursor === 'pointer') ctx.canvas.style.cursor = 'default';
+          cursorForced = false;
+        }
+      }
     };
 
     const drawStyledReplacement = (ctx, text, box, font, fillStyle, strokeStyle, lineWidth, align = 'left') => {
@@ -1597,6 +1866,7 @@
       const box = measureBox(ctx, trimmed, x, y, fontSize);
       const headerMatch = matchMembersHeader(trimmed);
       if (headerMatch) {
+        activeGuildLang = headerMatch.lang;
         void refreshGuildState();
         if (guildState.inGuild && guildState.totalMembers > 0) {
           const replacement = headerMatch.format(guildState.totalMembers, guildState.maxMembers);
@@ -1609,16 +1879,25 @@
         return { text: null, leaveBox: box };
       }
       if (guildState.inGuild) {
-        recordRowName(recentRowNames, trimmed, box.cy, box.right, now);
+        recordMainMemberRow(trimmed, box, now);
         const suffix = matchLeaderSuffix(trimmed);
         if (suffix) {
-          if (suffix.prefix.length > 0) {
-            const pLower = suffix.prefix.toLowerCase();
-            if (officerNameSet.has(pLower) && pLower !== leaderNameLower) {
-              return { text: trimmed.slice(0, trimmed.length - suffix.leaderLabel.length) + suffix.officerLabel };
+          activeGuildLang = suffix.lang;
+          const isOfficer = suffix.prefix.length > 0
+            ? (officerNameSet.has(suffix.prefix.toLowerCase()) && suffix.prefix.toLowerCase() !== leaderNameLower)
+            : isRowOfficer(recentRowNames, box.cy, fontSize * box.scaleY, now);
+          if (!isOfficer && lastGuildHeader && now - lastGuildHeader.time <= 80) {
+            lastLeaderColOffset = box.cx - lastGuildHeader.cx;
+          }
+          if (isOfficer) {
+            if (guildState.isLeader && suffix.prefix.length === 0) {
+              return { skip: true };
             }
-          } else if (isRowOfficer(recentRowNames, box.cy, fontSize * box.scaleY, now)) {
-            return { text: suffix.officerLabel };
+            return {
+              text: suffix.prefix.length > 0
+                ? trimmed.slice(0, trimmed.length - suffix.leaderLabel.length) + suffix.officerLabel
+                : suffix.officerLabel,
+            };
           }
         }
       }
@@ -1630,6 +1909,96 @@
       const origFillText = proto.fillText;
       const origStrokeText = proto.strokeText;
       const origClearRect = proto.clearRect;
+      const origBeginPath = proto.beginPath;
+      const origMoveTo = proto.moveTo;
+      const origLineTo = proto.lineTo;
+      const origRect = proto.rect;
+      const origRoundRect = proto.roundRect;
+      const origFillRect = proto.fillRect;
+      const origFill = proto.fill;
+
+      let pMinX = Infinity, pMinY = Infinity, pMaxX = -Infinity, pMaxY = -Infinity, pCanvas = null;
+      const resetPath = (canvas) => {
+        pMinX = Infinity; pMinY = Infinity; pMaxX = -Infinity; pMaxY = -Infinity; pCanvas = canvas;
+      };
+      const addPt = (ctx, x, y) => {
+        const pt = transformPt(getMatrix(ctx), x, y);
+        if (pt.x < pMinX) pMinX = pt.x;
+        if (pt.x > pMaxX) pMaxX = pt.x;
+        if (pt.y < pMinY) pMinY = pt.y;
+        if (pt.y > pMaxY) pMaxY = pt.y;
+      };
+      const maybeRecordScrollBox = (ctx, left, top, right, bottom) => {
+        const w = right - left;
+        const h = bottom - top;
+        if (w < 180 || h < 100) return;
+        const fill = typeof ctx.fillStyle === 'string' ? ctx.fillStyle : '';
+        if (isGuildScrollboxColor(fill)) {
+          lastScrollBox = { left, top, right, bottom, width: w, height: h, time: performance.now() };
+        }
+      };
+
+      if (typeof origBeginPath === 'function') {
+        proto.beginPath = function () {
+          if (!reentrant && this.canvas?.id === 'canvas') resetPath(this.canvas);
+          return origBeginPath.call(this);
+        };
+      }
+      if (typeof origMoveTo === 'function') {
+        proto.moveTo = function (x, y) {
+          if (!reentrant && this.canvas?.id === 'canvas') addPt(this, x, y);
+          return origMoveTo.call(this, x, y);
+        };
+      }
+      if (typeof origLineTo === 'function') {
+        proto.lineTo = function (x, y) {
+          if (!reentrant && this.canvas?.id === 'canvas') addPt(this, x, y);
+          return origLineTo.call(this, x, y);
+        };
+      }
+      if (typeof origRect === 'function') {
+        proto.rect = function (x, y, w, h) {
+          if (!reentrant && this.canvas?.id === 'canvas') {
+            pCanvas = this.canvas;
+            addPt(this, x, y);
+            addPt(this, x + w, y + h);
+          }
+          return origRect.call(this, x, y, w, h);
+        };
+      }
+      if (typeof origRoundRect === 'function') {
+        proto.roundRect = function (x, y, w, h, radii) {
+          if (!reentrant && this.canvas?.id === 'canvas') {
+            pCanvas = this.canvas;
+            addPt(this, x, y);
+            addPt(this, x + w, y + h);
+          }
+          return origRoundRect.call(this, x, y, w, h, radii);
+        };
+      }
+      if (typeof origFillRect === 'function') {
+        proto.fillRect = function (x, y, w, h) {
+          const res = origFillRect.call(this, x, y, w, h);
+          if (!reentrant && this.canvas?.id === 'canvas') {
+            const m = getMatrix(this);
+            const p0 = transformPt(m, x, y);
+            const p1 = transformPt(m, x + w, y + h);
+            maybeRecordScrollBox(this, Math.min(p0.x, p1.x), Math.min(p0.y, p1.y), Math.max(p0.x, p1.x), Math.max(p0.y, p1.y));
+          }
+          return res;
+        };
+      }
+      if (typeof origFill === 'function') {
+        proto.fill = function (...args) {
+          const res = origFill.apply(this, args);
+          const usesCurrentPath = args.length === 0 || typeof args[0] === 'string';
+          if (!reentrant && usesCurrentPath && this.canvas?.id === 'canvas' &&
+              pCanvas === this.canvas && Number.isFinite(pMinX) && pMaxX > pMinX && pMaxY > pMinY) {
+            maybeRecordScrollBox(this, pMinX, pMinY, pMaxX, pMaxY);
+          }
+          return res;
+        };
+      }
 
       const wrapText = (origFn, isFill) => function (rawText, x, y, ...rest) {
         if (reentrant || !this.canvas) return origFn.call(this, rawText, x, y, ...rest);
@@ -1639,12 +2008,14 @@
 
         if (this.canvas.id === 'canvas') {
           const resolved = resolveMainTextReplacement(this, trimmed, x, y, now);
-          const textToDraw = resolved && resolved.text !== null ? resolved.text : rawText;
+          if (resolved?.skip) return;
+          const textToDraw = resolved && resolved.text !== null && resolved.text !== undefined ? resolved.text : rawText;
           const res = origFn.call(this, textToDraw, x, y, ...rest);
           if (isFill && resolved?.headerCx !== undefined) {
             lastGuildHeader = { cx: resolved.headerCx, cy: resolved.headerCy, fontSize: resolved.fontSize, time: now };
+            frameMemberRows.length = 0;
           } else if (isFill && resolved?.leaveBox) {
-            maybeDrawFooterPager(this, resolved.leaveBox, now);
+            maybeDrawGuildOverlays(this, resolved.leaveBox, now);
           }
           return res;
         }
@@ -1675,6 +2046,7 @@
                 );
               }
             } else if (isRowOfficer(rowList, box.cy, fontSize * box.scaleY, now)) {
+              if (guildState.isLeader) return;
               return origFn.call(this, suffix.officerLabel, x, y, ...rest);
             }
           }
@@ -1683,9 +2055,10 @@
         const res = origFn.call(this, rawText, x, y, ...rest);
         if (!isFill) return res;
 
-        const isRowName = guildState.inGuild &&
-          (officerNameSet.has(trimmed.toLowerCase()) || trimmed.toLowerCase() === leaderNameLower);
-        if (headerMatch || suffix || isLeaveButton || isRowName) {
+        const lower = trimmed.toLowerCase();
+        const isShortLabel = isSmallCache && trimmed.length >= 1 && trimmed.length <= 32;
+        const isRowName = guildState.inGuild && memberNameMap.has(lower);
+        if (headerMatch || suffix || isLeaveButton || isRowName || isShortLabel) {
           let list = offscreenTexts.get(this.canvas);
           if (!list) {
             list = [];
@@ -1699,8 +2072,9 @@
                 ? 'leader-badge'
                 : isLeaveButton
                   ? 'leave-button'
-                  : 'row-name',
+                  : 'text',
             text: trimmed,
+            lower,
             headerMatch,
             suffix,
             font: this.font,
@@ -1731,6 +2105,7 @@
           if (this.canvas.id === 'canvas') {
             if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
               recentRowNames.length = 0;
+              frameMemberRows.length = 0;
               lastGuildHeader = null;
             }
           } else if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
@@ -1792,11 +2167,14 @@
         if (matched.length === 1) {
           const entry = matched[0];
           const box = mapBox(entry);
-          if (entry.kind === 'row-name') {
-            recordRowName(recentRowNames, entry.text, box.cy, box.right, now);
+          if (entry.kind === 'text') {
+            if (guildState.inGuild && memberNameMap.has(entry.lower)) {
+              recordMainMemberRow(entry.text, box, now);
+            }
             return origDrawImage.apply(this, args);
           }
           if (entry.kind === 'members-header') {
+            activeGuildLang = entry.headerMatch.lang;
             void refreshGuildState();
             if (guildState.inGuild && guildState.totalMembers > 0) {
               const replacement = entry.headerMatch.format(guildState.totalMembers, guildState.maxMembers);
@@ -1804,21 +2182,29 @@
                 this, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'center',
               );
               lastGuildHeader = { cx: box.cx, cy: box.cy, fontSize: drawn.fontSize, time: now };
+              frameMemberRows.length = 0;
               return;
             }
             return origDrawImage.apply(this, args);
           }
           if (entry.kind === 'leave-button') {
             const res = origDrawImage.apply(this, args);
-            maybeDrawFooterPager(this, box, now);
+            maybeDrawGuildOverlays(this, box, now);
             return res;
           }
           if (entry.kind === 'leader-badge' && guildState.inGuild) {
-            const shouldReplace = entry.suffix.prefix.length > 0
+            activeGuildLang = entry.suffix.lang;
+            const isOfficer = entry.suffix.prefix.length > 0
               ? (officerNameSet.has(entry.suffix.prefix.toLowerCase()) &&
                  entry.suffix.prefix.toLowerCase() !== leaderNameLower)
               : isRowOfficer(recentRowNames, box.cy, box.height, now);
-            if (shouldReplace) {
+            if (!isOfficer && lastGuildHeader && now - lastGuildHeader.time <= 80) {
+              lastLeaderColOffset = box.cx - lastGuildHeader.cx;
+            }
+            if (isOfficer) {
+              if (guildState.isLeader && entry.suffix.prefix.length === 0) {
+                return;
+              }
               const replacement = entry.suffix.prefix.length > 0
                 ? entry.text.slice(0, entry.text.length - entry.suffix.leaderLabel.length) + entry.suffix.officerLabel
                 : entry.suffix.officerLabel;
@@ -1831,11 +2217,12 @@
         } else {
           const res = origDrawImage.apply(this, args);
           for (let i = 0; i < matched.length; ++i) {
-            if (matched[i].kind === 'row-name') {
-              const box = mapBox(matched[i]);
-              recordRowName(recentRowNames, matched[i].text, box.cy, box.right, now);
+            if (matched[i].kind === 'text') {
+              if (guildState.inGuild && memberNameMap.has(matched[i].lower)) {
+                recordMainMemberRow(matched[i].text, mapBox(matched[i]), now);
+              }
             } else if (matched[i].kind === 'leave-button') {
-              maybeDrawFooterPager(this, mapBox(matched[i]), now);
+              maybeDrawGuildOverlays(this, mapBox(matched[i]), now);
             }
           }
           return res;
@@ -1884,21 +2271,48 @@
       const touch = event.type === 'touchstart' || event.type === 'touchend' || event.pointerType === 'touch';
       const hitPrev = hitBtn(prevBtnRect, pt.x, pt.y, touch);
       const hitNext = !hitPrev && hitBtn(nextBtnRect, pt.x, pt.y, touch);
-      if (!hitPrev && !hitNext) return;
+      let hitOfficer = null;
+      if (!hitPrev && !hitNext && officerBtnRects.length > 0) {
+        for (let i = 0; i < officerBtnRects.length; ++i) {
+          if (hitBtn(officerBtnRects[i], pt.x, pt.y, touch)) {
+            hitOfficer = officerBtnRects[i];
+            break;
+          }
+        }
+      }
+      if (!hitPrev && !hitNext && !hitOfficer) return;
       const now = performance.now();
       const isTrigger = event.type === 'pointerdown' || event.type === 'touchstart' || event.type === 'mousedown';
       if (isTrigger && now - lastPressAt > 120) {
         lastPressAt = now;
         if (hitPrev && prevBtnRect?.enabled) void requestGuildPage(guildState.page - 1);
         else if (hitNext && nextBtnRect?.enabled) void requestGuildPage(guildState.page + 1);
+        else if (hitOfficer && hitOfficer.enabled) void requestSetOfficer(hitOfficer.name, !hitOfficer.isOfficer);
       }
       if (typeof event.preventDefault === 'function') event.preventDefault();
       if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
     };
 
+    const handleSlashKeydown = (event) => {
+      if (event.key !== 'Enter' && event.keyCode !== 13) return;
+      const target = event.target;
+      if (!target || target.className !== 'textInput') return;
+      const trimmed = String(target.value || '').trim();
+      if (!guildSlashCommandRe.test(trimmed)) return;
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();
+      target.value = '';
+      if (typeof target.blur === 'function') target.blur();
+      try {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true }));
+      } catch {}
+      void requestGuildCommand(trimmed);
+    };
+
     if (typeof window.addEventListener === 'function') {
       window.addEventListener('pointermove', handleMove, { capture: true, passive: true });
       window.addEventListener('mousemove', handleMove, { capture: true, passive: true });
+      window.addEventListener('keydown', handleSlashKeydown, { capture: true, passive: false });
       for (const type of [
         'pointerdown', 'pointerup', 'pointercancel',
         'mousedown', 'mouseup', 'click',
@@ -1913,8 +2327,11 @@
         getState: () => ({ ...guildState }),
         refresh: () => refreshGuildState(true),
         setPage: (p) => requestGuildPage(Number(p)),
+        setOfficer: (name, promote) => requestSetOfficer(String(name || ''), Boolean(promote)),
+        runCommand: (cmd) => requestGuildCommand(String(cmd || '')),
         getPrevRect: () => (prevBtnRect ? { ...prevBtnRect } : null),
         getNextRect: () => (nextBtnRect ? { ...nextBtnRect } : null),
+        getOfficerButtons: () => officerBtnRects.map((r) => ({ ...r })),
       }),
       configurable: false,
     });

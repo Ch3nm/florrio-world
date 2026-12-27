@@ -2532,17 +2532,17 @@ void guild_officers_and_paging(const std::filesystem::path& path) {
   drain({leader.get(), officer.get(), officer2.get(), member.get(), outsider.get()});
   clear({leader.get(), officer.get(), officer2.get(), member.get(), outsider.get()});
 
-  // Leader promotes GuildOff and GuildOff2 via chat commands.
-  leader->chat("!officer add GuildOff", 2);
-  leader->chat("!promote GuildOff2", 2);
+  // Leader promotes GuildOff and GuildOff2 via slash commands.
+  leader->chat("/officer add GuildOff", 2);
+  leader->chat("/promote GuildOff2", 2);
   drain({leader.get(), officer.get(), officer2.get(), member.get()});
   require(leader->consumer.has("GuildOff has been promoted to Officer") &&
               leader->consumer.has("GuildOff2 has been promoted to Officer"),
-          "Leader must be able to promote officers via chat commands");
+          "Leader must be able to promote officers via slash commands");
 
   // Officer cannot promote/demote others.
   clear({officer.get()});
-  officer->chat("!officer add GuildMem", 2);
+  officer->chat("/officer add GuildMem", 2);
   drain({officer.get()});
   require(officer->consumer.localized("Chat/CommandError/MustBeLeaderToDoThat"),
           "Officers must not be allowed to appoint other officers");
@@ -2567,9 +2567,9 @@ void guild_officers_and_paging(const std::filesystem::path& path) {
               guests.guild(officer2->identity).has_value(),
           "Officers must be rejected when kicking the leader or another officer");
 
-  // Officer kicks regular member via !gkick.
+  // Officer kicks regular member via /gkick.
   clear({officer.get(), member.get()});
-  officer->chat("!gkick GuildMem", 2);
+  officer->chat("/gkick GuildMem", 2);
   drain({officer.get(), member.get()});
   require(officer->consumer.localized("Chat/Guild/Kicked") &&
               member->consumer.localized("Chat/Guild/Left") &&
@@ -2581,13 +2581,13 @@ void guild_officers_and_paging(const std::filesystem::path& path) {
   require(ui1.in_guild && ui1.total_members == 104 && ui1.max_members == 200 &&
               ui1.page_size == 100 && ui1.page == 0 && ui1.page_count == 2 &&
               ui1.leader_name == "GuildBoss" && ui1.officer_names.size() == 2 &&
-              ui1.is_leader && !ui1.is_officer,
+              ui1.member_names.size() == 104 && ui1.is_leader && !ui1.is_officer,
           "Guild UI state must report 104/200 members, 2 pages and 2 officers");
   const auto ui_off = sessions.guild_ui_state(officer->identity);
   require(ui_off.in_guild && !ui_off.is_leader && ui_off.is_officer,
           "Guild UI state must report officer viewer role");
 
-  // Switch page via set_guild_page and via !guild command.
+  // Switch page via set_guild_page and via /guild-page command.
   const auto ui2 = sessions.set_guild_page(leader->identity, 1);
   require(ui2.in_guild && ui2.page == 1 && ui2.page_count == 2,
           "set_guild_page must advance active page to index 1");
@@ -2595,20 +2595,34 @@ void guild_officers_and_paging(const std::filesystem::path& path) {
   require(!frames_page2.empty(), "Changing guild page must emit a fresh social guild delta");
 
   clear({leader.get()});
-  leader->chat("!guild 1", 2);
-  leader->chat("!officers", 2);
+  leader->chat("/guild-page 1", 2);
+  leader->chat("/officers", 2);
   drain({leader.get()});
   require(sessions.guild_ui_state(leader->identity).page == 0 &&
               leader->consumer.has("1/2") && leader->consumer.has("GuildOff"),
-          "!guild and !officers commands must switch pages and list officers");
+          "/guild-page and /officers commands must switch pages and list officers");
 
-  // Leader demotes GuildOff2 via !officer remove.
+  // Leader demotes GuildOff2 via /officer remove and toggles via set_guild_officer_by_name.
   clear({leader.get(), officer2.get()});
-  leader->chat("!officer remove GuildOff2", 2);
+  leader->chat("/officer remove GuildOff2", 2);
   drain({leader.get(), officer2.get()});
   require(leader->consumer.has("GuildOff2 is no longer an Officer") &&
               sessions.guild_ui_state(leader->identity).officer_names.size() == 1,
-          "Leader must be able to demote officers via !officer remove");
+          "Leader must be able to demote officers via /officer remove");
+
+  clear({leader.get(), officer2.get()});
+  const auto toggle_on = sessions.set_guild_officer_by_name(leader->identity, "GuildOff2", true);
+  drain({leader.get(), officer2.get()});
+  require(toggle_on.ok && toggle_on.state.officer_names.size() == 2 &&
+              leader->consumer.has("GuildOff2 has been promoted to Officer"),
+          "Leader must be able to promote officers via guild UI toggle");
+  const auto forbidden = sessions.set_guild_officer_by_name(officer->identity, "GuildOff2", false);
+  require(!forbidden.ok && forbidden.status == 403 && forbidden.error == "must-be-leader",
+          "Non-leaders must be rejected by guild UI officer toggle");
+  const auto cmd_res = sessions.execute_guild_command(leader->identity, "/demote GuildOff2");
+  drain({leader.get(), officer2.get()});
+  require(cmd_res.ok && cmd_res.state.officer_names.size() == 1,
+          "execute_guild_command must run slash officer commands on the live session");
 }
 }  // namespace
 int main() {

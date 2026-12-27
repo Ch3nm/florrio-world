@@ -145,6 +145,11 @@ std::string guild_ui_json(const app::Sessions::GuildUiState& ui) {
     if (i > 0) out += ',';
     out += core::quote_json(ui.officer_names[i]);
   }
+  out += "],\"memberNames\":[";
+  for (std::size_t i = 0; i < ui.member_names.size(); ++i) {
+    if (i > 0) out += ',';
+    out += core::quote_json(ui.member_names[i]);
+  }
   out += "]}";
   return out;
 }
@@ -163,7 +168,7 @@ AccountResponse handle_guild_ui_request(std::string_view method, std::string_vie
   if (method == "GET") {
     return {200, guild_ui_json(sessions.guild_ui_state(account))};
   }
-  if (auto failure = validate_json_body(body, content_type, 256)) {
+  if (auto failure = validate_json_body(body, content_type, 512)) {
     return *failure;
   }
   core::JsonValue input;
@@ -172,7 +177,44 @@ AccountResponse handle_guild_ui_request(std::string_view method, std::string_vie
   } catch (const core::JsonError&) {
     return error(400, "invalid-request");
   }
-  if (!input.is_object() || input.size() != 1) {
+  if (!input.is_object()) {
+    return error(400, "invalid-request");
+  }
+  if (const auto* action = input.find("action")) {
+    if (!action->is_string()) {
+      return error(400, "invalid-request");
+    }
+    const auto& action_name = action->as_string();
+    if (action_name == "set-officer") {
+      if (input.size() != 3) return error(400, "invalid-request");
+      const auto* name = input.find("name");
+      const auto* officer = input.find("officer");
+      if (!name || !name->is_string() || name->as_string().empty() || !officer ||
+          !officer->is_boolean()) {
+        return error(400, "invalid-request");
+      }
+      const auto result =
+          sessions.set_guild_officer_by_name(account, name->as_string(), officer->as_bool());
+      if (!result.ok) {
+        return error(result.status, result.error);
+      }
+      return {200, guild_ui_json(result.state)};
+    }
+    if (action_name == "command") {
+      if (input.size() != 2) return error(400, "invalid-request");
+      const auto* command = input.find("command");
+      if (!command || !command->is_string() || command->as_string().empty()) {
+        return error(400, "invalid-request");
+      }
+      const auto result = sessions.execute_guild_command(account, command->as_string());
+      if (!result.ok) {
+        return error(result.status, result.error);
+      }
+      return {200, guild_ui_json(result.state)};
+    }
+    return error(400, "invalid-request");
+  }
+  if (input.size() != 1) {
     return error(400, "invalid-request");
   }
   const auto* page = input.find("page");

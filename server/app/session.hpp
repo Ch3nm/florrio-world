@@ -442,9 +442,19 @@ class Sessions {
     bool is_leader{};
     bool is_officer{};
     std::vector<std::string> officer_names;
+    std::vector<std::string> member_names;
+  };
+  struct GuildUiMutation {
+    bool ok{};
+    int status{200};
+    std::string error;
+    GuildUiState state;
   };
   [[nodiscard]] GuildUiState guild_ui_state(const std::string& identity) const;
   GuildUiState set_guild_page(const std::string& identity, std::size_t page);
+  GuildUiMutation set_guild_officer_by_name(const std::string& identity,
+                                            std::string_view target_name, bool promote);
+  GuildUiMutation execute_guild_command(const std::string& identity, std::string_view command);
   [[nodiscard]] bool rift_mode() const { return guests_.transient(); }
   bool join_rift(LogicalSession& state);
   bool revive_rift(LogicalSession& state);
