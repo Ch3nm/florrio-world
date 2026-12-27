@@ -7,8 +7,8 @@ import { launchBrowser, observedPage } from './browser.mjs';
 import { startWorldHost } from './serve.mjs';
 import { readNativeUi, skipNativePasskey, toolbarButton } from './native-ui.mjs';
 
-// Seed only the isolated server database. Every shop pixel, click, request and
-// account update below uses the unmodified client.
+// Use an isolated account and empty world. Every shop pixel, click, request
+// and account update below uses the unmodified client.
 const temporary = await mkdtemp(path.join(os.tmpdir(), 'world-shop-browser-'));
 const database = path.join(temporary, 'guests.sqlite');
 const output = path.resolve(process.env.WORLD_SHOP_OUTPUT || 'reports/local/shop');
@@ -79,8 +79,14 @@ try {
     await click('Play as guest');
     await skipNativePasskey(page);
     await click('Ready');
-    await until(async () => (await (await fetch(host.url + 'world/test/state')).json()).connections,
-      rows => rows.some(row => row.session?.playing), 'native Ready');
+    const player = await until(async () => (await (await fetch(host.url + 'world/test/state')).json())
+      .connections.find(row => row.session?.playing && row.session.life), Boolean, 'native Ready');
+    // A kill can unlock Mob Gallery between hovering Shop and clicking it.
+    // Stop incidental combat before looking up the current toolbar layout.
+    const fixture = await fetch(host.url + `world/test/fixture?name=empty&group=${player.session.group}`,
+      { method: 'POST' });
+    assert.equal(fixture.status, 200);
+    assert.equal((await fixture.json()).queued, true);
   };
   const openShop = async () => {
     const button = await toolbarButton(page, 'Shop');

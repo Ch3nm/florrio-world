@@ -812,8 +812,23 @@ export function travelCases({
       assert.ok(Math.hypot(moving.bodyX - standing.bodyX, moving.bodyY - standing.bodyY) > 5,
         'Original movement remained locked after the destination baseline');
       stages.push({ stage: 'arrival-input', standing, moving, fading, closing, opened });
+      // Closing sockets can still report input and movement. Require a new
+      // physical connection in the same session group before testing control.
+      const disconnectAndResume = async description => {
+        const previous = new Set((await state()).connections.map(row => row.id));
+        await post('disconnect');
+        return until(
+          async () => (await state()).connections.find(row =>
+            row.kind === 'game' && !previous.has(row.id) &&
+            row.session?.group === observed.group && row.session.currentController)?.session,
+          value => value?.physicalConnections > 0,
+          description,
+          20000,
+        );
+      };
       const beforeDisconnect = await session(observed.group);
-      await post('disconnect');
+      const restored = await disconnectAndResume('New connection after portal arrival');
+      assert.equal(restored.life, beforeDisconnect.life);
       let reconnectPointer = 0;
       const reattached = await until(
         async () => {
@@ -821,8 +836,8 @@ export function travelCases({
           return session(observed.group);
         },
         (value) => value?.physicalConnections > 0 &&
-          value.inputRequests > beforeDisconnect.inputRequests &&
-          Math.hypot(value.bodyX - beforeDisconnect.bodyX, value.bodyY - beforeDisconnect.bodyY) > 1,
+          value.inputRequests > restored.inputRequests &&
+          Math.hypot(value.bodyX - restored.bodyX, value.bodyY - restored.bodyY) > 1,
         'Original input controls the reconnected portal life',
         20000,
       );
@@ -830,9 +845,6 @@ export function travelCases({
       await observed.page.mouse.move(640, 450);
       await waitMapScene(observed.page, 1);
       assert.equal((await readPortalScene(observed.page)).portals.length, gardenGates);
-      // Reuse the named arrival gate already exercised above. The generic map
-      // spawn is in live ecology and can kill this transition-test life while
-      // the disconnect/curtain observations are still in progress.
       const fadeTransfer = await post(`transfer?group=${observed.group}&map=training_grounds&warp=to_garden&operation=portal-fade-reconnect`);
       assert.equal(fadeTransfer.status, 'active', `Reconnect transfer was rejected: ${JSON.stringify(fadeTransfer)}`);
       const interrupted = await until(
@@ -840,13 +852,7 @@ export function travelCases({
         (scene) => scene.transition === 1 && scene.iris < 0.9,
         'Native curtain was closing before disconnect',
       );
-      await post('disconnect');
-      await until(
-        () => session(observed.group),
-        (value) => value?.physicalConnections > 0,
-        'Resumed during native portal transition',
-        20000,
-      );
+      await disconnectAndResume('Resumed during native portal transition');
       await waitMapScene(observed.page, 0);
       const resumed = await until(
         () => readPortalScene(observed.page),
