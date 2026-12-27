@@ -1290,11 +1290,6 @@
     let presetsSyncedToken = '';
     let presetsSyncing = false;
     let presetsLastFetchAt = 0;
-    let presetToast = null;
-
-    const showToast = (text, color = '#7eef6d') => {
-      presetToast = { text, color, expires: performance.now() + 2000 };
-    };
 
     const syncPreferences = async (force = false) => {
       const token = readToken();
@@ -1403,7 +1398,6 @@
     const mutateTalentPreset = async (action, slot) => {
       const token = readToken();
       if (!token) return;
-      const strings = i18nByLang.get(activeLang) || settingsI18n[0];
       try {
         const resp = await fetch('/world/accounts/talent-presets', {
           method: 'POST',
@@ -1418,11 +1412,6 @@
         if (resp.ok) {
           applyPresetsResponse(data);
           presetsSyncedToken = token;
-          if (action === 'load') showToast(strings.loadedMsg(slot + 1), '#7eef6d');
-          else if (action === 'save') showToast(strings.savedMsg(slot + 1), '#73c7ff');
-          else if (action === 'delete') showToast(strings.deletedMsg(slot + 1), '#ffd46b');
-        } else if (data?.error === 'insufficient-talent-points') {
-          showToast(strings.tpErrMsg, '#ff7d7d');
         }
       } catch {
         // Ignore transient failure.
@@ -1882,25 +1871,6 @@
           ctx.font = `700 ${sSize}px Game, Ubuntu, Microsoft YaHei, sans-serif`;
           ctx.fillStyle = saved ? '#9be0ff' : '#cccccc';
           ctx.fillText(sub, tipX + padX, tipY + padY + tSize + Math.round(3 * u));
-        }
-
-        if (presetToast && now < presetToast.expires) {
-          const fSize = Math.max(11, Math.round(12 * u));
-          ctx.font = `700 ${fSize}px Game, Ubuntu, Microsoft YaHei, sans-serif`;
-          const tw = ctx.measureText(presetToast.text).width;
-          const padX = Math.round(8 * u);
-          const padY = Math.round(4 * u);
-          const boxW = tw + padX * 2;
-          const boxH = fSize + padY * 2;
-          const boxX = Math.max(panel.left + 8, btnLeft + btnSize - boxW);
-          const boxY = startTop + 4 * stepY + btnSize + borderW + Math.round(4 * u);
-          roundedPath(ctx, boxX, boxY, boxW, boxH, 5);
-          ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
-          ctx.fill();
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillStyle = presetToast.color;
-          ctx.fillText(presetToast.text, boxX + padX, boxY + boxH / 2 + 0.5);
         }
 
         ctx.restore();
