@@ -2505,9 +2505,7 @@ function renderOpsStatus() {
     cell(row, map.loaded ? `${map.mobs}${map.rareMobs ? ` (${map.rareMobs})` : ''}` : '—', 'number');
     cell(row, map.loaded ? String(map.drops) : '—', 'number');
 
-    const actionsCell = cell(row, '', 'ops-map-actions-cell');
-    const actionsWrap = document.createElement('div');
-    actionsWrap.className = 'ops-map-actions';
+    const actionsCell = cell(row, '', 'ops-map-actions');
     const makeBtn = (label, handler, cls = '') => {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -2517,7 +2515,7 @@ function renderOpsStatus() {
       btn.addEventListener('click', handler);
       return btn;
     };
-    actionsWrap.append(
+    actionsCell.append(
       makeBtn('清普通怪', () => runMapOp(map.id, 'clear-mobs', { includeRare: false }, `确定清理 ${mapName(map.id)} 的普通野生怪物吗？`)),
       makeBtn('清全部怪', () => runMapOp(map.id, 'clear-mobs', { includeRare: true }, `确定清理 ${mapName(map.id)} 包括 Super/Eternal 在内的全部野生怪物吗？`), 'danger'),
       makeBtn('清掉落', () => runMapOp(map.id, 'clear-drops', {}, `确定清理 ${mapName(map.id)} 的全部地面掉落物吗？`)),
@@ -2530,9 +2528,8 @@ function renderOpsStatus() {
         'accent',
       );
       if (map.pyramidChanging) shiftBtn.disabled = true;
-      actionsWrap.append(shiftBtn);
+      actionsCell.append(shiftBtn);
     }
-    actionsCell.append(actionsWrap);
     tbody.append(row);
   }
 }
