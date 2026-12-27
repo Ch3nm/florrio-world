@@ -138,8 +138,8 @@ void identities_and_restart(const std::filesystem::path& path) {
             "A restart restores the full inventory without old pickup animations or claims");
   }
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 46 &&
-              inspect.scalar("SELECT count(*) FROM schema_migrations") == 46 &&
+  require(inspect.scalar("PRAGMA user_version") == 47 &&
+              inspect.scalar("SELECT count(*) FROM schema_migrations") == 47 &&
               inspect.scalar(operation_tables) == 0,
           "Pickup claims and notices must stay out of the save");
 }
@@ -184,8 +184,8 @@ void retire_operation_tables(const std::filesystem::path& path) {
       "DROP TABLE hel_confinement; DELETE FROM schema_migrations WHERE version>=31; PRAGMA user_version=30;");
   for (int attempt = 0; attempt < 2; ++attempt) {
     Guests migrated(path);
-    require(control.scalar("PRAGMA user_version") == 46 &&
-                control.scalar("SELECT count(*) FROM schema_migrations") == 46 &&
+    require(control.scalar("PRAGMA user_version") == 47 &&
+                control.scalar("SELECT count(*) FROM schema_migrations") == 47 &&
                 control.scalar(operation_tables) == 0 &&
                 control.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0,
             "Migration retires all five tables, their indexes and triggers exactly once");
@@ -757,11 +757,11 @@ void mob_experience(const std::filesystem::path& path) {
 
   guests.record_mob_defeat(account, "defeat-3", 1, 0, std::numeric_limits<std::uint32_t>::max());
   require(guests.experience(account) == 4'294'967'305, "Total XP must retain more than 32 bits");
-  control.execute("UPDATE profiles SET experience=9007199254740990;");
+  control.execute("UPDATE profiles SET experience=9223372036854775806;");
   guests.record_mob_defeat(account, "defeat-4", 1, 0, 10);
-  require(guests.experience(account) == 9'007'199'254'740'991 &&
+  require(guests.experience(account) == 9'223'372'036'854'775'807LL &&
               guests.mob_defeats(account).front().count == 4,
-          "XP must stay exactly representable in the client while Gallery credits continue");
+          "XP must saturate cleanly at INT64_MAX while Gallery credits continue");
 }
 void permanent_nickname(const std::filesystem::path& path) {
   florr::store::Guests guests(path);
@@ -1123,7 +1123,7 @@ void native_preferences_migration(const std::filesystem::path& path) {
               migrated.settings(token).hide_other_petals,
           "Schema 22 upgrades preserve old preferences and enable raw native settings");
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 46 &&
+  require(inspect.scalar("PRAGMA user_version") == 47 &&
               inspect.scalar("SELECT count(*) FROM schema_migrations WHERE version=23") == 1,
           "Native settings migration commits its version and checksum once");
 }
@@ -1169,7 +1169,7 @@ void visited_maps_migration(const std::filesystem::path& path) {
               migrated.settings(token).loadouts.empty(),
           "Schema 9 migration restores Garden and the current/checkpoint maps without inventing presets");
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 46 &&
+  require(inspect.scalar("PRAGMA user_version") == 47 &&
               inspect.scalar("SELECT count(*) FROM schema_migrations WHERE version=10") == 1,
           "Map and saved-loadout migration commits its schema version and checksum once");
 }

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace florr::store::limits {
 
@@ -40,7 +41,7 @@ inline constexpr std::uint32_t maximum_petal_type = 118;
 inline constexpr std::uint8_t maximum_rarity = 9;
 inline constexpr std::uint8_t maximum_droppable_rarity = 7;
 inline constexpr std::uint8_t maximum_shop_discount = 3;
-inline constexpr std::int64_t maximum_experience = (std::int64_t{1} << 53) - 1;
+inline constexpr std::int64_t maximum_experience = std::numeric_limits<std::int64_t>::max();
 inline constexpr std::int64_t maximum_version = 0x7fff'ffff'ffff'ffffLL;
 
 }  // namespace florr::store::limits

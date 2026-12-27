@@ -112,6 +112,72 @@ for (let index = 1; index < thresholds.length; ++index) {
 }
 assert.equal(observedLevel(Number.MAX_SAFE_INTEGER), 200);
 
+// Extend thresholds using the exact native formula up to the int64_t ceiling
+// (level 320, matching the in-place client.wasm cap removal patch in web/bootstrap.js).
+const INT64_MAX = (1n << 63n) - 1n;
+const extendedThresholds = [0n];
+let extendedCumulative = 0n;
+for (let level = 1; ; ++level) {
+  let cost = 15n;
+  if (level >= 2) {
+    const integer = BigInt(round(pow(1.05, 2 * level - 1) * (82 * level + 21)));
+    const digits = integer.toString().length;
+    const scale = 10n ** BigInt(digits - 2);
+    const q = integer / scale;
+    const r = integer % scale;
+    cost = (r * 2n >= scale ? q + 1n : q) * scale;
+  }
+  if (extendedCumulative + cost > INT64_MAX) break;
+  extendedCumulative += cost;
+  extendedThresholds.push(extendedCumulative);
+}
+const uncappedLevel = extendedThresholds.length;
+assert.equal(uncappedLevel, 320, 'Native formula int64 ceiling must be level 320');
+for (let index = 0; index < thresholds.length; ++index) {
+  assert.equal(extendedThresholds[index], BigInt(thresholds[index]));
+}
+// Verify the exact 7 in-place byte patches match the frozen client.wasm and
+// pass every XP boundary from level 1 through level 320 in native f2544.
+{
+  const sleb2 = (v) => [(v & 0x7f) | 0x80, (v >> 7) & 0x7f];
+  const patchedWasm = Buffer.from(exportedWasm);
+  const delta = exportedWasm.length - wasm.length;
+  const codeStart = sections.find(s => s.id === 10).start;
+  const shiftFor = (off) => (off >= codeStart ? off + delta : off);
+  for (const off of [622677, 622947, 2829418, 4549051, 4549321]) {
+    const p = shiftFor(off);
+    assert.equal(patchedWasm[p], 0x41);
+    assert.equal(patchedWasm[p + 1], 0xc7);
+    assert.equal(patchedWasm[p + 2], 0x01);
+    const [b0, b1] = sleb2(uncappedLevel - 1);
+    patchedWasm[p + 1] = b0;
+    patchedWasm[p + 2] = b1;
+  }
+  for (const off of [2829678, 2829976]) {
+    const p = shiftFor(off);
+    assert.equal(patchedWasm[p], 0x41);
+    assert.equal(patchedWasm[p + 1], 0xc8);
+    assert.equal(patchedWasm[p + 2], 0x01);
+    const [b0, b1] = sleb2(uncappedLevel);
+    patchedWasm[p + 1] = b0;
+    patchedWasm[p + 2] = b1;
+  }
+  const patchedInst = await WebAssembly.instantiate(await WebAssembly.compile(patchedWasm), imports);
+  const patchedMem = new DataView(patchedInst.exports[runtimeLayout.exports.memory].buffer);
+  const patchedLevel = (xp) => {
+    patchedMem.setBigInt64(globals.totalExperience, -1n, true);
+    patchedMem.setUint32(globals.displayedLevel, 1, true);
+    patchedMem.setBigInt64(globals.experienceRemainder, -1n, true);
+    patchedInst.exports.level_update_xp(xp);
+    return patchedMem.getUint32(globals.displayedLevel, true);
+  };
+  for (let index = 1; index < extendedThresholds.length; ++index) {
+    assert.equal(patchedLevel(extendedThresholds[index] - 1n), index);
+    assert.equal(patchedLevel(extendedThresholds[index]), index + 1);
+  }
+  assert.equal(patchedLevel(INT64_MAX), uncappedLevel);
+}
+
 const codeSection = sections.find(section => section.id === 10);
 const [bodyCount, firstBody] = readLeb(wasm, codeSection.payload);
 let cursor = firstBody;
@@ -168,8 +234,8 @@ ${levels.map(value => `    {${value.health}.0, ${value.bodyDamage}},  // ${value
 inline constexpr std::array<double, 56> level_growth{{
 ${levels.map(value => `    ${value.growth},  // ${value.level}`).join('\n')}
 }};
-inline constexpr std::array<std::int64_t, 200> level_experience_thresholds{{
-${thresholds.map((value, index) => `    ${value}LL,  // level ${index + 1}`).join('\n')}
+inline constexpr std::array<std::int64_t, ${extendedThresholds.length}> level_experience_thresholds{{
+${extendedThresholds.map((value, index) => `    ${value}LL,  // level ${index + 1}`).join('\n')}
 }};
 inline constexpr LevelBaseStats level_base_stats(std::uint32_t level) {
   return base_stats_by_level[std::min<std::uint32_t>(level, 55)];
@@ -210,6 +276,7 @@ if (process.argv.includes('--check')) {
 } else {
   await fs.writeFile(headerPath, header);
   await fs.writeFile(wrapperPath, wrapper);
+  await fs.mkdir(path.dirname(evidencePath), { recursive: true });
   await fs.writeFile(evidencePath, evidenceJson);
   console.log(`Extracted ${levels.length} base stat entries and ${thresholds.length} XP thresholds.`);
 }
