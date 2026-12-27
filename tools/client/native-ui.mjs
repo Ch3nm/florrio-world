@@ -62,6 +62,22 @@ export const readNativeUi = (page, maxAge = 500) => page.evaluate(maxAge =>
   Array.from(window.__worldNativeUi?.rendered.values() ?? [])
     .filter(label => performance.now() - label.at < maxAge), maxAge);
 
+// Unlocking Mob Gallery shifts Shop and Abandon. Use the current tooltip in
+// the original 1280x900 toolbar instead of assuming a fixed column.
+export async function toolbarButton(page, tooltip) {
+  const seen = [];
+  for (let x = 27; x < 400; x += 46) {
+    const since = await page.evaluate(() => performance.now());
+    await page.mouse.move(x, 27);
+    await page.waitForTimeout(120);
+    const labels = (await readNativeUi(page)).filter(label => label.at > since && label.y < 100);
+    seen.push({ x, labels: labels.map(label => label.text) });
+    const label = labels.find(label => label.text === tooltip);
+    if (label) return { x, y: 27, tooltip: label, seen };
+  }
+  throw new Error(`Original toolbar tooltip ${tooltip} was absent: ${JSON.stringify(seen)}`);
+}
+
 // Level 50+ guests see the original ten-second Passkey prompt. Wait for its
 // enabled "Skip" label, then click the label's observed viewport coordinates.
 export async function skipNativePasskey(page, { timeout = 18000, expectPrompt = false } = {}) {

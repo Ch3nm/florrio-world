@@ -111,9 +111,14 @@ const collectMap = async () => {
   assert.ok(before.lights.some(value => value.radius >= 60 && value.radius < 100),
     'The native Map drop must create its own light');
   await observed.page.screenshot({ path: path.join(output, `map-ground-${stages.length}.png`) });
-  await observed.page.mouse.move(640, 320);
+  // A new pooled connection can take control while approaching the Map.
+  // Keep sending real movement toward the drop until the client unlocks it.
+  let pointer = 0;
   try {
-    await until(pyramid, value => value.unlocked, 'Native Map unlock', 8000);
+    await until(async () => {
+      await observed.page.mouse.move(640, 320 + pointer++ % 2);
+      return pyramid();
+    }, value => value.unlocked, 'Native Map unlock', 8000);
   } finally {
     await stop();
   }

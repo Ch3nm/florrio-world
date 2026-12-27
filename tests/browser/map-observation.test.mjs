@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import { startPortalMotionSampling } from '../../tools/client/map-observation.mjs';
+import { hasPortalOvershoot, startPortalMotionSampling } from '../../tools/client/map-observation.mjs';
 import { runtimeLayout as layout } from '../../tools/client/runtime-layout.mjs';
+
+test('portal rebound survives a smaller radius on a later orbit', () => {
+  assert.ok(hasPortalOvershoot([80.6, 57.5, 32.6, 51.3, 31.2, 31.5]));
+  assert.ok(!hasPortalOvershoot([80, 57, 40, 32]), 'inward motion alone');
+  assert.ok(!hasPortalOvershoot([80, 48, 65]), 'insufficient inward travel');
+  assert.ok(!hasPortalOvershoot([80, 32, 40]), 'insufficient rebound');
+  assert.ok(!hasPortalOvershoot([80, 55, 70, 32, 34]), 'rebound precedes the inward swing');
+});
 
 test('portal sampling spans slow screenshots until explicitly stopped', async () => {
   const memory = new ArrayBuffer(16 * 1024 * 1024);

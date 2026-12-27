@@ -539,6 +539,14 @@ const cases = {
     });
     const observed = await observedPage(browser, host.url);
     try {
+      // The original page can establish its own guest session while the
+      // sign-in screen is still visible. Keep it distinct from the test peer.
+      await waitFor(observed.page, () => Boolean(localStorage.getItem('cp6_player_id')),
+        'original guest identity before wrong-build peer');
+      const identity = (await readRuntime(observed.page)).localPlayerId;
+      assert.match(identity, /^[0-9a-f]{64}$/);
+      const { session } = await nativeSession();
+      assert.ok(session?.group, 'Original client established a World session');
       // A controlled peer uses the original codec on owned scratch memory.
       // The frozen client's hello/build and live game state are never changed.
       const result = await observed.page.evaluate(async ({ buildHash, codec, codecLayout, transport }) => {
@@ -595,7 +603,11 @@ const cases = {
       assert.equal(result.code, 1002);
       assert.match(host.nativeLog, /Unsupported client build/);
       const evidence = await capture(observed, 'session-wrong-build');
-      assert.equal(evidence.runtime.localPlayerId, null);
+      assert.equal(evidence.runtime.localPlayerId, identity, 'Rejected peer changed the original identity');
+      const { state } = await nativeSession();
+      const groups = state.connections.filter(c => c.kind === 'game' && c.session.identified)
+        .map(c => c.session.group);
+      assert.deepEqual([...new Set(groups)], [session.group], 'Only the original session remains');
       await writeFile(
         path.join(output, 'session-wrong-build-peer.json'),
         JSON.stringify(
