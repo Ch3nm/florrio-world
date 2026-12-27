@@ -6,7 +6,7 @@ const state = {
   users: [],
   usersPage: 0,
   usersPageSize: 10,
-  maxLevel: 200,
+  maxLevel: 320,
   catalog: [],
   mobs: [],
   inventories: { user: [], starter: [], settings: [], broadcast: [] },
