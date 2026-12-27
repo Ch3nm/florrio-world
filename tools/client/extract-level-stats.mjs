@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { runtimeLayout } from './runtime-layout.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -51,6 +52,7 @@ const [exportCount, exportEntries] = readLeb(wasm, exportSection.payload);
 const addedExports = [
   ['level_pow', functions.pow], ['level_round', functions.round],
   ['level_update_xp', functions.updateExperience],
+  ['available_tp', 906],
 ];
 const addedBytes = addedExports.map(([name, index]) => {
   const nameBytes = Buffer.from(name);
@@ -112,8 +114,7 @@ for (let index = 1; index < thresholds.length; ++index) {
 }
 assert.equal(observedLevel(Number.MAX_SAFE_INTEGER), 200);
 
-// Extend thresholds using the exact native formula up to the int64_t ceiling
-// (level 320, matching the in-place client.wasm cap removal patch in web/bootstrap.js).
+// Extend thresholds using the exact native formula up to the int64_t ceiling.
 const INT64_MAX = (1n << 63n) - 1n;
 const extendedThresholds = [0n];
 let extendedCumulative = 0n;
@@ -136,46 +137,42 @@ assert.equal(uncappedLevel, 320, 'Native formula int64 ceiling must be level 320
 for (let index = 0; index < thresholds.length; ++index) {
   assert.equal(extendedThresholds[index], BigInt(thresholds[index]));
 }
-// Verify the exact 7 in-place byte patches match the frozen client.wasm and
-// pass every XP boundary from level 1 through level 320 in native f2544.
-{
-  const sleb2 = (v) => [(v & 0x7f) | 0x80, (v >> 7) & 0x7f];
-  const patchedWasm = Buffer.from(exportedWasm);
-  const delta = exportedWasm.length - wasm.length;
-  const codeStart = sections.find(s => s.id === 10).start;
-  const shiftFor = (off) => (off >= codeStart ? off + delta : off);
-  for (const off of [622677, 622947, 2829418, 4549051, 4549321]) {
-    const p = shiftFor(off);
-    assert.equal(patchedWasm[p], 0x41);
-    assert.equal(patchedWasm[p + 1], 0xc7);
-    assert.equal(patchedWasm[p + 2], 0x01);
-    const [b0, b1] = sleb2(uncappedLevel - 1);
-    patchedWasm[p + 1] = b0;
-    patchedWasm[p + 2] = b1;
-  }
-  for (const off of [2829678, 2829976]) {
-    const p = shiftFor(off);
-    assert.equal(patchedWasm[p], 0x41);
-    assert.equal(patchedWasm[p + 1], 0xc8);
-    assert.equal(patchedWasm[p + 2], 0x01);
-    const [b0, b1] = sleb2(uncappedLevel);
-    patchedWasm[p + 1] = b0;
-    patchedWasm[p + 2] = b1;
-  }
-  const patchedInst = await WebAssembly.instantiate(await WebAssembly.compile(patchedWasm), imports);
+// Exercise the same adapter as the browser, without starting the UI or fetching resources.
+const adapter = await fs.readFile(path.join(root, 'web/catalog.js'), 'utf8');
+for (const [levelCap, tpMultiplier] of [[1, 1], [60, 2], [200, 3], [250, 1], [uncappedLevel, 128]]) {
+  const window = {
+    __worldPolicy: { levelCap, tpMultiplier, catalog: {
+      schema: 'world.content-catalog/1', clientBuild: runtimeLayout.buildHash, petals: [], mobs: [],
+    } },
+    fetch: async () => ({ ok: true, arrayBuffer: async () => exportedWasm }),
+  };
+  vm.runInNewContext(adapter, { window, WebAssembly, TextEncoder, TextDecoder });
+  const runtime = {};
+  window.__worldInstallCatalog(runtime);
+  const patchedInst = await new Promise((resolve, reject) => {
+    runtime.onAbort = reject;
+    runtime.instantiateWasm(imports, resolve);
+  });
   const patchedMem = new DataView(patchedInst.exports[runtimeLayout.exports.memory].buffer);
-  const patchedLevel = (xp) => {
-    patchedMem.setBigInt64(globals.totalExperience, -1n, true);
-    patchedMem.setUint32(globals.displayedLevel, 1, true);
-    patchedMem.setBigInt64(globals.experienceRemainder, -1n, true);
+  patchedMem.setUint32(globals.displayedLevel, 1, true);
+  for (const field of ['connected', 'profileInitialized', 'profileRequested'])
+    patchedMem.setUint8(globals[field], 1);
+  const check = (xp, expected) => {
     patchedInst.exports.level_update_xp(xp);
-    return patchedMem.getUint32(globals.displayedLevel, true);
+    const level = Math.min(expected, levelCap);
+    assert.equal(patchedMem.getUint32(globals.displayedLevel, true), level);
+    patchedInst.exports.available_tp(1024);
+    assert.equal(patchedMem.getUint8(1028), 1);
+    assert.equal(patchedMem.getUint32(1024, true),
+      tpMultiplier * (level - 1 + Math.floor(level / 5) + 8 * Math.floor(level / 10)));
   };
   for (let index = 1; index < extendedThresholds.length; ++index) {
-    assert.equal(patchedLevel(extendedThresholds[index] - 1n), index);
-    assert.equal(patchedLevel(extendedThresholds[index]), index + 1);
+    check(extendedThresholds[index] - 1n, index);
+    check(extendedThresholds[index], index + 1);
   }
-  assert.equal(patchedLevel(INT64_MAX), uncappedLevel);
+  check(INT64_MAX, uncappedLevel);
+  check(extendedThresholds[249], 250);
+  check(0n, 1);
 }
 
 const codeSection = sections.find(section => section.id === 10);

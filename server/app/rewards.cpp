@@ -1,7 +1,6 @@
 #include "app/session.hpp"
 #include "app/session_profile.hpp"
 #include "app/world_router.hpp"
-#include "world/level_stats.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -331,7 +330,7 @@ void Sessions::refresh_levels(std::span<const world::MobDefeat> defeats) {
     if (!state || !state->world || state->account != account) {
       continue;
     }
-    const auto level = world::level_from_experience(rewards_.experience(identity));
+    const auto level = rewards_.level(identity);
     if (router_) {
       router_->enqueue_level(account, level);
     } else {

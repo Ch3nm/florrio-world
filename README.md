@@ -16,6 +16,14 @@ npm start
 
 打开 **<http://localhost:8490/>** 或 **<http://127.0.0.1:8490/>**。默认存档为 `data/local/guests.sqlite`，端口可通过 `WORLD_PREVIEW_PORT` 或 `--port` 修改。
 
+默认等级上限为 200，等级提供的天赋点（TP）倍率为 1。可独立设置 `--level-cap`（1 至 320）和 `--tp-multiplier`（正整数）。例如，开启 320 级上限和双倍 TP：
+
+```sh
+npm start -- --level-cap 320 --tp-multiplier 2
+```
+
+两个参数仅对本次启动生效。修改后重启并刷新游戏页面，原客户端和服务端会使用相同的规则。详见[等级与天赋](docs/talents.md#等级与天赋点)。
+
 独立 Rift 模式使用 `npm start -- --rift`，纯内存运行，不读写数据库，也不提供管理、注册或 Bug 页面。双服部署及奖励兑换见 [Rift 独立模式](docs/rift.md)。
 
 允许局域网设备通过本机 IP 访问：

@@ -4633,7 +4633,7 @@ std::string create_admin(florr::store::Guests& guests, const std::filesystem::pa
 }
 
 void high_level_progression(const std::filesystem::path& path) {
-  florr::store::Guests guests(path);
+  florr::store::Guests guests(path, false, {.level_cap = 320});
   const auto admin = create_admin(guests, path);
   require(guests.admin_update_settings(admin, 0, true, 1, std::nullopt, std::nullopt, 200).committed,
           "Cannot start one XP short of level 201");

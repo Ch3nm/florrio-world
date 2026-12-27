@@ -6,7 +6,6 @@
 #include "core/npc_rules.hpp"
 #include "wire/combat_projection.hpp"
 #include "wire/shop.hpp"
-#include "world/level_stats.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -51,8 +50,7 @@ void enqueue_progression(const LogicalSession& state, store::Guests& guests) {
     return;
   }
   state.world->enqueue_talents(state.account, guests.talents(state.identity));
-  state.world->enqueue_level(state.account,
-                             world::level_from_experience(guests.experience(state.identity)));
+  state.world->enqueue_level(state.account, guests.level(state.identity));
 }
 
 core::AccountId account_from_token(std::string_view token) {

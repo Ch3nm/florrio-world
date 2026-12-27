@@ -27,6 +27,8 @@ AccountResponse handle_account_request(std::string_view method, std::string_view
     const auto settings = guests.world_settings();
     return {200, std::string("{\"allowGuests\":") +
                      (settings.allow_guests ? "true" : "false") +
+                     ",\"levelCap\":" + std::to_string(guests.progression().level_cap) +
+                     ",\"tpMultiplier\":" + std::to_string(guests.progression().tp_multiplier) +
                      ",\"cancelMarkConfinement\":" +
                      (settings.cancel_mark_confinement ? "true" : "false") +
                      (catalog ? ",\"catalog\":" + catalog->json() : "") + "}"};

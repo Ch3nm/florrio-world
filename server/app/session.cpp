@@ -2,7 +2,6 @@
 #include "app/session_profile.hpp"
 #include "app/world_projection.hpp"
 #include "app/world_router.hpp"
-#include "core/level_stats.hpp"
 #include "core/rng.hpp"
 #include "wire/passkey.hpp"
 #include "wire/projection.hpp"
@@ -205,7 +204,7 @@ std::vector<AdminMapPlayer> Sessions::online_players_in(
       playing = false;
     }
     players.push_back({store::public_account_id(identity), state->name, position,
-                       core::level_from_experience(guests_.experience(identity)), playing, alive});
+                       guests_.level(identity), playing, alive});
   }
   std::sort(players.begin(), players.end(), [](const AdminMapPlayer& a, const AdminMapPlayer& b) {
     if (a.playing != b.playing) return a.playing > b.playing;

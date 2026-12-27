@@ -20,7 +20,7 @@
 
 接口使用同源 JSON POST；响应不缓存。
 
-`GET /world/accounts/policy` 公开返回 `{"allowGuests":true}` 或 `{"allowGuests":false}`，供 bootstrap 在原客户端加载前决定是否需要身份验证。
+`GET /world/accounts/policy` 公开返回账号策略和内容目录。bootstrap 在原客户端加载前读取 `allowGuests` 决定是否需要身份验证，Wasm 实例化时使用同一响应的 `levelCap` 和 `tpMultiplier`。
 
 | 路由 | 请求 | 成功响应 |
 | --- | --- | --- |

@@ -2,6 +2,7 @@
 
 #include <sqlite3.h>
 
+#include "core/progression.hpp"
 #include "core/talents.hpp"
 #include "core/shop_rules.hpp"
 #include "store/store_limits.hpp"
@@ -430,7 +431,12 @@ class Guests {
  public:
   PickupResult redeem_rift_reward(const std::string& token, const std::string& receipt_id,
                                    std::uint32_t type, int rarity, double now = -1);
-  explicit Guests(const std::filesystem::path& path, bool transient = false);
+  explicit Guests(const std::filesystem::path& path, bool transient = false,
+                  core::Progression progression = {});
+  [[nodiscard]] const core::Progression& progression() const { return progression_; }
+  [[nodiscard]] std::uint32_t level(const std::string& token) const {
+    return progression_.level(experience(token));
+  }
   ~Guests();
   Guests(const Guests&) = delete;
   Guests& operator=(const Guests&) = delete;
@@ -679,7 +685,9 @@ class Guests {
   std::size_t clear_blocks(const std::string& actor);
 
  private:
-  Guests() = default;
+  explicit Guests(core::Progression progression);
+  const core::Progression progression_;
+  bool within_talent_budget(const core::TalentSet& talents, std::uint32_t level) const;
   class WalCheckpointer;
   std::unique_ptr<WalCheckpointer> checkpointer_;
   std::unique_ptr<Guests> simulation_;

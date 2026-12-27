@@ -108,7 +108,7 @@ async function register(username) {
 }
 
 try {
-  host = await startWorldHost({ database });
+  host = await startWorldHost({ database, levelCap: 320 });
   const admin = await register('BrowserAdmin');
   const player = await register('GardenPlayer');
   await register('OceanPlayer');

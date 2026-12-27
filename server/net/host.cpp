@@ -132,7 +132,7 @@ struct Host {
   Host(const asio::ip::address& address, unsigned short port, std::filesystem::path database,
        std::string origin, const florr::app::StartupIdentity& startup,
        std::size_t world_threads = 0, bool pipeline = true)
-      : listener(io, {address, port}), guests(database, startup.rift),
+      : listener(io, {address, port}), guests(database, startup.rift, startup.progression),
         world(florr::core::WorldInstanceId(1), startup.garden, florr::core::random_seed(),
               startup.content),
         router(world, startup.content, world_threads, florr::core::random_seed),
@@ -862,7 +862,10 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
             method == "GET"
                 ? "{\"allowGuests\":true,\"rift\":true,\"rewardPublicKey\":" +
                       florr::core::quote_json(host.rift_signer->public_key()) + ",\"mainUrl\":" +
-                      florr::core::quote_json(host.rift_main_url) + ",\"catalog\":" +
+                      florr::core::quote_json(host.rift_main_url) +
+                      ",\"levelCap\":" + std::to_string(host.startup.progression.level_cap) +
+                      ",\"tpMultiplier\":" + std::to_string(host.startup.progression.tp_multiplier) +
+                      ",\"catalog\":" +
                       host.startup.content->json() + "}"
                 : "{\"error\":\"method-not-allowed\"}");
     return;
@@ -1234,6 +1237,7 @@ int main(int argc, char** argv) {
     std::string world_catalog;
     std::string origin;
     std::size_t world_threads{};
+    florr::core::Progression progression;
     std::optional<std::int64_t> tick_ms, publish_ms;
     bool manual_clock{};
     bool pipeline = true;
@@ -1265,6 +1269,15 @@ int main(int argc, char** argv) {
         }
       } else if (argument == "--origin") {
         origin = argv[++i];
+      } else if (argument == "--level-cap" || argument == "--tp-multiplier") {
+        const std::string_view value = argv[++i];
+        const bool cap = argument == "--level-cap";
+        const auto maximum = cap ? progression.max_level : progression.max_multiplier;
+        auto& parsed = cap ? progression.level_cap : progression.tp_multiplier;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+        if (error != std::errc{} || end != value.data() + value.size() || !parsed || parsed > maximum) {
+          throw std::runtime_error(argument + " must be an integer in 1.." + std::to_string(maximum));
+        }
       } else if (argument == "--tick-ms" || argument == "--publish-ms") {
         const std::string_view value = argv[++i];
         std::int64_t parsed{};
@@ -1302,6 +1315,7 @@ int main(int argc, char** argv) {
     }
     const std::filesystem::path data_root = data;
     auto identity = florr::app::load_identity(data_root, rift, world_catalog);
+    identity.progression = progression;
     if (tick_ms) {
       identity.intervals.simulation_step = florr::core::milliseconds(*tick_ms);
     }

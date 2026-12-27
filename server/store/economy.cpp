@@ -354,7 +354,7 @@ EconomyResult Guests::change_talents(const std::string& token, const std::string
       }
     }
     after.insert(*talent);
-    const auto level = core::level_from_experience(sqlite3_column_int64(profile.value, 0));
+    const auto level = progression_.level(sqlite3_column_int64(profile.value, 0));
     if (!within_talent_budget(after, level)) {
       return rejected("insufficient-talent-points");
     }

@@ -8,7 +8,6 @@
 #include "wire/localized_chat.hpp"
 #include "wire/reader.hpp"
 #include "wire/social.hpp"
-#include "world/level_stats.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -423,7 +422,7 @@ void Sessions::receive_social(LogicalSession& state, std::uint32_t command,
     [&](const GuildCreate& create) {
       if (create.name.empty() || create.tag.empty()) return fail_arguments();
       if (!guests_.has_passkey(state.identity) &&
-          world::level_from_experience(guests_.experience(state.identity)) < 25) {
+          guests_.level(state.identity) < 25) {
         queue_social(state, localized_notice("Chat/CommandError/MustLevelToCreateGuild", {25}));
         return;
       }
@@ -575,7 +574,7 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
   chat.message = message;
   chat.sender_name = display_name(state);
   chat.sender_guild_tag = guests_.guild_tag(state.identity);
-  chat.level = world::level_from_experience(guests_.experience(state.identity));
+  chat.level = guests_.level(state.identity);
   if (channel == ChatChannel::whisper) chat.whisper_target = display_name(*recipients.front());
   const auto sender_social_id = social_id(
       state.public_id.empty() ? store::public_account_id(state.identity) : state.public_id);
@@ -643,8 +642,8 @@ bool Sessions::invite_squad(LogicalSession& state, const std::string& target) {
     queue_social(state, localized_notice("Chat/CommandError/TargetNotFound"));
     return false;
   }
-  const auto level = world::level_from_experience(guests_.experience(state.identity));
-  const auto target_level = world::level_from_experience(guests_.experience(target));
+  const auto level = guests_.level(state.identity);
+  const auto target_level = guests_.level(target);
   if (std::max(level, target_level) - std::min(level, target_level) > guests_.squad_level_limit()) {
     queue_social(state, localized_notice("Chat/CommandError/SquadIncompatibleLevels"));
     return false;
@@ -771,8 +770,8 @@ void Sessions::accept_squad(LogicalSession& state) {
     queue_social(state, localized_notice("Chat/Squad/Error/CannotJoin"));
     return;
   }
-  const auto level = world::level_from_experience(guests_.experience(state.identity));
-  const auto inviter_level = world::level_from_experience(guests_.experience(inviter->identity));
+  const auto level = guests_.level(state.identity);
+  const auto inviter_level = guests_.level(inviter->identity);
   if (std::max(level, inviter_level) - std::min(level, inviter_level) > guests_.squad_level_limit()) {
     squad_invites_.erase(invite);
     queue_social(state, localized_notice("Chat/Squad/Error/LevelDifference"));
@@ -862,11 +861,11 @@ void Sessions::match_squad(LogicalSession& state) {
     if (membership != squad_members_.end() &&
         squads_.at(membership->second).members.size() >= wire::limits::squad_capacity) continue;
     if (!level) {
-      level = world::level_from_experience(guests_.experience(state.identity));
+      level = guests_.level(state.identity);
       blocked = guests_.blocked_accounts(state.identity);
     }
     if (std::find(blocked.begin(), blocked.end(), identity) != blocked.end()) continue;
-    const auto other_level = world::level_from_experience(guests_.experience(identity));
+    const auto other_level = guests_.level(identity);
     if (std::max(*level, other_level) - std::min(*level, other_level) > level_limit) continue;
     const auto other_blocks = guests_.blocked_accounts(identity);
     if (std::find(other_blocks.begin(), other_blocks.end(), state.identity) != other_blocks.end()) continue;

@@ -29,6 +29,8 @@ export async function startWorldHost({
   discovery = 'normal',
   transport,
   worldThreads = 0,
+  levelCap = 200,
+  tpMultiplier = 1,
   tickMs,
   publishMs,
   tickPublishPipeline,
@@ -51,6 +53,13 @@ export async function startWorldHost({
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid World port');
   if (!Number.isInteger(worldThreads) || worldThreads < 0 || worldThreads > 64)
     throw new Error('World threads must be in 0..64');
+  for (const [option, value, maximum] of [
+    ['level-cap', levelCap, 320],
+    ['tp-multiplier', tpMultiplier, Math.floor(0xffff_ffff / 639)],
+  ]) {
+    if (!Number.isInteger(value) || value < 1 || value > maximum)
+      throw new Error(`--${option} must be an integer in 1..${maximum}`);
+  }
   if (tickPublishPipeline !== undefined && !['on', 'off'].includes(tickPublishPipeline))
     throw new Error('Tick/publish pipeline must be on or off');
   for (const [option, value] of [
@@ -335,6 +344,10 @@ export async function startWorldHost({
         backendOrigin,
         '--world-threads',
         String(worldThreads),
+        '--level-cap',
+        String(levelCap),
+        '--tp-multiplier',
+        String(tpMultiplier),
         ...(tickMs === undefined ? [] : ['--tick-ms', String(tickMs)]),
         ...(publishMs === undefined ? [] : ['--publish-ms', String(publishMs)]),
         ...(tickPublishPipeline === undefined ? [] : ['--tick-publish-pipeline', tickPublishPipeline]),
@@ -452,11 +465,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       'rift-main-url': { type: 'string' },
       cdn: { type: 'string' },
       'world-threads': { type: 'string', default: '0' },
+      'level-cap': { type: 'string' },
+      'tp-multiplier': { type: 'string' },
       'tick-ms': { type: 'string' },
       'publish-ms': { type: 'string' },
       'tick-publish-pipeline': { type: 'string' },
     },
   });
+  const integerOption = (key) => {
+    if (values[key] === undefined) return undefined;
+    if (!/^\d+$/.test(values[key])) throw new Error(`--${key} must be a positive integer`);
+    return Number(values[key]);
+  };
   const host = await startWorldHost({
     host: values.host,
     port: Number(values.port),
@@ -466,6 +486,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     riftMainUrl: values['rift-main-url'],
     cdn: values.cdn,
     worldThreads: Number(values['world-threads']),
+    levelCap: integerOption('level-cap'),
+    tpMultiplier: integerOption('tp-multiplier'),
     tickMs: values['tick-ms'] === undefined ? undefined : Number(values['tick-ms']),
     publishMs: values['publish-ms'] === undefined ? undefined : Number(values['publish-ms']),
     tickPublishPipeline: values['tick-publish-pipeline'],

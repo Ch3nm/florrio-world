@@ -490,7 +490,7 @@ void spawn_area_settings_migration(const std::filesystem::path& path) {
 }
 
 void initial_level_settings(const std::filesystem::path& path) {
-  florr::store::Guests guests(path);
+  florr::store::Guests guests(path, false, {.level_cap = 320});
   const auto admin = guests.identify("").token;
   execute(path, "UPDATE guests SET is_admin=1");
   require(guests.experience(admin) == 0 &&
@@ -512,6 +512,25 @@ void initial_level_settings(const std::filesystem::path& path) {
               guests.experience(guests.identify("").token) ==
                   florr::core::level_experience_thresholds.back(),
           "Initial level supports up to the int64 ceiling (level 320)");
+
+  // Reopen the same database under a lower cap without losing XP or changing stored settings.
+  florr::store::Guests capped(path, false, {.level_cap = 3, .tp_multiplier = 2});
+  auto writer = capped.open_account_store();
+  const auto fresh = writer->identify("").token;
+  require(capped.level(guest250) == 3 && capped.experience(guest250) == guests.experience(guest250) &&
+              capped.world_settings().initial_level == 3 && capped.squad_level_limit() == 2 &&
+              capped.experience(fresh) == florr::core::level_experience_thresholds.at(2) &&
+              capped.simulation_store().level(guest250) == 3 &&
+              !capped.admin_merge_user(admin, fresh, {}, 4).committed,
+          "Progression must be shared by account, simulation and administration connections");
+  require(writer->change_talents(guest250, "first", 12).committed &&
+              capped.change_talents(guest250, "second", 32).committed &&
+              capped.change_talents(guest250, "third", 17).error == "insufficient-talent-points" &&
+              capped.change_talents(guest250, "refund", 12, false).committed &&
+              capped.change_talents(guest250, "replacement", 17).committed,
+          "Double the capped level grant, not the cost of buying and refunding nodes");
+  require(guests.world_settings().initial_level == 320 && guests.level(guest250) == 250,
+          "Opening a capped host must not rewrite saved progression");
 }
 
 void squad_settings_migration(const std::filesystem::path& path) {
@@ -578,7 +597,7 @@ void squad_settings_migration(const std::filesystem::path& path) {
       "ALTER TABLE world_settings DROP COLUMN squad_level_limit;"
       "DROP TABLE hel_confinement; DELETE FROM schema_migrations WHERE version>=26; PRAGMA user_version=25;");
   {
-    florr::store::Guests migrated(path);
+    florr::store::Guests migrated(path, false, {.level_cap = 320});
     require(
         migrated.has_account(account) && migrated.squad_level_limit() == 20 &&
             migrated.world_settings().squad_level_limit == 20 &&
@@ -589,7 +608,7 @@ void squad_settings_migration(const std::filesystem::path& path) {
             migrated.admin_update_settings(account, 3, false, 5, std::nullopt, 319).committed,
         "Schema 25 migration must seed the old limit and preserve policy, version and accounts");
   }
-  florr::store::Guests reopened(path);
+  florr::store::Guests reopened(path, false, {.level_cap = 320});
   require(reopened.squad_level_limit() == 319 &&
               scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=26") == 1,
           "The maximum usable level difference must persist across an idempotent reopen");

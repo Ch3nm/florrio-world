@@ -622,7 +622,15 @@ class Guests::WalCheckpointer {
   std::jthread worker_;
 };
 
-Guests::Guests(const std::filesystem::path& path, bool transient) {
+Guests::Guests(core::Progression progression) : progression_(progression) {
+  if (!progression.level_cap || progression.level_cap > core::Progression::max_level ||
+      !progression.tp_multiplier || progression.tp_multiplier > core::Progression::max_multiplier) {
+    throw std::invalid_argument("Invalid progression limits");
+  }
+}
+
+Guests::Guests(const std::filesystem::path& path, bool transient, core::Progression progression)
+    : Guests(progression) {
   if (transient) {
     operations_ = std::make_shared<OperationCache>();
     memory_ = std::make_unique<TransientStore>();
@@ -664,7 +672,7 @@ std::unique_ptr<Guests> Guests::open_reward_writer() {
   if (!checkpointer_) return {};
   // The owner already migrated this file and enabled WAL. Keep account
   // workers' mutex and 250 ms busy handler out of the world callback path.
-  auto store = std::unique_ptr<Guests>(new Guests());
+  auto store = std::unique_ptr<Guests>(new Guests(progression_));
   store->operations_ = operations_;
   const auto rc = sqlite3_open_v2(sqlite3_db_filename(db_, "main"), &store->db_,
                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr);
