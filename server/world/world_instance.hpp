@@ -418,6 +418,21 @@ class WorldInstance {
     return found == split_groups_.end() ? std::span<const core::AccountId>{}
                                         : std::span<const core::AccountId>{found->second.parts};
   }
+  [[nodiscard]] std::uint8_t flower_skin(core::AccountId account) const {
+    if (!account.valid() || split_groups_.empty()) return 0;
+    const auto owner = owner_account(account);
+    const auto found = split_groups_.find(owner);
+    if (found == split_groups_.end() || found->second.parts.size() < 2) return 0;
+    const auto& parts = found->second.parts;
+    for (std::size_t idx = 0; idx < parts.size(); ++idx) {
+      if (parts[idx] == account) {
+        // Native client.wasm f616 clip variants: 9..10 for 2-part (Super),
+        // 11..13 for 3-part (Eternal/Unique).
+        return static_cast<std::uint8_t>((parts.size() == 2 ? 9u : 11u) + idx);
+      }
+    }
+    return 0;
+  }
   bool sync_split_group(core::AccountId owner, core::ConnectionId base_connection,
                         std::size_t part_count, std::size_t active_index,
                         std::span<const Loadout> part_loadouts,

@@ -640,12 +640,19 @@ bool all_split_parts_dead(const LogicalSession& state) {
 std::vector<std::uint32_t> collect_split_handles(const LogicalSession& state) {
   std::vector<std::uint32_t> handles;
   if (!state.is_split()) return handles;
-  handles.reserve(state.split_parts.size());
+  handles.reserve(state.split_parts.size() > 1 ? state.split_parts.size() - 1 : 0);
   const auto world = published_world(state);
-  for (const auto& part : state.split_parts) {
+  // Native client.wasm (f2242, f1558, f1247, f581) already processes view_follow
+  // (the currently controlled flower) separately and iterates view field 48 for
+  // the OTHER split bodies only; including view_follow duplicates self in the
+  // left-side HUD with a zero-length spinning arrow.
+  for (std::size_t idx = 0; idx < state.split_parts.size(); ++idx) {
+    if (idx == state.active_split_part) continue;
+    const auto& part = state.split_parts[idx];
     const auto* rec = world->players().find_account(part.account);
     const auto body = rec && rec->body.valid() ? rec->body : part.body;
-    if (const auto handle = visible_handle(state, body)) {
+    if (const auto handle = visible_handle(state, body);
+        handle && handle != state.entity_handle) {
       handles.push_back(handle);
     }
   }
@@ -816,6 +823,9 @@ std::vector<Bytes> world_entity_records(LogicalSession& state, const world::Worl
       append_player_status_labels(records, handle, entity);
       records.push_back(wire::player_face_delta(handle, entity.attack, entity.defend, entity.facing,
                                                 entity.appearance_flags));
+      if (entity.flower_skin) {
+        records.push_back(wire::player_skin_delta(handle, entity.flower_skin));
+      }
       const auto talents = projected_talents(state, entity);
       records.push_back(wire::player_talents_delta(handle, talents));
       state.last_talents[entity.id] = talents;
@@ -1072,6 +1082,9 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
       }
       if (last->rarity != entity.rarity) {
         records.push_back(wire::player_rarity_delta(handle, world::client_rarity(entity.rarity)));
+      }
+      if (last->flower_skin != entity.flower_skin) {
+        records.push_back(wire::player_skin_delta(handle, entity.flower_skin));
       }
       const auto talents = projected_talents(state, entity);
       if (const auto prior = state.last_talents.find(entity.id);

@@ -203,6 +203,16 @@ inline std::vector<std::uint8_t> player_face_delta(std::uint32_t handle, bool at
       .u8(protocol::entity_field::gaze, gaze).finish();
 }
 
+// Native player sparse field 7 (52618cae f1568 -> player+16, f855 -> f616)
+// selects flower body/clip variants: 0 whole, 9..10 2-part split (Super),
+// 11..13 3-part split (Eternal/Unique).
+inline std::vector<std::uint8_t> player_skin_delta(std::uint32_t handle, std::uint8_t skin) {
+  if (!handle) {
+    throw std::runtime_error("Invalid player skin projection");
+  }
+  return SparseEntity(handle).u8(7U, skin).finish();
+}
+
 // The view component populates the world's view collection, one of the original
 // client's loading requirements. view_follow resolves a full entity handle.
 // Profile state and the other loading gates are satisfied by their own messages.

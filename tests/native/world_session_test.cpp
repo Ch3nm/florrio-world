@@ -109,7 +109,7 @@ struct Client {
     std::uint32_t mob_type{}, petal_type{}, projectile_source{}, projectile_attachment{}, drop_count{};
     std::uint32_t segment_leader{};
     std::uint32_t death_source_variant{}, death_source_value{};
-    std::uint8_t mob_flags{}, projectile_type{}, shield{}, native_web_flags{};
+    std::uint8_t mob_flags{}, projectile_type{}, shield{}, native_web_flags{}, flower_skin{};
     std::uint8_t gaze{}, render_layer{}, style_flags{}, health{}, health_flags{}, collected{}, mob_state{};
     std::uint8_t view_flags{};
     std::uint8_t petal_slot{}, petal_health{}, petal_flags{};
@@ -433,6 +433,9 @@ struct Client {
           break;
         case entity_field::monotonic_milliseconds:
           entity.monotonic_time = reader.f64();
+          break;
+        case 7u:
+          entity.flower_skin = reader.u8();
           break;
         case entity_field::view_follow:
           entity.follow = reader.u32();
@@ -5336,12 +5339,15 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   const auto parts_2 = world.split_parts(acc_a);
   require(parts_2.size() == 2, "Super Soul Splitter must split into exactly 2 parts");
   const auto& view_a = player_a.entities.at(32770);
-  require(view_a.split_entities.size() == 2 &&
-              view_a.split_entities[0] != view_a.split_entities[1] &&
-              view_a.follow == view_a.split_entities[0],
-          "Native view field 48 must publish both split flower handles and follow Part 0");
-  const auto handle_part0 = view_a.split_entities[0];
-  const auto handle_part1 = view_a.split_entities[1];
+  require(view_a.split_entities.size() == 1 &&
+              view_a.follow != 0 &&
+              view_a.split_entities[0] != view_a.follow,
+          "Native view field 48 must publish only the non-followed sibling handle for Super Splitter");
+  const auto handle_part0 = view_a.follow;
+  const auto handle_part1 = view_a.split_entities[0];
+  require(player_a.entities.at(handle_part0).flower_skin == 9 &&
+              player_a.entities.at(handle_part1).flower_skin == 10,
+          "Super Soul Splitter must set native field 7 skins 9 and 10 for its two fractured halves");
 
   // Squad invites in both directions must fail with native localized keys 538 & 539.
   player_a.localized_notices.clear();
@@ -5388,10 +5394,9 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   }));
   step_both();
   require(player_a.entities.at(32770).follow == handle_part1 &&
-              player_a.entities.at(32770).split_entities.size() == 2 &&
-              player_a.entities.at(32770).split_entities[0] == handle_part0 &&
-              player_a.entities.at(32770).split_entities[1] == handle_part1,
-          "Clicking equipped Splitter must switch view_follow to Part 1 with stable wire handles");
+              player_a.entities.at(32770).split_entities.size() == 1 &&
+              player_a.entities.at(32770).split_entities[0] == handle_part0,
+          "Clicking equipped Splitter must switch view_follow to Part 1 and list only Part 0 in field 48");
 
   // 4. Shared inventory pool: Part 1 cannot equip a 3rd Rose when only 2 are owned.
   player_a.notices.clear();
@@ -5526,33 +5531,47 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   const auto parts_3 = world.split_parts(acc_a);
   require(parts_3.size() == 3, "Eternal Soul Splitter must split into 3 parts");
   const auto& view_3 = player_a.entities.at(32770);
-  require(view_3.split_entities.size() == 3 && view_3.follow == view_3.split_entities[0],
-          "Eternal Soul Splitter must publish 3 handles in view field 48");
-  const auto h0 = view_3.split_entities[0];
-  const auto h1 = view_3.split_entities[1];
-  const auto h2 = view_3.split_entities[2];
+  require(view_3.split_entities.size() == 2 && view_3.follow != 0 &&
+              view_3.split_entities[0] != view_3.follow &&
+              view_3.split_entities[1] != view_3.follow &&
+              view_3.split_entities[0] != view_3.split_entities[1],
+          "Eternal Soul Splitter must publish only the 2 non-followed sibling handles in view field 48");
+  const auto h0 = view_3.follow;
+  const auto h1 = view_3.split_entities[0];
+  const auto h2 = view_3.split_entities[1];
+  require(player_a.entities.at(h0).flower_skin == 11 &&
+              player_a.entities.at(h1).flower_skin == 12 &&
+              player_a.entities.at(h2).flower_skin == 13,
+          "Eternal Soul Splitter must set native field 7 skins 11, 12, and 13 for its three fractured thirds");
   player_a.send(requests({{seq_a++, client_command::assign_secondary,
                            wire::Writer{}.u8(0).varuint(splitter_type).u8(8).bytes}}));
   step_both();
-  require(player_a.entities.at(32770).follow == h1, "First click on Eternal Splitter must select part 1");
+  require(player_a.entities.at(32770).follow == h1 &&
+              player_a.entities.at(32770).split_entities == std::vector<std::uint32_t>({h0, h2}),
+          "First click on Eternal Splitter must select part 1 and list parts 0 and 2 in field 48");
   player_a.send(requests({{seq_a++, client_command::assign_secondary,
                            wire::Writer{}.u8(0).varuint(splitter_type).u8(8).bytes}}));
   step_both();
-  require(player_a.entities.at(32770).follow == h2, "Second click on Eternal Splitter must select part 2");
+  require(player_a.entities.at(32770).follow == h2 &&
+              player_a.entities.at(32770).split_entities == std::vector<std::uint32_t>({h0, h1}),
+          "Second click on Eternal Splitter must select part 2 and list parts 0 and 1 in field 48");
   player_a.send(requests({{seq_a++, client_command::assign_secondary,
                            wire::Writer{}.u8(0).varuint(splitter_type).u8(8).bytes}}));
   step_both();
-  require(player_a.entities.at(32770).follow == h0, "Third click on Eternal Splitter must wrap to part 0");
+  require(player_a.entities.at(32770).follow == h0 &&
+              player_a.entities.at(32770).split_entities == std::vector<std::uint32_t>({h1, h2}),
+          "Third click on Eternal Splitter must wrap to part 0 and list parts 1 and 2 in field 48");
 
-  // Unequip Splitter -> merges cleanly back to 1 flower and clears field 48 to 0.
+  // Unequip Splitter -> merges cleanly back to 1 flower, resets skin to 0, and clears field 48.
   player_a.send(requests({{seq_a++, client_command::unequip_to_inventory,
                            wire::Writer{}.u8(0).varuint(splitter_type).u8(8).bytes}}));
   step_both();
   step_both();
   require(world.split_parts(acc_a).empty() &&
               player_a.entities.at(32770).split_entities.empty() &&
-              player_a.entities.at(32770).follow == h0,
-          "Unequipping Soul Splitter must merge back to 1 flower and clear view field 48");
+              player_a.entities.at(32770).follow == h0 &&
+              player_a.entities.at(h0).flower_skin == 0,
+          "Unequipping Soul Splitter must merge back to 1 flower, reset field 7 skin to 0, and clear view field 48");
 }
 }  // namespace
 
