@@ -4620,8 +4620,7 @@ void restart_profile(const std::filesystem::path& path, const std::string& ident
           "Restart did not restore the committed inventory through the actual profile protocol");
 }
 
-void admin_profile_refresh(const std::filesystem::path& path) {
-  florr::store::Guests guests(path);
+std::string create_admin(florr::store::Guests& guests, const std::filesystem::path& path) {
   const auto admin = guests.identify("").token;
   sqlite3* fixture{};
   require(sqlite3_open(path.string().c_str(), &fixture) == SQLITE_OK,
@@ -4630,6 +4629,75 @@ void admin_profile_refresh(const std::filesystem::path& path) {
       sqlite3_exec(fixture, "UPDATE guests SET is_admin=1", nullptr, nullptr, nullptr);
   sqlite3_close(fixture);
   require(configured == SQLITE_OK, "Cannot configure database administrator");
+  return admin;
+}
+
+void high_level_progression(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  const auto admin = create_admin(guests, path);
+  require(guests.admin_update_settings(admin, 0, true, 1, std::nullopt, std::nullopt, 200).committed,
+          "Cannot start one XP short of level 201");
+  w::WorldInstance world(core::WorldInstanceId(34), garden(), 37, content_catalog());
+  world.enqueue_fixture("empty");
+  world.step(0.05);
+  app::WorldRouter router(world, content_catalog(), 1);
+  app::Sessions sessions(guests, &world, {}, &router);
+  sessions.configure_rewards(world);
+  const auto join = [&](Client& client, std::string_view identity) {
+    client.identify(identity);
+    client.receipt(client.tick);
+    client.send(requests({{1, client_command::ready, {1}}}));
+    router.step(0.05);
+    client.publish();
+    return static_cast<std::uint32_t>(client.diagnostic().at("entityHandle").as_integer());
+  };
+  Client client(sessions);
+  const auto handle = join(client, {});
+  const auto player = sole_player(world);
+  require(client.entities.at(handle).level == 200 &&
+              client.experience + 1 == core::level_experience_thresholds[200],
+          "Initial level must put the player at the old level boundary");
+
+  const auto earn_one_xp = [&] {
+    const auto position = world.bodies().find(player.body)->position;
+    const auto rock = world.spawn_mob_from_catalog(w::Mob::rock, w::Rarity::common,
+                                                   position + core::Vec2{45, 0});
+    world.profile(rock)->health = world.profile(rock)->max_health = 1;
+    world.profile(rock)->damage = world.profile(rock)->armor = 0;
+    router.step(0.05);  // Reward settlement queues the new level until the step finishes.
+    router.step(0.05);
+    client.publish();
+  };
+  earn_one_xp();
+  require(world.player_level(player.account) == 201 && client.entities.at(handle).level == 201 &&
+              client.experience == core::level_experience_thresholds[200],
+          "Combat XP must carry the player past level 200 through the world router");
+
+  constexpr auto max_level = core::level_experience_thresholds.size();
+  require(guests.admin_merge_user(admin, client.identity, {}, max_level).committed,
+          "Administrator could not set the maximum level");
+  sessions.refresh_admin_profile(client.identity);
+  router.step(0.05);
+  client.publish();
+  require(world.player_level(player.account) == max_level &&
+              client.entities.at(handle).level == max_level,
+          "An online profile change must reach the maximum level");
+  earn_one_xp();
+  require(world.player_level(player.account) == max_level &&
+              client.experience == core::level_experience_thresholds.back() + 1,
+          "Combat rewards must still settle at the maximum level");
+  client.session.disconnect();
+  router.step(0.05);
+  Client reconnect(sessions);
+  const auto restored = join(reconnect, client.identity);
+  require(reconnect.experience == client.experience &&
+              reconnect.entities.at(restored).level == max_level,
+          "A new login must restore a maximum-level profile");
+}
+
+void admin_profile_refresh(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  const auto admin = create_admin(guests, path);
   w::WorldInstance world(core::WorldInstanceId(33), garden(), 43, content_catalog());
   world.enqueue_fixture("empty");
   world.step(0.05);
@@ -5297,6 +5365,7 @@ int main(int argc, char** argv) {
     coral_broccoli_projection(temporary.path / "coral-broccoli.sqlite");
     sewers_miss_and_evade_projection(temporary.path / "miss-evade.sqlite");
     restart_profile(database, identity);
+    high_level_progression(temporary.path / "high-level.sqlite");
     admin_profile_refresh(temporary.path / "admin-profile.sqlite");
     equipment_lifecycle(temporary.path / "equipment.sqlite");
     egg_summon_slot_projection(temporary.path / "beetle-egg.sqlite", w::Petal::beetle_egg);

@@ -94,7 +94,7 @@ void WorldInstance::enqueue_talents(core::AccountId account, const TalentSet& ta
 }
 
 void WorldInstance::enqueue_level(core::AccountId account, std::uint32_t level) {
-  if (!account.valid() || level < 1 || level > 200) {
+  if (!account.valid() || level < 1 || level > core::level_experience_thresholds.size()) {
     throw std::invalid_argument("Invalid player level");
   }
   if (catalog_->rift_mode()) return;

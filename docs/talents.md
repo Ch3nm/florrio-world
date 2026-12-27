@@ -73,7 +73,7 @@ Crafting、Talented Crafting、Salvaging、Rigid Body、Quick Hands均处于wiki
 TP来自等级：`level + floor(level/5) + 8*floor(level/10) - 1`。
 等级1为0TP，每逢5尾等级增加2TP，0尾增加10TP，其余等级增加1TP。
 WASM采用等价式`level + 9*floor(level/10) + floor((level+5)/10) - 1`。
-当前冻结客户端的经验等级最多200级，即399TP；wiki提及311级620TP，不能覆盖此构建的上限。
+冻结的原始客户端最多200级，即399TP；本项目的客户端和服务端已扩展至320级，即639TP。
 天赋只花TP；Reset不扣经验、不降级。
 
 天赋节点按账号存入SQLite，购买、退款、Reset与可靠请求去重记录在同一事务中提交；
