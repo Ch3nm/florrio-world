@@ -909,6 +909,16 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
     }
     return;
   }
+  if (path == "/world/accounts/guild-ui") {
+    try {
+      auto result = florr::net::handle_guild_ui_request(
+          method, authorization, type, request.body(), self->host.guests, self->host.sessions);
+      self->respond(result.status, std::move(result.body));
+    } catch (const std::exception&) {
+      self->respond(503, "{\"error\":\"guild-ui-unavailable\"}");
+    }
+    return;
+  }
   const bool chat_preferences_route = path == "/world/accounts/chat-preferences";
   const bool bug_route = florr::net::is_bug_route(target);
   const bool admin_route = florr::net::is_admin_route(target);

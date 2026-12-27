@@ -124,4 +124,70 @@ AccountResponse handle_chat_preferences_request(std::string_view method,
   }
   return {200, std::string("{\"superCraft\":") + (enabled->as_bool() ? "true}" : "false}")};
 }
+
+namespace {
+std::string guild_ui_json(const app::Sessions::GuildUiState& ui) {
+  std::string out = std::string("{\"inGuild\":") + (ui.in_guild ? "true" : "false") +
+                    ",\"name\":" + core::quote_json(ui.name) +
+                    ",\"tag\":" + core::quote_json(ui.tag) +
+                    ",\"leaderName\":" + core::quote_json(ui.leader_name) +
+                    ",\"totalMembers\":" + std::to_string(ui.total_members) +
+                    ",\"maxMembers\":" + std::to_string(ui.max_members) +
+                    ",\"page\":" + std::to_string(ui.page) +
+                    ",\"pageCount\":" + std::to_string(ui.page_count) +
+                    ",\"pageSize\":" + std::to_string(ui.page_size) +
+                    ",\"officerCount\":" + std::to_string(ui.officer_count) +
+                    ",\"maxOfficers\":" + std::to_string(ui.max_officers) +
+                    ",\"isLeader\":" + (ui.is_leader ? "true" : "false") +
+                    ",\"isOfficer\":" + (ui.is_officer ? "true" : "false") +
+                    ",\"officerNames\":[";
+  for (std::size_t i = 0; i < ui.officer_names.size(); ++i) {
+    if (i > 0) out += ',';
+    out += core::quote_json(ui.officer_names[i]);
+  }
+  out += "]}";
+  return out;
+}
+}  // namespace
+
+AccountResponse handle_guild_ui_request(std::string_view method, std::string_view authorization,
+                                        std::string_view content_type, std::string_view body,
+                                        store::Guests& guests, app::Sessions& sessions) {
+  if (method != "GET" && method != "POST") {
+    return error(405, "method-not-allowed");
+  }
+  const auto account = authenticated_account(authorization, guests);
+  if (account.empty()) {
+    return error(401, "invalid-token");
+  }
+  if (method == "GET") {
+    return {200, guild_ui_json(sessions.guild_ui_state(account))};
+  }
+  if (auto failure = validate_json_body(body, content_type, 256)) {
+    return *failure;
+  }
+  core::JsonValue input;
+  try {
+    input = core::parse_json(body);
+  } catch (const core::JsonError&) {
+    return error(400, "invalid-request");
+  }
+  if (!input.is_object() || input.size() != 1) {
+    return error(400, "invalid-request");
+  }
+  const auto* page = input.find("page");
+  if (!page || !page->is_number()) {
+    return error(400, "invalid-request");
+  }
+  std::int64_t value{};
+  try {
+    value = page->as_integer();
+  } catch (const core::JsonError&) {
+    return error(400, "invalid-request");
+  }
+  if (value < 0 || value > 100) {
+    return error(400, "invalid-request");
+  }
+  return {200, guild_ui_json(sessions.set_guild_page(account, static_cast<std::size_t>(value)))};
+}
 }  // namespace florr::net

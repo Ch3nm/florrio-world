@@ -497,6 +497,13 @@ constexpr const char* migrations[] = {
     "FROM world_settings;"
     "DROP TABLE world_settings;"
     "ALTER TABLE world_settings_new RENAME TO world_settings;",
+
+    // Version 48: support guild officers (up to 10 per guild) alongside expanded 200-member guilds.
+    "CREATE TABLE IF NOT EXISTS guild_officers("
+    "account TEXT PRIMARY KEY REFERENCES profiles(account),"
+    "guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,"
+    "FOREIGN KEY(guild_id,account) REFERENCES guild_members(guild_id,account) ON DELETE CASCADE);"
+    "CREATE INDEX IF NOT EXISTS guild_officers_guild ON guild_officers(guild_id);",
 };
 constexpr int latest_schema = static_cast<int>(std::size(migrations));
 

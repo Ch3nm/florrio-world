@@ -90,6 +90,31 @@ test(
       const updatedPrefs = await post('chat-preferences', { superCraft: false }, authHeaders);
       assert.equal(updatedPrefs.status, 200);
       assert.deepEqual(await updatedPrefs.json(), { superCraft: false });
+      assert.equal((await fetch(host.url + 'world/accounts/guild-ui')).status, 401);
+      assert.equal((await post('guild-ui', { page: 0 })).status, 401);
+      const guildUi = await fetch(host.url + 'world/accounts/guild-ui', { headers: authHeaders });
+      assert.equal(guildUi.status, 200);
+      assert.deepEqual(await guildUi.json(), {
+        inGuild: false,
+        name: '',
+        tag: '',
+        leaderName: '',
+        totalMembers: 0,
+        maxMembers: 200,
+        page: 0,
+        pageCount: 1,
+        pageSize: 100,
+        officerCount: 0,
+        maxOfficers: 10,
+        isLeader: false,
+        isOfficer: false,
+        officerNames: [],
+      });
+      assert.equal((await post('guild-ui', { page: -1 }, authHeaders)).status, 400);
+      assert.equal((await post('guild-ui', { page: 'abc' }, authHeaders)).status, 400);
+      const guildPage = await post('guild-ui', { page: 0 }, authHeaders);
+      assert.equal(guildPage.status, 200);
+      assert.equal((await guildPage.json()).inGuild, false);
       await host.close();
       host = await startWorldHost({ database });
       const updated = { ...input, password: reset.password };
