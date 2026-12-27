@@ -8,7 +8,6 @@
 #include "wire/localized_chat.hpp"
 #include "wire/reader.hpp"
 #include "wire/social.hpp"
-#include "world/level_stats.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -88,7 +87,7 @@ std::optional<SocialRequest> decode_social(std::uint32_t code,
 }
 core::Vec2 social_position(const LogicalSession& state) {
   if (state.world) {
-    if (const auto* player = published_world(state)->players().find_account(state.account)) {
+    if (const auto* player = published_world(state)->players().find_account(state.active_account())) {
       if (const auto* body = published_world(state)->bodies().find(player->body)) return body->position;
     }
   }
@@ -167,13 +166,13 @@ world::WorldInstance* Sessions::squad_scope(world::WorldInstance* instance) cons
 }
 bool Sessions::squad_eligible(const LogicalSession& state) const {
   const auto* world = social_world(state);
-  return state.playing && world && squads_allowed(read_world(world));
+  return !state.is_split() && state.playing && world && squads_allowed(read_world(world));
 }
 void Sessions::reconcile_squads() {
   std::vector<std::string> departed;
   for (const auto& [identity, id] : squad_members_) {
     const auto player = present(identity);
-    if (!player) {
+    if (!player || player->is_split()) {
       departed.push_back(identity);
       continue;
     }
@@ -190,7 +189,7 @@ void Sessions::reconcile_squads() {
     if (entry.second.squad && !squads_.contains(entry.second.squad)) return true;
     const auto recipient = present(entry.first);
     const auto inviter = present(entry.second.inviter);
-    if (!recipient || !inviter) return true;
+    if (!recipient || !inviter || recipient->is_split() || inviter->is_split()) return true;
     auto* recipient_world = social_world(*recipient);
     auto* inviter_world = social_world(*inviter);
     return !squads_allowed(read_world(recipient_world)) ||
@@ -527,7 +526,7 @@ void Sessions::receive_social(LogicalSession& state, std::uint32_t command,
     [&](const GuildCreate& create) {
       if (create.name.empty() || create.tag.empty()) return fail_arguments();
       if (!guests_.has_passkey(state.identity) &&
-          world::level_from_experience(guests_.experience(state.identity)) < 25) {
+          guests_.level(state.identity) < 25) {
         queue_social(state, localized_notice("Chat/CommandError/MustLevelToCreateGuild", {25}));
         return;
       }
@@ -877,7 +876,7 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
   chat.message = message;
   chat.sender_name = display_name(state);
   chat.sender_guild_tag = guests_.guild_tag(state.identity);
-  chat.level = world::level_from_experience(guests_.experience(state.identity));
+  chat.level = guests_.level(state.identity);
   if (channel == ChatChannel::whisper) chat.whisper_target = display_name(*recipients.front());
   const auto sender_social_id = social_id(
       state.public_id.empty() ? store::public_account_id(state.identity) : state.public_id);
@@ -927,6 +926,14 @@ bool Sessions::invite_squad(LogicalSession& state, const std::string& target) {
     queue_social(state, localized_notice("Chat/CommandError/SquadsNotAllowedInThisMode"));
     return false;
   }
+  if (state.is_split()) {
+    queue_social(state, localized_notice("Chat/Squad/Error/SplittedCannotSquad"));
+    return false;
+  }
+  if (recipient->is_split()) {
+    queue_social(state, localized_notice("Chat/Squad/Error/CannotInviteSplitted"));
+    return false;
+  }
   if (!squad_eligible(state)) {
     queue_social(state, localized_notice("Chat/CommandError/MustHaveFlower"));
     return false;
@@ -945,8 +952,8 @@ bool Sessions::invite_squad(LogicalSession& state, const std::string& target) {
     queue_social(state, localized_notice("Chat/CommandError/TargetNotFound"));
     return false;
   }
-  const auto level = world::level_from_experience(guests_.experience(state.identity));
-  const auto target_level = world::level_from_experience(guests_.experience(target));
+  const auto level = guests_.level(state.identity);
+  const auto target_level = guests_.level(target);
   if (std::max(level, target_level) - std::min(level, target_level) > guests_.squad_level_limit()) {
     queue_social(state, localized_notice("Chat/CommandError/SquadIncompatibleLevels"));
     return false;
@@ -1007,6 +1014,11 @@ void Sessions::join_squad(Squad& squad, LogicalSession& state) {
   queue_social(state, localized_notice("Chat/Squad/Joined"));
 }
 void Sessions::accept_squad(LogicalSession& state) {
+  if (state.is_split()) {
+    squad_invites_.erase(state.identity);
+    queue_social(state, localized_notice("Chat/Squad/Error/SplittedCannotSquad"));
+    return;
+  }
   if (!squads_allowed(read_world(social_world(state)))) {
     squad_invites_.erase(state.identity);
     queue_social(state, localized_notice("Chat/Squad/Error/NotAllowed"));
@@ -1023,6 +1035,11 @@ void Sessions::accept_squad(LogicalSession& state) {
   if (!inviter) {
     squad_invites_.erase(invite);
     queue_social(state, localized_notice("Chat/CommandError/TargetDisconnected"));
+    return;
+  }
+  if (inviter->is_split()) {
+    squad_invites_.erase(invite);
+    queue_social(state, localized_notice("Chat/Squad/Error/CannotInviteSplitted"));
     return;
   }
   const auto inviter_membership = squad_members_.find(invite->second.inviter);
@@ -1073,8 +1090,8 @@ void Sessions::accept_squad(LogicalSession& state) {
     queue_social(state, localized_notice("Chat/Squad/Error/CannotJoin"));
     return;
   }
-  const auto level = world::level_from_experience(guests_.experience(state.identity));
-  const auto inviter_level = world::level_from_experience(guests_.experience(inviter->identity));
+  const auto level = guests_.level(state.identity);
+  const auto inviter_level = guests_.level(inviter->identity);
   if (std::max(level, inviter_level) - std::min(level, inviter_level) > guests_.squad_level_limit()) {
     squad_invites_.erase(invite);
     queue_social(state, localized_notice("Chat/Squad/Error/LevelDifference"));
@@ -1128,7 +1145,7 @@ void Sessions::accept_squad(LogicalSession& state) {
   join_squad(squads_.at(squad_id), state);
 }
 void Sessions::match_squad(LogicalSession& state) {
-  if (!state.social_settings.auto_join_squads || !state.playing ||
+  if (state.is_split() || !state.social_settings.auto_join_squads || !state.playing ||
       state.squad_auto_after > std::chrono::steady_clock::now() ||
       squad_members_.contains(state.identity) || squad_invites_.contains(state.identity)) return;
   const auto alive = [&](const LogicalSession& session, const world::WorldInstance* world) {
@@ -1143,8 +1160,8 @@ void Sessions::match_squad(LogicalSession& state) {
     SquadCandidates candidates;
     for (const auto& [identity, weak] : by_identity_) {
       auto candidate = weak.lock();
-      if (!candidate || !candidate->playing || candidate->connections.empty() ||
-          !candidate->social_settings.auto_join_squads) continue;
+      if (!candidate || candidate->is_split() || !candidate->playing ||
+          candidate->connections.empty() || !candidate->social_settings.auto_join_squads) continue;
       const auto* instance = social_world(*candidate);
       if (alive(*candidate, instance)) candidates[instance].push_back(std::move(candidate));
     }
@@ -1164,11 +1181,11 @@ void Sessions::match_squad(LogicalSession& state) {
     if (membership != squad_members_.end() &&
         squads_.at(membership->second).members.size() >= wire::limits::squad_capacity) continue;
     if (!level) {
-      level = world::level_from_experience(guests_.experience(state.identity));
+      level = guests_.level(state.identity);
       blocked = guests_.blocked_accounts(state.identity);
     }
     if (std::find(blocked.begin(), blocked.end(), identity) != blocked.end()) continue;
-    const auto other_level = world::level_from_experience(guests_.experience(identity));
+    const auto other_level = guests_.level(identity);
     if (std::max(*level, other_level) - std::min(*level, other_level) > level_limit) continue;
     const auto other_blocks = guests_.blocked_accounts(identity);
     if (std::find(other_blocks.begin(), other_blocks.end(), state.identity) != other_blocks.end()) continue;

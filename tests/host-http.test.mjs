@@ -19,6 +19,8 @@ test('health exposes embedded build source hashes and the current runtime and CP
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     const health = await response.json();
+    assert.equal(health.levelCap, 200);
+    assert.equal(health.tpMultiplier, 1);
     assert.equal(health.catalog.sha256, createHash('sha256')
       .update(await readFile(path.join(root, 'data/catalog/catalog.json'))).digest('hex'));
     assert.match(health.buildTime, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
@@ -134,7 +136,9 @@ for (const name of ['catalog', 'summon-buff', 'balance']) {
     const catalog = path.join(root, `data/catalog/${name}.json`);
     let host;
     try {
-      host = await startWorldHost({ database: path.join(directory, 'guests.sqlite'), catalog });
+      host = await startWorldHost({
+        database: path.join(directory, 'guests.sqlite'), catalog, levelCap: 250, tpMultiplier: 2,
+      });
       const response = await fetch(host.url + 'world/health');
       assert.equal(response.status, 200);
       const health = await response.json();
@@ -145,6 +149,8 @@ for (const name of ['catalog', 'summon-buff', 'balance']) {
       assert.equal(policy.headers.get('cache-control'), 'no-store');
       assert.deepEqual(await policy.json(), {
         allowGuests: true,
+        levelCap: 250,
+        tpMultiplier: 2,
         cancelMarkConfinement: false,
         catalog: JSON.parse(await readFile(catalog, 'utf8')),
       });
@@ -167,6 +173,22 @@ test('catalog overrides reject invalid paths and cannot change Rift', async () =
   assert.equal(rejected.status, 1);
   assert.equal(rejected.stdout, '');
   assert.match(rejected.stderr, /--catalog cannot be used with --rift/);
+});
+
+test('progression limits reject invalid arguments in both launchers before startup', async () => {
+  for (const [key, flag, tooLarge] of [
+    ['levelCap', '--level-cap', 321],
+    ['tpMultiplier', '--tp-multiplier', Math.floor(0xffffffff / 639) + 1],
+  ]) {
+    for (const value of [0, -1, 1.5, tooLarge, NaN, Infinity, null, '2x']) {
+      await assert.rejects(startWorldHost({ [key]: value }), new RegExp(flag));
+      const result = spawnSync(path.join(root, 'build/world/native/world_host'), [flag, String(value)],
+        { encoding: 'utf8', timeout: 3000 });
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, new RegExp(flag));
+    }
+  }
 });
 
 test('World simulation thread limits reject invalid values before starting a host', async () => {

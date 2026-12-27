@@ -136,7 +136,7 @@ export async function runReconnectCase({ browser, host, output }) {
     if (!before) throw new Error('Original Ready button did not enter the world after 5 clicks');
     // Auto Bonus activation follows Ready asynchronously. Include it in the
     // baseline before checking that reconnect does not repeat startup effects.
-    let startupRequests = -1, stableSince = Date.now();
+    let startupRequests = -1, stableSince = Date.now(), baseline;
     before = await waitUntil(readNative, (value) => {
       const session = gameSessions(value).find(({ session }) => session.playing && session.life)?.session;
       if (!session) return false;
@@ -144,9 +144,16 @@ export async function runReconnectCase({ browser, host, output }) {
       if (requests !== startupRequests) {
         startupRequests = requests;
         stableSince = Date.now();
+        baseline = undefined;
       }
-      return Date.now() - stableSince >= 1000 && session.wireEntities > 0 &&
-        session.confirmedTick >= session.lastProjectionTick;
+      if (Date.now() - stableSince < 1000 || !session.wireEntities || !session.lastProjectionTick) {
+        return false;
+      }
+      // Wait for the first settled projection. The publisher can advance again
+      // before its receipt arrives, even when the client acknowledges every tick.
+      baseline ??= session;
+      return session.group === baseline.group && session.life === baseline.life &&
+        session.confirmedTick >= baseline.lastProjectionTick;
     }, 'startup effects and native world receipts settled');
     assert.deepEqual(observed.errors, [], 'Original runtime errored before physical reconnect');
     assert.deepEqual(

@@ -45,17 +45,19 @@ async function clickNative(text) {
   );
   await observed.page.mouse.click(target.x, target.y, { delay: 80 });
 }
-async function editCount(kind, index, value) {
+// Online drops can change the ordering of the player's inventory.
+const commonPetal = (kind, type) =>
+  adminPage.locator(`#${kind}-inventory .inventory-row[data-type="${type}"][data-rarity="0"]`);
+async function editCount(kind, type, value) {
   if (kind === 'user') {
     const toggle = adminPage.locator('#toggle-user-inventory');
     if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
   }
-  await adminPage.locator(`#${kind}-inventory .inventory-row`).nth(index).click();
+  await commonPetal(kind, type).click();
   await adminPage.locator('#item-count').fill(String(value));
   await adminPage.locator('#item-save').click();
 }
-const inventoryCount = (kind, index) =>
-  adminPage.locator(`#${kind}-inventory .inventory-row`).nth(index).getAttribute('data-count');
+const inventoryCount = (kind, type) => commonPetal(kind, type).getAttribute('data-count');
 async function assertLayout() {
   const layout = await adminPage.evaluate(() => {
     const controls = [
@@ -106,7 +108,7 @@ async function register(username) {
 }
 
 try {
-  host = await startWorldHost({ database });
+  host = await startWorldHost({ database, levelCap: 320 });
   const admin = await register('BrowserAdmin');
   const player = await register('GardenPlayer');
   await register('OceanPlayer');
@@ -139,13 +141,20 @@ try {
   await adminPage.locator('#console:not([hidden])').waitFor();
   await adminPage.getByText('GardenPlayer', { exact: true }).waitFor();
 
+  // The native HUD animates every level gained online. Start one level below the cap.
+  await adminPage.getByRole('button', { name: '编辑 GardenPlayer', exact: true }).click();
+  await adminPage.locator('#editor-content:not([hidden])').waitFor();
+  await adminPage.locator('#level').fill('319');
+  await adminPage.locator('#save-user').click();
+  await adminPage.locator('#user-status').filter({ hasText: '已保存，在线玩家已同步。' }).waitFor();
+
   observed = await observedPage(browser, host.url + '?token=' + player.token);
   await clickNative('Play as guest');
   await skipNativePasskey(observed.page);
   await clickNative('Ready');
   await until(
     () => readNativeUi(observed.page),
-    (labels) => labels.some((label) => label.text === 'Lvl 1'),
+    (labels) => labels.some((label) => label.text === 'Lvl 319'),
     'Original level HUD',
   );
   const gameViewport = observed.page.viewportSize();
@@ -304,13 +313,13 @@ try {
     );
   }
 
-  await adminPage.locator('#level').fill('5');
+  await adminPage.locator('#level').fill('320');
   assert.equal(await adminPage.locator('#stars').inputValue(), '0');
   await adminPage.locator('#stars').fill('12345');
-  await editCount('user', 0, 2);
-  await editCount('user', 1, 7);
+  await editCount('user', 1, 2);
+  await editCount('user', 5, 7);
   assert.equal(await adminPage.locator('#user-inventory select').count(), 0);
-  assert.equal(await adminPage.locator('#user-inventory .inventory-row').nth(1).locator('.game-icon-count').innerText(), '\u00d77');
+  assert.equal(await commonPetal('user', 5).locator('.game-icon-count').innerText(), '\u00d77');
   await adminPage.locator('#save-user').click();
   await adminPage.locator('#user-status').filter({ hasText: '已保存，在线玩家已同步。' }).waitFor();
   assert.equal(await adminPage.locator('#stars').inputValue(), '12345');
@@ -320,7 +329,7 @@ try {
   );
   await until(
     () => readNativeUi(observed.page),
-    (labels) => labels.some((label) => label.text === 'Lvl 5'),
+    (labels) => labels.some((label) => label.text === 'Lvl 320'),
     'Live native profile update',
   );
   assert.equal(
@@ -331,10 +340,10 @@ try {
   );
   await observed.page.screenshot({ path: path.join(output, 'native-level-updated.png') });
   checks.push(
-    'admin form updates Stars and inventory, removes surplus equipment and updates native level without reconnecting',
+    'admin form updates Stars and inventory, removes surplus equipment and raises the native level from 319 to 320 without reconnecting',
   );
 
-  await editCount('user', 1, 8);
+  await editCount('user', 5, 8);
   await adminPage.locator('#stars').fill('77');
   withDatabase((db) =>
     db.prepare('UPDATE profiles SET version=version+1 WHERE account=?').run(player.token),
@@ -342,7 +351,7 @@ try {
   await adminPage.locator('#save-user').click();
   await adminPage.locator('#user-status.error').waitFor();
   assert.equal(
-    await inventoryCount('user', 1),
+    await inventoryCount('user', 5),
     '8',
   );
   assert.equal(await adminPage.locator('#stars').inputValue(), '77');
@@ -361,7 +370,7 @@ try {
   );
   await adminPage.locator('#reload-user').click();
   await until(
-    () => inventoryCount('user', 1),
+    () => inventoryCount('user', 5),
     (value) => value === '7',
     'Reload conflict',
   );
@@ -389,8 +398,8 @@ try {
     withDatabase((db) => db.prepare('SELECT daily_login_stars AS amount FROM world_settings WHERE id=1').get().amount),
     250,
   );
-  await adminPage.locator('#starter-inventory .inventory-row').nth(1).waitFor();
-  await editCount('starter', 1, 4);
+  await commonPetal('starter', 5).waitFor();
+  await editCount('starter', 5, 4);
   await adminPage.locator('#save-starter').click();
   await adminPage.locator('#starter-status').filter({ hasText: '全局初始花瓣已保存。' }).waitFor();
   const fresh = await register('NewStarter');
@@ -429,12 +438,12 @@ try {
   await adminPage.locator('#item-catalog [data-type="5"]').click();
   await adminPage.locator('#item-count').fill('2');
   await adminPage.locator('#item-save').click();
-  assert.equal(await inventoryCount('starter', 1), '6');
-  await adminPage.locator('#starter-inventory .inventory-row').nth(1).click();
+  assert.equal(await inventoryCount('starter', 5), '6');
+  await commonPetal('starter', 5).click();
   await adminPage.locator('#item-remove').click();
   assert.equal(await adminPage.locator('#starter-inventory [data-type="5"]').count(), 0);
   await adminPage.locator('#reload-starter').click();
-  await until(() => inventoryCount('starter', 1), (value) => value === '4', 'Reload icon inventory');
+  await until(() => inventoryCount('starter', 5), (value) => value === '4', 'Reload icon inventory');
   await until(() => adminPage.locator('#starter-inventory img').evaluateAll((images) =>
     images.every((image) => image.complete && image.naturalWidth > 0)),
   Boolean, 'Original game icons render locally');
@@ -609,8 +618,10 @@ try {
   await superCooldown.fill('300');
   const squadLimit = adminPage.locator('#squad-level-limit');
   assert.equal(await squadLimit.inputValue(), '20');
-  await squadLimit.fill('319');
-  assert.equal(await squadLimit.evaluate((input) => input.checkValidity()), true);
+  for (const valid of ['200', '319']) {
+    await squadLimit.fill(valid);
+    assert.equal(await squadLimit.evaluate((input) => input.checkValidity()), true);
+  }
   for (const invalid of ['', '-1', '1.5', '320']) {
     await squadLimit.fill(invalid);
     assert.equal(await squadLimit.evaluate((input) => input.checkValidity()), false);

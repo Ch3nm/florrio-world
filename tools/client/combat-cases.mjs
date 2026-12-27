@@ -196,22 +196,25 @@ export function combatCases({ browser, output, temporary, devBinary, startHost, 
           });
           await capture(observed, `recorded-dandelion${death ? '-death' : ''}-attached`);
           const before = await session(observed.group);
-          // Reach the ordinary attack orbit instead of relying on a fixed
-          // displacement that can leave the petal hitting only outer seeds.
+          // Stop outside the seed ring, with room for the last movement step.
+          // The 130-unit attack orbit only needs to reach the plant's near side.
+          const distance = current => Math.hypot(current.bodyX - plant.worldTransform.x,
+            current.bodyY - plant.worldTransform.y);
+          const seedReach = Math.max(...original.map(seed => Math.hypot(seed.x, seed.y) + seed.radius));
           await observed.page.keyboard.down('Shift');
           pointer = 940;
           await observed.page.mouse.move(940, 450);
-          const approached = await advance(() => session(observed.group), current => current.defend &&
-            Math.hypot(current.bodyX - plant.worldTransform.x,
-              current.bodyY - plant.worldTransform.y) <= 130,
-          'Real input approaches the Dandelion with a retracted petal', 100);
+          const approached = await advance(() => session(observed.group),
+            current => current.defend && distance(current) <= 130 + plant.radius / 2,
+            'Real input approaches the Dandelion with a retracted petal', 100);
           pointer = undefined;
           await observed.page.mouse.move(640, 450);
+          await observed.page.evaluate(() => new Promise(resolve =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve))));
           const stopped = await advance(() => session(observed.group), current => current.aimDistance < 1,
             'Original centered movement input');
-          assert.ok(Math.hypot(stopped.bodyX - plant.worldTransform.x,
-            stopped.bodyY - plant.worldTransform.y) > flower.radius + plant.radius,
-          'The petal, not flower body contact, must provoke the Dandelion');
+          assert.ok(distance(stopped) > flower.radius + Math.max(seedReach, plant.radius) &&
+            distance(stopped) <= 130 + plant.radius, 'Only the attacking petal can reach the plant');
           await observed.page.keyboard.up('Shift');
           await observed.page.mouse.down({ button: 'left' });
           const attacking = await advance(() => session(observed.group),
@@ -1067,15 +1070,20 @@ export function combatCases({ browser, output, temporary, devBinary, startHost, 
         await observed.page.mouse.move(640, 450);
         await observed.page.waitForTimeout(280);
         const flightCanvas = await readNativeCanvasProbe(observed.page);
+        // Use the last uncollected sample as the start of the window. The
+        // first collected sample can arrive well into the visible flight.
+        const lastGrounded = stages.at(-2) ?? ground;
         // The original cache recreates its Canvas at each animated scale.
         // Match the drop renderer's destination rectangle across those sources.
         const images = flightCanvas.images.filter(image =>
           image.destination.length === card.destination.length &&
           image.destination.every((value, index) => Math.abs(value - card.destination[index]) < 0.01) &&
-          image.now >= collected.now - 60);
+          image.now >= lastGrounded.now);
         assert.ok(images.length >= 2, 'The native drop remains drawn during collection');
         const distances = images.map(image => Math.hypot(image.centerX - 640, image.centerY - 450));
-        assert.ok(Math.min(...distances) < 15 && Math.max(...distances) > 25,
+        const far = distances.findIndex(distance => distance > 25);
+        assert.ok(far >= 0 && distances.some((distance, index) =>
+          index > far && images[index].now >= collected.now && distance < 15),
           'The original drop animation flies toward the flower');
         await capture(observed, 'drop-flight-collected');
         await post('clock?mode=step&steps=10');

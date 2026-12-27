@@ -43,10 +43,8 @@ const dotPhase = ({ blobs }) => {
       angles.reduce((sum, angle) => sum + Math.cos(5 * angle), 0)) / 5;
     if (!best || error < best.error) best = { error, phase, dots: selected };
   };
-  // The Speed label can contribute an extra white fragment beside a dot.
-  assert.ok(blobs.length >= 5 && blobs.length <= 10, `native dot candidates: ${blobs.length}`);
+  if (blobs.length < 5 || blobs.length > 10) return;
   choose(0, []);
-  assert.ok(best.error < .25, `five original dots are evenly spaced: ${best.error}`);
   return best;
 };
 try {
@@ -85,7 +83,8 @@ try {
   assert.ok(Math.abs(measured - 2.5) < .15, `native dial rate ${measured}`);
   const label = (await readNativeUi(page)).find(label => label.text === 'Speed');
   assert.ok(label, 'original Speed label locates the native dial');
-  const dots = () => page.evaluate(({ x, y }) => {
+  const dots = () => page.evaluate(async ({ x, y }) => {
+    await new Promise(requestAnimationFrame);
     const canvas = Module.canvas, rect = canvas.getBoundingClientRect();
     const cx = (x - rect.x) * canvas.width / rect.width;
     const cy = (y - rect.y) * canvas.height / rect.height;
@@ -105,7 +104,7 @@ try {
       bright.delete(queue[0]);
       for (let index = 0; index < queue.length; ++index) {
         const p = queue[index], px = p % size, py = Math.floor(p / size);
-        points.push([left + px, top + py]);
+        points.push([left + px + 0.5, top + py + 0.5]);
         for (const n of [p - 1, p + 1, p - size, p + size]) {
           if (bright.delete(n)) queue.push(n);
         }
@@ -117,9 +116,18 @@ try {
     }
     return { now: performance.now(), center: [cx, cy], blobs };
   }, label);
-  const firstDots = await dots();
-  await page.waitForTimeout(150);
-  const secondDots = await dots();
+  // The Speed text can hide a dot or split it into fragments. Select the
+  // first pair of clear frames by geometry alone, before measuring speed.
+  // At 2.5 rad/s a fifth of a turn takes ~500 ms, so stay below half that.
+  const visible = [];
+  const [firstDots, secondDots] = await until(async () => {
+    const frame = await dots();
+    const pattern = dotPhase(frame);
+    if (!pattern || pattern.error >= .25) return;
+    while (visible.length && frame.now - visible[0].now > 200) visible.shift();
+    if (visible.length && frame.now - visible[0].now >= 120) return [visible[0], frame];
+    visible.push(frame);
+  }, Boolean, 'two frames with five evenly spaced native dots');
   const firstPattern = dotPhase(firstDots), secondPattern = dotPhase(secondDots);
   const phaseDifference = 5 * (secondPattern.phase - firstPattern.phase);
   const visualAdvance = Math.atan2(Math.sin(phaseDifference), Math.cos(phaseDifference)) / 5;

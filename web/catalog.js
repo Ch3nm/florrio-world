@@ -76,7 +76,61 @@
     return { start, instructions };
   }
 
-  function instrument(bytes) {
+  // Build 52618cae: change only the original XP and TP computations. Rebuild
+  // the code section below so both shorter constants and extra instructions fit.
+  function applyProgression(bodies, imported, { levelCap = 200, tpMultiplier = 1 }) {
+    if (!Number.isInteger(levelCap) || levelCap < 1 || levelCap > 320 ||
+        !Number.isInteger(tpMultiplier) || tpMultiplier < 1 || tpMultiplier > Math.floor(0xffffffff / 639))
+      fail('invalid progression policy');
+    if (levelCap === 200 && tpMultiplier === 1) return;
+    const constant = (value) => [0x41, ...leb(value, true)];
+    const scale = [...constant(tpMultiplier), 0x6c]; // i32.mul
+    function rewrite(fn, edit) {
+      const body = bodies[fn - imported], ops = code(body).instructions;
+      const changes = [];
+      const replace = (match, count, bytes) => {
+        const targets = ops.filter(match);
+        if (targets.length !== count) fail(`unrecognized progression code in f${fn}`);
+        for (const { at, end } of targets) changes.push({ at, end, bytes });
+      };
+      edit(replace);
+      let start = 0;
+      const parts = [];
+      for (const { at, end, bytes } of changes.sort((a, b) => a.at - b.at)) {
+        parts.push(body.subarray(start, at), bytes);
+        start = end;
+      }
+      bodies[fn - imported] = concat(...parts, body.subarray(start));
+    }
+    const compared = (value, comparison) => (op, i, ops) =>
+      op.op === 0x41 && op.args[0] === value && ops[i + 1]?.op === comparison;
+    if (levelCap !== 200) {
+      rewrite(2544, (replace) => {
+        replace(compared(199, 0x4b), 1, constant(levelCap - 1)); // already capped
+        replace(compared(200, 0x47), 2, constant(levelCap)); // promotion loops
+        // Decreasing XP resets to level one before an unconditional first iteration.
+        if (levelCap === 1) replace((op, i, ops) => op.op === 0x03 &&
+          ops[i - 1]?.op === 0x21 && ops[i - 1].args[0] === 5, 1, [0x0f, 0x03, 0x40]);
+      });
+    }
+    if (tpMultiplier !== 1) {
+      // f906 computes the level grant before adding bonuses and subtracting spent TP.
+      rewrite(906, (replace) => {
+        replace((op, i, ops) => op.op === 0x6b && ops[i - 1]?.op === 0x41 &&
+          ops[i - 1].args[0] === 1 && ops[i + 1]?.op === 0x05, 1, [0x6b, ...scale]);
+      });
+    }
+    // HUD and profile XP bars each format the difference between two level grants.
+    for (const [fn, rewardOffset] of [[869, 608], [5152, 160]]) {
+      rewrite(fn, (replace) => {
+        if (levelCap !== 200) replace(compared(199, 0x4d), 2, constant(levelCap - 1));
+        if (tpMultiplier !== 1) replace((op, i, ops) => op.op === 0x6b &&
+          ops[i + 1]?.op === 0x36 && ops[i + 1].args[1] === rewardOffset, 1, [0x6b, ...scale]);
+      });
+    }
+  }
+
+  function instrument(bytes, policy) {
     const cursor = { at: 8 }, sections = new Map();
     if (bytes.length < 8 || new DataView(bytes.buffer, bytes.byteOffset, 8).getUint32(0, true) !== 0x6d736100)
       fail('invalid Wasm header');
@@ -99,6 +153,7 @@
     });
     const exports = vector(sections.get(7), (b, c) => ({ name: name(b, c), kind: b[c.at++], index: read(b, c) }));
     const bodies = vector(sections.get(10), (b, c) => { const size = read(b, c), at = c.at; c.at += size; return b.subarray(at, c.at); });
+    applyProgression(bodies, imports.length, policy);
     const type = (params, results) => {
       const n = types.findIndex((t) => same(t.params, params) && same(t.results, results));
       if (n < 0) fail('missing function signature');
@@ -462,7 +517,7 @@
     }
     return {
       prepare(wasm, imports) {
-        analysis = instrument(wasm);
+        analysis = instrument(wasm, policy);
         const original = imports.a.a;
         const wrapped = { ...imports, a: { ...imports.a, a: (selector, a, b) => {
           if (selector >= 0x70000000 && selector <= 0x7000002f) return callback(selector, a, b) ?? original(selector, a, b);

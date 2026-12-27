@@ -70,6 +70,8 @@ test('production Rift uses no database and hides persistent-server pages and API
     assert.equal(policy.headers.get('cache-control'), 'no-store');
     assert.deepEqual(await policy.json(), {
       allowGuests: true,
+      levelCap: 200,
+      tpMultiplier: 1,
       rift: true,
       rewardPublicKey: key.publicKey,
       mainUrl: 'https://main.example.test/',
@@ -157,6 +159,8 @@ test('main-server Rift redemption is trusted, durable, idempotent and has no Ult
     host = await startWithEnvironment({ database }, { WORLD_RIFT_PUBLIC_KEYS: undefined });
     assert.deepEqual(await (await request('accounts/policy')).json(), {
       allowGuests: true,
+      levelCap: 200,
+      tpMultiplier: 1,
       cancelMarkConfinement: false,
       catalog: readCatalog('catalog'),
     });
@@ -237,6 +241,8 @@ test('main-server Rift redemption is trusted, durable, idempotent and has no Ult
     assert.equal((await request('health')).status, 200);
     assert.deepEqual(await (await request('accounts/policy')).json(), {
       allowGuests: true,
+      levelCap: 200,
+      tpMultiplier: 1,
       cancelMarkConfinement: false,
       catalog: readCatalog('catalog'),
     });

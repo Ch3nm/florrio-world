@@ -167,12 +167,12 @@ void insert_equipment(sqlite3* db, const std::string& token, std::uint32_t slot,
       rarity);
 }
 
-bool within_talent_budget(const core::TalentSet& talents, std::uint32_t level) {
+bool Guests::within_talent_budget(const core::TalentSet& talents, std::uint32_t level) const {
   std::uint32_t spent{};
   for (const auto id : talents) {
     spent += core::talent_definition(id)->cost;
   }
-  return spent <= level - 1 + level / 5 + 8 * (level / 10);
+  return spent <= progression_.talent_points(level);
 }
 
 void remap_equipment(sqlite3* db, const std::string& token, std::uint32_t old_slots,
@@ -195,16 +195,16 @@ void remap_equipment(sqlite3* db, const std::string& token, std::uint32_t old_sl
   run(db, "UPDATE profiles SET equipment_slots=?2 WHERE account=?1", token, new_slots);
 }
 
-static std::int64_t initial_experience(sqlite3* db) {
+static std::int64_t initial_experience(sqlite3* db, std::uint32_t cap) {
   Statement query(db, "SELECT initial_level FROM world_settings WHERE id=1");
   if (query.step() != SQLITE_ROW) {
     throw std::runtime_error("Missing world settings");
   }
-  const auto level = static_cast<std::size_t>(sqlite3_column_int(query.value, 0));
+  const auto level = std::min(cap, static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 0)));
   if (level == 0) return 0;
   // Each threshold starts a level. Stop one XP before the next promotion.
   const auto& thresholds = core::level_experience_thresholds;
-  return level == thresholds.size() ? thresholds.back() : thresholds.at(level) - 1;
+  return level == cap ? thresholds.at(level - 1) : thresholds.at(level) - 1;
 }
 
 static std::string login_account(sqlite3* db, const std::string& token) {
@@ -231,7 +231,7 @@ Guest Guests::identify(const std::string& token) {
   {
     run(db_, "INSERT INTO guests(token) VALUES(?1)", guest.token);
     run(db_, "INSERT INTO profiles(account,experience) VALUES(?1,?2)", guest.token,
-        initial_experience(db_));
+        initial_experience(db_, progression_.level_cap));
   }
   transaction.commit();
   ensure_starter_locked(guest.token);
@@ -259,7 +259,7 @@ AccountResult Guests::register_account(const std::string& value, const std::stri
     }
     run(db_, "INSERT INTO guests(token) VALUES(?1)", token);
     run(db_, "INSERT INTO profiles(account,name,version,experience) VALUES(?1,?2,1,?3)", token,
-        value, initial_experience(db_));
+        value, initial_experience(db_, progression_.level_cap));
     run(db_,
         "INSERT INTO account_passwords(account,scheme,salt,digest) "
         "VALUES(?1,'scrypt/1',?2,?3)",

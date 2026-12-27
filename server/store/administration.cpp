@@ -526,8 +526,10 @@ WorldSettings Guests::world_settings(bool include_lists) const {
                        sqlite3_column_int(query.value, 1) != 0,
                        static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 2)),
                        {},
-                       static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 3)),
-                       static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 4)),
+                       std::min(progression_.level_cap - 1,
+                                static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 3))),
+                       std::min(progression_.level_cap,
+                                static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 4))),
                        {sqlite3_column_int64(query.value, 5), sqlite3_column_int64(query.value, 6)},
                        static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 7)),
                        {},
@@ -605,13 +607,10 @@ AdminResult Guests::admin_update_settings(
     return {false, "invalid-daily-login-stars"};
   }
   if (squad_level_limit &&
-      (*squad_level_limit < 0 ||
-       *squad_level_limit >= static_cast<std::int64_t>(core::level_experience_thresholds.size()))) {
+      (*squad_level_limit < 0 || *squad_level_limit >= progression_.level_cap)) {
     return {false, "invalid-squad-level-limit"};
   }
-  if (initial_level &&
-      (*initial_level < 0 ||
-       *initial_level > static_cast<std::int64_t>(core::level_experience_thresholds.size()))) {
+  if (initial_level && (*initial_level < 0 || *initial_level > progression_.level_cap)) {
     return {false, "invalid-initial-level"};
   }
   if (forge_cooldown &&
@@ -824,7 +823,7 @@ AdminResult Guests::admin_update_user(const std::string& actor, const std::strin
                                       std::optional<std::uint32_t> stars) {
   if (memory_) return {false, "unavailable-in-rift"};
   if (!valid_admin_inventory(inventory) ||
-      (level && (*level < 1 || *level > core::level_experience_thresholds.size()))) {
+      (level && (*level < 1 || *level > progression_.level_cap))) {
     return {false, "invalid-profile"};
   }
   std::lock_guard lock(mutex_);
@@ -845,7 +844,7 @@ AdminResult Guests::admin_update_user(const std::string& actor, const std::strin
   const auto previous_exp = sqlite3_column_int64(profile.value, 1);
   const auto previous_stars = static_cast<std::uint32_t>(sqlite3_column_int64(profile.value, 2));
   const auto target_name = column_text(profile.value, 3);
-  const auto previous_level = core::level_from_experience(previous_exp);
+  const auto previous_level = progression_.level(previous_exp);
   const auto before_talents = read_talents(db_, account);
   const auto old_slots = read_equipment_slots(db_, account);
   auto new_slots = core::talent_effects(before_talents).slots;
@@ -911,7 +910,7 @@ AdminResult Guests::admin_merge_user(const std::string& actor, const std::string
                                      std::optional<std::uint32_t> stars,
                                      std::optional<std::int64_t> stars_delta) {
   if (memory_) return {false, "unavailable-in-rift"};
-  if (level && (*level < 1 || *level > core::level_experience_thresholds.size())) {
+  if (level && (*level < 1 || *level > progression_.level_cap)) {
     return {false, "invalid-profile"};
   }
   constexpr auto max_u32 = static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max());
@@ -950,7 +949,7 @@ AdminResult Guests::admin_merge_user(const std::string& actor, const std::string
   const auto previous_exp = sqlite3_column_int64(profile.value, 1);
   const auto previous_stars = static_cast<std::uint32_t>(sqlite3_column_int64(profile.value, 2));
   const auto target_name = column_text(profile.value, 3);
-  const auto previous_level = core::level_from_experience(previous_exp);
+  const auto previous_level = progression_.level(previous_exp);
   const auto before_talents = read_talents(db_, account);
   const auto old_slots = read_equipment_slots(db_, account);
   auto new_slots = core::talent_effects(before_talents).slots;
@@ -1052,7 +1051,7 @@ BulkGrantResult Guests::admin_bulk_grant_user(const std::string& actor, const st
                                               std::optional<std::uint32_t> stars) {
   if (memory_) return {false, "unavailable-in-rift", 0, 0, 0};
   if (!valid_admin_inventory(items) ||
-      (level && (*level < 1 || *level > core::level_experience_thresholds.size()))) {
+      (level && (*level < 1 || *level > progression_.level_cap))) {
     return {false, "invalid-profile", 0, 0, 0};
   }
   if (items.empty() && !level && !stars) {
@@ -1077,7 +1076,7 @@ BulkGrantResult Guests::admin_bulk_grant_user(const std::string& actor, const st
   const auto previous_exp = sqlite3_column_int64(profile.value, 1);
   const auto previous_stars = static_cast<std::uint32_t>(sqlite3_column_int64(profile.value, 2));
   const auto target_name = column_text(profile.value, 3);
-  const auto previous_level = core::level_from_experience(previous_exp);
+  const auto previous_level = progression_.level(previous_exp);
   const auto before_talents = read_talents(db_, account);
   const auto old_slots = read_equipment_slots(db_, account);
   auto new_slots = core::talent_effects(before_talents).slots;
@@ -1577,7 +1576,7 @@ UndoResult Guests::admin_undo_audit(const std::string& actor, std::int64_t id, d
       }
 
       auto target_talents = read_talents(db_, account);
-      const auto target_level = core::level_from_experience(target_exp);
+      const auto target_level = progression_.level(target_exp);
       if (payload.at("restoreTalents").as_bool()) {
         core::TalentSet saved;
         for (const auto& tid : payload.at("talents").items()) {

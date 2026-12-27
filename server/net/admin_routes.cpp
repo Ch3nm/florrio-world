@@ -154,7 +154,8 @@ std::string truncate_utf8(std::string_view text, std::size_t max_bytes) {
   return std::string(text.substr(0, end)) + "…";
 }
 
-std::string user_json(const store::AdminUser& user, const app::Sessions& sessions) {
+std::string user_json(const store::AdminUser& user, const app::Sessions& sessions,
+                      const core::Progression& progression) {
   const auto now = sessions.unix_seconds();
   const auto map = sessions.online_map(user.account);
   const bool banned = user.ban_until > now;
@@ -177,7 +178,7 @@ std::string user_json(const store::AdminUser& user, const app::Sessions& session
                                 : "{\"id\":" + core::quote_json(user.guild_id) +
                                       ",\"name\":" + core::quote_json(user.guild_name) +
                                       ",\"tag\":" + core::quote_json(user.guild_tag) + "}") +
-         ",\"level\":" + std::to_string(core::level_from_experience(user.experience)) +
+         ",\"level\":" + std::to_string(progression.level(user.experience)) +
          ",\"experience\":" + std::to_string(user.experience) +
          ",\"stars\":" + std::to_string(user.stars) +
          ",\"version\":" + core::quote_json(std::to_string(user.version)) + "}";
@@ -600,7 +601,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
         if (result.back() != '[') {
           result += ',';
         }
-        result += user_json(user, sessions);
+        result += user_json(user, sessions, guests.progression());
       }
       return {200, result + "]}"};
     }
@@ -626,7 +627,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
     }
     if (route == "/world/admin/catalog") {
       std::string result =
-          "{\"maxLevel\":" + std::to_string(core::level_experience_thresholds.size()) +
+          "{\"maxLevel\":" + std::to_string(guests.progression().level_cap) +
           ",\"selfId\":" + core::quote_json(store::public_account_id(actor)) +
           ",\"petals\":[";
       for (const auto& petal : catalog.petals()) {
@@ -659,7 +660,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       const auto id = route.substr(prefix.size());
       for (const auto& user : guests.admin_users()) {
         if (store::public_account_id(user.account) == id) {
-          auto result = user_json(user, sessions);
+          auto result = user_json(user, sessions, guests.progression());
           result.pop_back();
           return {200, result + ",\"inventory\":" +
                            inventory_json(guests.administrative_inventory(user.account)) +
@@ -1258,7 +1259,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       if (const auto* value = input.find("level")) {
         const auto number = value->as_integer();
         if (number < 1 ||
-            number > static_cast<std::int64_t>(core::level_experience_thresholds.size())) {
+            number > guests.progression().level_cap) {
           return error(400, "invalid-level");
         }
         level = static_cast<std::uint32_t>(number);
@@ -1428,7 +1429,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       if (const auto* value = input.find("level")) {
         const auto number = value->as_integer();
         if (number < 1 ||
-            number > static_cast<std::int64_t>(core::level_experience_thresholds.size())) {
+            number > guests.progression().level_cap) {
           return error(400, "invalid-level");
         }
         level = static_cast<std::uint32_t>(number);

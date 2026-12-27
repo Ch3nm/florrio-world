@@ -498,7 +498,20 @@ constexpr const char* migrations[] = {
     "DROP TABLE world_settings;"
     "ALTER TABLE world_settings_new RENAME TO world_settings;",
 
-    // Version 48: support guild officers (up to 10 per guild) alongside expanded 200-member guilds.
+    // Version 48: per-account talent presets (slots 0..4) and extended UI preferences.
+    "CREATE TABLE IF NOT EXISTS talent_presets("
+    "account TEXT NOT NULL REFERENCES profiles(account) ON DELETE CASCADE,"
+    "slot INTEGER NOT NULL CHECK(typeof(slot)='integer' AND slot BETWEEN 0 AND 4),"
+    "talents TEXT NOT NULL,"
+    "PRIMARY KEY(account,slot));"
+    "CREATE TABLE IF NOT EXISTS player_ui_preferences("
+    "account TEXT PRIMARY KEY REFERENCES profiles(account) ON DELETE CASCADE,"
+    "auto_switch_talents INTEGER NOT NULL DEFAULT 0 CHECK(auto_switch_talents IN(0,1)),"
+    "hide_low_rarity_drops INTEGER NOT NULL DEFAULT 0 CHECK(hide_low_rarity_drops IN(0,1)),"
+    "active_talent_preset INTEGER NOT NULL DEFAULT -1 "
+    "CHECK(typeof(active_talent_preset)='integer' AND active_talent_preset BETWEEN -1 AND 4));",
+
+    // Version 49: support guild officers (up to 10 per guild) alongside expanded 200-member guilds.
     "CREATE TABLE IF NOT EXISTS guild_officers("
     "account TEXT PRIMARY KEY REFERENCES profiles(account),"
     "guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,"
@@ -629,7 +642,15 @@ class Guests::WalCheckpointer {
   std::jthread worker_;
 };
 
-Guests::Guests(const std::filesystem::path& path, bool transient) {
+Guests::Guests(core::Progression progression) : progression_(progression) {
+  if (!progression.level_cap || progression.level_cap > core::Progression::max_level ||
+      !progression.tp_multiplier || progression.tp_multiplier > core::Progression::max_multiplier) {
+    throw std::invalid_argument("Invalid progression limits");
+  }
+}
+
+Guests::Guests(const std::filesystem::path& path, bool transient, core::Progression progression)
+    : Guests(progression) {
   if (transient) {
     operations_ = std::make_shared<OperationCache>();
     memory_ = std::make_unique<TransientStore>();
@@ -671,7 +692,7 @@ std::unique_ptr<Guests> Guests::open_reward_writer() {
   if (!checkpointer_) return {};
   // The owner already migrated this file and enabled WAL. Keep account
   // workers' mutex and 250 ms busy handler out of the world callback path.
-  auto store = std::unique_ptr<Guests>(new Guests());
+  auto store = std::unique_ptr<Guests>(new Guests(progression_));
   store->operations_ = operations_;
   const auto rc = sqlite3_open_v2(sqlite3_db_filename(db_, "main"), &store->db_,
                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr);
