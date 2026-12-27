@@ -404,11 +404,24 @@ class WorldInstance {
     std::vector<core::Vec2> positions;
     std::vector<core::EntityId> entities;
   };
+  struct AdminEntityCounts {
+    std::size_t players{};
+    std::size_t mobs{};
+    std::size_t rare_mobs{};
+    std::size_t drops{};
+    std::size_t entities{};
+  };
+  [[nodiscard]] AdminEntityCounts admin_entity_counts() const;
   [[nodiscard]] std::vector<core::Vec2> spawn_mobs_at(Mob kind, Rarity rarity,
                                                     core::Vec2 position, std::size_t count);
   [[nodiscard]] AdminSpawnBatch spawn_mobs_at_tracked(Mob kind, Rarity rarity,
                                                       core::Vec2 position, std::size_t count);
   std::size_t despawn_mobs(std::span<const core::EntityId> heads);
+  std::size_t clear_wild_mobs(bool include_rare = false);
+  std::size_t clear_drops(bool include_map_pickups = false);
+  bool kill_player(core::AccountId account);
+  bool heal_or_revive_player(core::AccountId account);
+  std::size_t heal_all_players();
   std::optional<core::Vec2> teleport_player(core::AccountId account, core::Vec2 destination);
   [[nodiscard]] std::optional<WorldEntityView> nearby_npc(
       core::AccountId account, std::optional<MapObjectKind> kind = std::nullopt) const;

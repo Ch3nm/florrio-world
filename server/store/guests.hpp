@@ -489,6 +489,8 @@ class Guests {
                              double now);
   AdminResult admin_release_hel(const std::string& actor, const std::string& account,
                                 bool move_to_garden, double now, bool in_hel = false);
+  AdminResult admin_set_admin(const std::string& actor, const std::string& account, bool is_admin);
+  AdminResult admin_reset_talents(const std::string& actor, const std::string& account);
   [[nodiscard]] StarterGrant starter_grant() const;
   [[nodiscard]] WorldSettings world_settings(bool include_lists = false) const;
   [[nodiscard]] std::uint32_t squad_level_limit() const {

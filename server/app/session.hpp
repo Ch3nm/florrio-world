@@ -301,6 +301,48 @@ struct AdminMapPlayer {
   bool alive{};
 };
 
+struct ScheduledLifecycle {
+  enum class Mode { none, restart, shutdown };
+  Mode mode{Mode::none};
+  std::int64_t execute_at_unix{};
+  std::int64_t remaining_seconds{};
+  std::string reason;
+  std::string requested_by;
+};
+
+struct ServerRuntimeStatus {
+  std::int64_t uptime_seconds{};
+  std::size_t active_connections{};
+  std::size_t online_players{};
+  std::size_t active_worlds{};
+  std::size_t total_mobs{};
+  std::size_t total_drops{};
+  ScheduledLifecycle scheduled;
+  struct MapStats {
+    std::string id;
+    bool loaded{};
+    std::uint64_t tick{};
+    std::size_t players{};
+    std::size_t mobs{};
+    std::size_t rare_mobs{};
+    std::size_t drops{};
+    std::size_t entities{};
+    bool pyramid_changing{};
+  };
+  std::vector<MapStats> maps;
+};
+
+struct ServerLifecycleHooks {
+  std::function<std::int64_t()> uptime_seconds;
+  std::function<std::size_t()> active_connections;
+  std::function<ScheduledLifecycle()> scheduled_lifecycle;
+  std::function<bool(ScheduledLifecycle::Mode, std::uint32_t delay_seconds, std::string reason,
+                     std::string requested_by)>
+      schedule_lifecycle;
+  std::function<bool(std::string cancelled_by)> cancel_lifecycle;
+  std::function<std::size_t(core::AccountId, std::string_view reason)> kick_account;
+};
+
 class Sessions {
  public:
   explicit Sessions(store::Guests& guests, world::WorldInstance* world,
@@ -357,6 +399,24 @@ class Sessions {
   bool release_admin_hel(const std::string& identity, bool move_to_garden);
   void refresh_admin_hel(const std::string& identity);
   void notify_admin_message(const std::string& identity, std::string_view message);
+  void set_server_lifecycle_hooks(ServerLifecycleHooks hooks) {
+    lifecycle_hooks_ = std::move(hooks);
+  }
+  [[nodiscard]] ServerRuntimeStatus server_runtime_status() const;
+  bool schedule_server_lifecycle(ScheduledLifecycle::Mode mode, std::uint32_t delay_seconds,
+                                 std::string reason, std::string requested_by);
+  bool cancel_server_lifecycle(std::string cancelled_by);
+  struct AdminActionOutcome {
+    bool ok{};
+    std::string error;
+    std::size_t count{};
+    std::string map_id;
+  };
+  AdminActionOutcome kick_admin_player(const std::string& identity, std::string_view reason);
+  AdminActionOutcome kill_admin_player(const std::string& identity);
+  AdminActionOutcome heal_admin_player(const std::string& identity);
+  AdminActionOutcome teleport_admin_player(const std::string& identity, const std::string& map_id,
+                                           std::optional<core::Vec2> position = std::nullopt);
   void invalidate_forge_projection() { forge_projection_dirty_ = true; }
   void refresh_shop_projection(const world::WorldCatalog& catalog);
   void invalidate_shop_projection() { shop_projection_.reset(); }
@@ -384,6 +444,7 @@ class Sessions {
   std::map<core::AccountId, std::pair<world::WorldInstance*, std::vector<core::AccountId>>>
       loot_squad_snapshot_;
   RewardExecutor reward_executor_;
+  ServerLifecycleHooks lifecycle_hooks_;
   std::vector<store::PickupClaim> pickup_claims(std::span<const world::PickupRequest> requests);
   std::vector<store::DefeatReward> defeat_rewards(std::span<const world::MobDefeat> defeats);
   void refresh_levels(std::span<const world::MobDefeat> defeats);

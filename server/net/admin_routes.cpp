@@ -408,6 +408,48 @@ std::string map_json(std::string_view id, const world::WorldInstance& instance,
   return result + "],\"players\":" + map_players_json(instance, sessions) + "}";
 }
 
+std::string server_status_json(const app::ServerRuntimeStatus& status) {
+  const auto mode_name = [](app::ScheduledLifecycle::Mode mode) -> std::string_view {
+    switch (mode) {
+      case app::ScheduledLifecycle::Mode::restart: return "restart";
+      case app::ScheduledLifecycle::Mode::shutdown: return "shutdown";
+      case app::ScheduledLifecycle::Mode::none: return "none";
+    }
+    return "none";
+  };
+  std::string result =
+      "{\"uptimeSeconds\":" + std::to_string(status.uptime_seconds) +
+      ",\"activeConnections\":" + std::to_string(status.active_connections) +
+      ",\"onlinePlayers\":" + std::to_string(status.online_players) +
+      ",\"activeWorlds\":" + std::to_string(status.active_worlds) +
+      ",\"totalMobs\":" + std::to_string(status.total_mobs) +
+      ",\"totalDrops\":" + std::to_string(status.total_drops) + ",\"scheduled\":";
+  if (status.scheduled.mode == app::ScheduledLifecycle::Mode::none) {
+    result += "null";
+  } else {
+    result += "{\"mode\":" + core::quote_json(mode_name(status.scheduled.mode)) +
+              ",\"executeAtUnix\":" + std::to_string(status.scheduled.execute_at_unix) +
+              ",\"remainingSeconds\":" + std::to_string(status.scheduled.remaining_seconds) +
+              ",\"reason\":" + core::quote_json(status.scheduled.reason) +
+              ",\"requestedBy\":" + core::quote_json(status.scheduled.requested_by) + "}";
+  }
+  result += ",\"maps\":[";
+  for (std::size_t i = 0; i < status.maps.size(); ++i) {
+    if (i) result += ',';
+    const auto& map = status.maps[i];
+    result += "{\"id\":" + core::quote_json(map.id) +
+              ",\"loaded\":" + (map.loaded ? "true" : "false") +
+              ",\"tick\":" + std::to_string(map.tick) +
+              ",\"players\":" + std::to_string(map.players) +
+              ",\"mobs\":" + std::to_string(map.mobs) +
+              ",\"rareMobs\":" + std::to_string(map.rare_mobs) +
+              ",\"drops\":" + std::to_string(map.drops) +
+              ",\"entities\":" + std::to_string(map.entities) +
+              ",\"pyramidChanging\":" + (map.pyramid_changing ? "true" : "false") + "}";
+  }
+  return result + "]}";
+}
+
 }  // namespace
 
 AccountResponse public_mobs(std::string_view path, const app::Sessions& sessions,
@@ -506,6 +548,9 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
     return method == "GET" ? AccountResponse{200, performance()} : error(405, "method-not-allowed");
   }
   if (method == "GET") {
+    if (route == "/world/admin/server/status") {
+      return {200, server_status_json(sessions.server_runtime_status())};
+    }
     if (route == "/world/admin/maps") {
       return {200, maps_json(sessions, true)};
     }
@@ -582,6 +627,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
     if (route == "/world/admin/catalog") {
       std::string result =
           "{\"maxLevel\":" + std::to_string(core::level_experience_thresholds.size()) +
+          ",\"selfId\":" + core::quote_json(store::public_account_id(actor)) +
           ",\"petals\":[";
       for (const auto& petal : catalog.petals()) {
         if (result.back() != '[') {
@@ -629,6 +675,26 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   const bool spawn = route == "/world/admin/spawn" && method == "POST";
   const bool refresh_shop = route == "/world/admin/shop/refresh" && method == "POST";
   const bool broadcast_grant = route == "/world/admin/broadcast-grant" && method == "POST";
+  const bool server_restart = route == "/world/admin/server/restart" && method == "POST";
+  const bool server_shutdown = route == "/world/admin/server/shutdown" && method == "POST";
+  const bool server_cancel = route == "/world/admin/server/cancel-restart" && method == "POST";
+  constexpr std::string_view map_prefix = "/world/admin/maps/";
+  constexpr std::string_view clear_mobs_suffix = "/clear-mobs";
+  constexpr std::string_view clear_drops_suffix = "/clear-drops";
+  constexpr std::string_view heal_all_suffix = "/heal-all";
+  constexpr std::string_view shift_suffix = "/shift";
+  const bool map_clear_mobs =
+      method == "POST" && route.starts_with(map_prefix) && route.ends_with(clear_mobs_suffix) &&
+      route.size() > map_prefix.size() + clear_mobs_suffix.size();
+  const bool map_clear_drops =
+      method == "POST" && route.starts_with(map_prefix) && route.ends_with(clear_drops_suffix) &&
+      route.size() > map_prefix.size() + clear_drops_suffix.size();
+  const bool map_heal_all =
+      method == "POST" && route.starts_with(map_prefix) && route.ends_with(heal_all_suffix) &&
+      route.size() > map_prefix.size() + heal_all_suffix.size();
+  const bool map_shift =
+      method == "POST" && route.starts_with(map_prefix) && route.ends_with(shift_suffix) &&
+      route.size() > map_prefix.size() + shift_suffix.size();
   constexpr std::string_view audit_prefix = "/world/admin/audit/";
   constexpr std::string_view undo_suffix = "/undo";
   const bool audit_undo =
@@ -643,8 +709,31 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   const bool release_hel =
       method == "POST" && route.starts_with(user_prefix) && route.ends_with(release_hel_suffix) &&
       route.size() > user_prefix.size() + release_hel_suffix.size();
+  constexpr std::string_view kick_suffix = "/kick";
+  const bool user_kick =
+      method == "POST" && route.starts_with(user_prefix) && route.ends_with(kick_suffix) &&
+      route.size() > user_prefix.size() + kick_suffix.size();
+  constexpr std::string_view kill_suffix = "/kill";
+  const bool user_kill =
+      method == "POST" && route.starts_with(user_prefix) && route.ends_with(kill_suffix) &&
+      route.size() > user_prefix.size() + kill_suffix.size();
+  constexpr std::string_view heal_suffix = "/heal";
+  const bool user_heal =
+      method == "POST" && route.starts_with(user_prefix) && route.ends_with(heal_suffix) &&
+      route.size() > user_prefix.size() + heal_suffix.size();
+  constexpr std::string_view teleport_suffix = "/teleport";
+  const bool user_teleport =
+      method == "POST" && route.starts_with(user_prefix) && route.ends_with(teleport_suffix) &&
+      route.size() > user_prefix.size() + teleport_suffix.size();
+  constexpr std::string_view reset_talents_suffix = "/reset-talents";
+  const bool user_reset_talents =
+      method == "POST" && route.starts_with(user_prefix) &&
+      route.ends_with(reset_talents_suffix) &&
+      route.size() > user_prefix.size() + reset_talents_suffix.size();
   if (method != "PATCH" && method != "PUT" && !notice && !spawn && !bulk_grant && !release_hel &&
-      !broadcast_grant && !audit_undo && !refresh_shop) {
+      !broadcast_grant && !audit_undo && !refresh_shop && !server_restart && !server_shutdown &&
+      !server_cancel && !map_clear_mobs && !map_clear_drops && !map_heal_all && !map_shift &&
+      !user_kick && !user_kill && !user_heal && !user_teleport && !user_reset_talents) {
     return error(405, "method-not-allowed");
   }
   if (audit_undo) {
@@ -727,6 +816,175 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
         sessions.refresh_shop_projection(catalog);
       }
       return mutation_result(result);
+    }
+    if (server_restart || server_shutdown) {
+      std::int64_t delay = 10;
+      if (const auto* raw_delay = input.find("delaySeconds")) {
+        delay = raw_delay->as_integer();
+      }
+      if (delay < 0 || delay > 300) {
+        return error(400, "invalid-delay");
+      }
+      std::string reason;
+      if (const auto* raw_reason = input.find("reason")) {
+        reason = raw_reason->as_string();
+        if (!valid_audit_note(reason)) return error(400, "invalid-request");
+      }
+      const auto actor_name = guests.name(actor);
+      const auto mode = server_restart ? app::ScheduledLifecycle::Mode::restart
+                                       : app::ScheduledLifecycle::Mode::shutdown;
+      if (!sessions.schedule_server_lifecycle(mode, static_cast<std::uint32_t>(delay), reason,
+                                              actor_name.empty() ? store::public_account_id(actor)
+                                                                 : actor_name)) {
+        return error(503, "lifecycle-unavailable");
+      }
+      const std::string action_text = server_restart ? "重启服务器" : "关闭服务器";
+      std::string summary =
+          delay == 0 ? "计划立即" + action_text
+                     : "计划 " + std::to_string(delay) + " 秒后" + action_text;
+      if (!reason.empty()) summary += "（" + reason + "）";
+      const auto audit = guests.admin_record_audit(
+          actor, server_restart ? "server_restart" : "server_shutdown", summary, "server",
+          "服务器", false, "");
+      const auto status = sessions.server_runtime_status();
+      return {200, std::string("{\"scheduled\":true,\"mode\":\"") +
+                       (server_restart ? "restart" : "shutdown") +
+                       "\",\"delaySeconds\":" + std::to_string(delay) +
+                       ",\"executeAtUnix\":" + std::to_string(status.scheduled.execute_at_unix) +
+                       ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+    }
+    if (server_cancel) {
+      const auto actor_name = guests.name(actor);
+      if (!sessions.cancel_server_lifecycle(
+              actor_name.empty() ? store::public_account_id(actor) : actor_name)) {
+        return error(409, "no-scheduled-action");
+      }
+      const auto audit = guests.admin_record_audit(
+          actor, "server_cancel", "取消计划中的服务器重启/关闭", "server", "服务器", false, "");
+      return {200, "{\"cancelled\":true,\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+    }
+    if (map_clear_mobs || map_clear_drops || map_heal_all || map_shift) {
+      auto map_tail = route.substr(map_prefix.size());
+      if (map_clear_mobs) map_tail.remove_suffix(clear_mobs_suffix.size());
+      else if (map_clear_drops) map_tail.remove_suffix(clear_drops_suffix.size());
+      else if (map_heal_all) map_tail.remove_suffix(heal_all_suffix.size());
+      else map_tail.remove_suffix(shift_suffix.size());
+      const std::string map_id(map_tail);
+      auto* instance = admin_world(sessions, map_id);
+      if (!instance) return error(404, "unknown-map");
+      if (map_clear_mobs) {
+        bool include_rare = false;
+        if (const auto* raw = input.find("includeRare")) include_rare = raw->as_bool();
+        const auto cleared = instance->clear_wild_mobs(include_rare);
+        const std::string summary =
+            "清理 " + map_id + " " + (include_rare ? "全部野生怪物（含稀有）" : "普通野生怪物") +
+            "（共 " + std::to_string(cleared) + " 只）";
+        const auto audit =
+            guests.admin_record_audit(actor, "clear_mobs", summary, map_id, map_id, false, "");
+        return {200, "{\"cleared\":" + std::to_string(cleared) +
+                         ",\"map\":" + core::quote_json(map_id) +
+                         ",\"includeRare\":" + (include_rare ? "true" : "false") +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
+      if (map_clear_drops) {
+        bool include_maps = false;
+        if (const auto* raw = input.find("includeMapPickups")) include_maps = raw->as_bool();
+        const auto cleared = instance->clear_drops(include_maps);
+        const std::string summary =
+            "清理 " + map_id + " 地面掉落物（共 " + std::to_string(cleared) + " 项）";
+        const auto audit =
+            guests.admin_record_audit(actor, "clear_drops", summary, map_id, map_id, false, "");
+        return {200, "{\"cleared\":" + std::to_string(cleared) +
+                         ",\"map\":" + core::quote_json(map_id) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
+      if (map_heal_all) {
+        const auto healed = instance->heal_all_players();
+        const std::string summary =
+            "对 " + map_id + " 全体玩家执行满血/复活（影响 " + std::to_string(healed) + " 人）";
+        const auto audit =
+            guests.admin_record_audit(actor, "heal_map", summary, map_id, map_id, false, "");
+        return {200, "{\"healed\":" + std::to_string(healed) +
+                         ",\"map\":" + core::quote_json(map_id) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
+      if (map_id != "pyramid") return error(400, "unsupported-map-action");
+      if (instance->pyramid_changing()) return error(409, "already-shifting");
+      instance->begin_pyramid_shift();
+      const auto audit = guests.admin_record_audit(
+          actor, "pyramid_shift", "强制触发金字塔流沙换图", map_id, map_id, false, "");
+      return {200, "{\"shifted\":true,\"map\":" + core::quote_json(map_id) +
+                       ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+    }
+    if (user_kick || user_kill || user_heal || user_teleport || user_reset_talents) {
+      auto id = route.substr(user_prefix.size());
+      if (user_kick) id.remove_suffix(kick_suffix.size());
+      else if (user_kill) id.remove_suffix(kill_suffix.size());
+      else if (user_heal) id.remove_suffix(heal_suffix.size());
+      else if (user_teleport) id.remove_suffix(teleport_suffix.size());
+      else id.remove_suffix(reset_talents_suffix.size());
+      const auto account = guests.account_by_public_id(std::string(id));
+      if (!account) return error(404, "unknown-user");
+      const auto target_name = guests.name(*account);
+      if (user_kick) {
+        if (*account == actor) return error(400, "cannot-kick-self");
+        std::string reason;
+        if (const auto* raw = input.find("reason")) {
+          reason = raw->as_string();
+          if (!valid_audit_note(reason)) return error(400, "invalid-request");
+        }
+        const auto outcome = sessions.kick_admin_player(*account, reason);
+        if (!outcome.ok) return error(409, outcome.error);
+        std::string summary = "踢出在线玩家";
+        if (!reason.empty()) summary += "（" + reason + "）";
+        const auto audit = guests.admin_record_audit(
+            actor, "kick", summary, std::string(id), target_name, false, "");
+        return {200, "{\"kicked\":" + std::to_string(outcome.count) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
+      if (user_kill) {
+        const auto outcome = sessions.kill_admin_player(*account);
+        if (!outcome.ok) return error(409, outcome.error);
+        const auto audit = guests.admin_record_audit(
+            actor, "kill_player", "强制击杀在线玩家（" + outcome.map_id + "）",
+            std::string(id), target_name, false, "");
+        return {200, "{\"killed\":true,\"map\":" + core::quote_json(outcome.map_id) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
+      if (user_heal) {
+        const auto outcome = sessions.heal_admin_player(*account);
+        if (!outcome.ok) return error(409, outcome.error);
+        const auto audit = guests.admin_record_audit(
+            actor, "heal_player", "为在线玩家恢复满血 / 复活（" + outcome.map_id + "）",
+            std::string(id), target_name, false, "");
+        return {200, "{\"healed\":true,\"map\":" + core::quote_json(outcome.map_id) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
+      if (user_teleport) {
+        const auto& map_id = input.at("map").as_string();
+        std::optional<core::Vec2> pos;
+        if (input.find("x") || input.find("y")) {
+          const core::Vec2 parsed{input.at("x").as_number(), input.at("y").as_number()};
+          if (!parsed.finite()) return error(400, "invalid-destination");
+          pos = parsed;
+        }
+        const auto outcome = sessions.teleport_admin_player(*account, map_id, pos);
+        if (!outcome.ok) {
+          if (outcome.error == "unknown-map") return error(404, outcome.error);
+          if (outcome.error == "invalid-destination") return error(400, outcome.error);
+          return error(409, outcome.error);
+        }
+        const auto audit = guests.admin_record_audit(
+            actor, "teleport", "将玩家传送至地图 " + map_id, std::string(id), target_name,
+            false, "");
+        return {200, "{\"teleported\":true,\"map\":" + core::quote_json(map_id) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
+      const auto result = guests.admin_reset_talents(actor, *account);
+      if (!result.committed) return mutation_result(result);
+      sessions.refresh_admin_profile(*account);
+      sessions.notify_admin_message(*account, "[ADMIN] 管理员已重置你的全部天赋点。");
+      return {200, "{\"saved\":true,\"auditId\":" + std::to_string(result.audit_id) + "}"};
     }
     if (broadcast_grant) {
       const auto& scope = input.at("scope").as_string();
@@ -1140,11 +1398,22 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
     constexpr std::string_view prefix = "/world/admin/users/";
     if (route.starts_with(prefix) && method == "PATCH") {
       const bool ban = route.ends_with("/ban");
+      const bool admin_role = route.ends_with("/admin");
       auto id = route.substr(prefix.size());
       if (ban) id.remove_suffix(4);
+      else if (admin_role) id.remove_suffix(6);
       const auto account = guests.account_by_public_id(std::string(id));
       if (!account) {
         return error(404, "unknown-user");
+      }
+      if (admin_role) {
+        const bool is_admin = input.at("isAdmin").as_bool();
+        const auto result = guests.admin_set_admin(actor, *account, is_admin);
+        if (!result.committed) return mutation_result(result);
+        sessions.notify_admin_message(
+            *account, is_admin ? "[ADMIN] 你已被授予管理员权限。" : "[ADMIN] 你的管理员权限已被撤销。");
+        return {200, "{\"saved\":true,\"isAdmin\":" + std::string(is_admin ? "true" : "false") +
+                         ",\"auditId\":" + std::to_string(result.audit_id) + "}"};
       }
       if (ban) {
         const auto version = version_of(input);

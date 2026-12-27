@@ -82,6 +82,14 @@ struct Host {
   florr::app::Sessions sessions;
   asio::steady_timer world_timer;
   asio::steady_timer cpu_timer;
+  asio::steady_timer lifecycle_timer;
+  std::chrono::steady_clock::time_point started_at{std::chrono::steady_clock::now()};
+  florr::app::ScheduledLifecycle::Mode lifecycle_mode{florr::app::ScheduledLifecycle::Mode::none};
+  std::chrono::steady_clock::time_point lifecycle_deadline{};
+  std::int64_t lifecycle_execute_at_unix{};
+  std::int64_t lifecycle_last_announced{-1};
+  std::string lifecycle_reason, lifecycle_requested_by;
+  int exit_code{0};
   std::chrono::steady_clock::time_point next_operation_cleanup{
       std::chrono::steady_clock::now() + std::chrono::seconds(10)};
   florr::app::CpuUsageSampler cpu_usage;
@@ -130,8 +138,8 @@ struct Host {
         router(world, startup.content, world_threads, florr::core::random_seed),
         sessions(guests, &world, "pickup/1:" + startup.rules.identity().sha256, &router,
                  florr::auth::PasskeyConfig::for_origin(origin)),
-        world_timer(io), cpu_timer(io), startup(startup), intervals(startup.intervals),
-        origin(std::move(origin)) {
+        world_timer(io), cpu_timer(io), lifecycle_timer(io), startup(startup),
+        intervals(startup.intervals), origin(std::move(origin)) {
     pipeline_enabled = pipeline;
     if (startup.rift) {
       rift_signer = std::make_unique<florr::auth::RiftRewardSigner>(
@@ -171,6 +179,7 @@ struct Host {
     });
     configure_instance(world, combat_rules);
     configure_dev_access();
+    configure_server_lifecycle();
     cpu_usage.sample();
     schedule_cpu();
     schedule_world(asio::steady_timer::clock_type::now() +
@@ -189,6 +198,8 @@ struct Host {
     sessions.configure_rewards(instance);
   }
   void configure_dev_access();
+  void configure_server_lifecycle();
+  void schedule_lifecycle_tick();
   ~Host() {
     try { finish(); } catch (const std::exception& error) { std::cerr << error.what() << '\n'; }
   }
@@ -225,6 +236,7 @@ struct Host {
     if (finishing) return;
     finishing = true;
     world_timer.cancel();
+    lifecycle_timer.cancel();
     std::exception_ptr simulation_error;
     try { router.wait_step(true); } catch (...) { simulation_error = std::current_exception(); }
     const auto remaining_connections = connections;
@@ -646,6 +658,136 @@ void Host::configure_dev_access() {
     sessions.expire_disconnected();
     return std::string("{\"expired\":true}");
   };
+}
+void Host::schedule_lifecycle_tick() {
+  if (lifecycle_mode == florr::app::ScheduledLifecycle::Mode::none || finishing) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= lifecycle_deadline) {
+    const bool is_restart = lifecycle_mode == florr::app::ScheduledLifecycle::Mode::restart;
+    exit_code = is_restart ? 42 : 0;
+    std::cout << "{\"event\":"
+              << florr::core::quote_json(is_restart ? "server-restart" : "server-shutdown")
+              << ",\"exitCode\":" << exit_code
+              << ",\"requestedBy\":" << florr::core::quote_json(lifecycle_requested_by)
+              << ",\"reason\":" << florr::core::quote_json(lifecycle_reason) << "}" << std::endl;
+    lifecycle_mode = florr::app::ScheduledLifecycle::Mode::none;
+    io.stop();
+    return;
+  }
+  const auto remaining =
+      std::chrono::duration_cast<std::chrono::seconds>(lifecycle_deadline - now).count() + 1;
+  const bool milestone =
+      remaining == 60 || remaining == 30 || remaining == 10 || (remaining >= 1 && remaining <= 5);
+  if (milestone && remaining != lifecycle_last_announced) {
+    lifecycle_last_announced = remaining;
+    const std::string action =
+        lifecycle_mode == florr::app::ScheduledLifecycle::Mode::restart ? "重启" : "关闭";
+    sessions.broadcast_notice("[系统] 服务器将在 " + std::to_string(remaining) + " 秒后" +
+                                  action + "。",
+                              {255, 80, 80});
+  }
+  const auto wait = std::min<std::chrono::milliseconds>(
+      std::chrono::milliseconds(500),
+      std::chrono::duration_cast<std::chrono::milliseconds>(lifecycle_deadline - now));
+  lifecycle_timer.expires_after(std::max(std::chrono::milliseconds(50), wait));
+  lifecycle_timer.async_wait([this](beast::error_code error) {
+    if (!error) schedule_lifecycle_tick();
+  });
+}
+void Host::configure_server_lifecycle() {
+  florr::app::ServerLifecycleHooks hooks;
+  hooks.uptime_seconds = [this] {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::steady_clock::now() - started_at)
+        .count();
+  };
+  hooks.active_connections = [this] {
+    std::size_t count = 0;
+    for (const auto& connection : connections) {
+      if (connection->upgraded && !connection->latency && !connection->stopped &&
+          !connection->closing) {
+        ++count;
+      }
+    }
+    return count;
+  };
+  hooks.scheduled_lifecycle = [this] {
+    florr::app::ScheduledLifecycle info;
+    info.mode = lifecycle_mode;
+    if (lifecycle_mode != florr::app::ScheduledLifecycle::Mode::none) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto rem = lifecycle_deadline > now
+                           ? std::chrono::duration_cast<std::chrono::seconds>(
+                                 lifecycle_deadline - now)
+                                 .count()
+                           : 0;
+      info.remaining_seconds = rem;
+      info.execute_at_unix = lifecycle_execute_at_unix;
+      info.reason = lifecycle_reason;
+      info.requested_by = lifecycle_requested_by;
+    }
+    return info;
+  };
+  hooks.schedule_lifecycle = [this](florr::app::ScheduledLifecycle::Mode mode,
+                                    std::uint32_t delay_seconds, std::string reason,
+                                    std::string requested_by) {
+    if (mode == florr::app::ScheduledLifecycle::Mode::none || finishing) return false;
+    lifecycle_timer.cancel();
+    lifecycle_mode = mode;
+    lifecycle_reason = std::move(reason);
+    lifecycle_requested_by = std::move(requested_by);
+    lifecycle_last_announced = -1;
+    const auto now = std::chrono::steady_clock::now();
+    // Allow 150ms when delay_seconds == 0 so the HTTP response and broadcast flush cleanly.
+    lifecycle_deadline =
+        delay_seconds == 0 ? (now + std::chrono::milliseconds(150))
+                           : (now + std::chrono::seconds(delay_seconds));
+    lifecycle_execute_at_unix =
+        static_cast<std::int64_t>(std::llround(sessions.unix_seconds())) +
+        static_cast<std::int64_t>(delay_seconds);
+    const std::string action =
+        mode == florr::app::ScheduledLifecycle::Mode::restart ? "重启" : "关闭";
+    std::string notice = delay_seconds == 0
+                             ? "[系统] 服务器即将立即" + action + "，请稍候重连。"
+                             : "[系统] 服务器将在 " + std::to_string(delay_seconds) + " 秒后" +
+                                   action + "，请及时保存进度。";
+    if (!lifecycle_reason.empty()) {
+      notice += "（原因：" + lifecycle_reason + "）";
+    }
+    sessions.broadcast_notice(notice, {255, 64, 64});
+    lifecycle_last_announced = static_cast<std::int64_t>(delay_seconds);
+    schedule_lifecycle_tick();
+    return true;
+  };
+  hooks.cancel_lifecycle = [this](std::string cancelled_by) {
+    (void)cancelled_by;
+    if (lifecycle_mode == florr::app::ScheduledLifecycle::Mode::none) return false;
+    const std::string action =
+        lifecycle_mode == florr::app::ScheduledLifecycle::Mode::restart ? "重启" : "关闭";
+    lifecycle_timer.cancel();
+    lifecycle_mode = florr::app::ScheduledLifecycle::Mode::none;
+    lifecycle_reason.clear();
+    lifecycle_requested_by.clear();
+    lifecycle_execute_at_unix = 0;
+    lifecycle_last_announced = -1;
+    sessions.broadcast_notice("[系统] 计划中的服务器" + action + "已被管理员取消。", {100, 230, 120});
+    return true;
+  };
+  hooks.kick_account = [this](florr::core::AccountId account, std::string_view reason) -> std::size_t {
+    const auto snapshot = connections;
+    std::size_t closed_count = 0;
+    for (const auto& connection : snapshot) {
+      if (!connection->upgraded || connection->latency || connection->closing ||
+          connection->stopped || connection->app.account() != account) {
+        continue;
+      }
+      connection->close_code = websocket::close_code::normal;
+      connection->deliver({{}, true, std::string(reason)});
+      ++closed_count;
+    }
+    return closed_count;
+  };
+  sessions.set_server_lifecycle_hooks(std::move(hooks));
 }
 void Connection::start() {
   beast::get_lowest_layer(ws).expires_after(std::chrono::seconds(10));
@@ -1188,6 +1330,7 @@ int main(int argc, char** argv) {
               << (pipeline ? "true" : "false") << "}" << std::endl;
     host.io.run();
     host.finish();
+    return host.exit_code;
   } catch (const std::exception& error) {
     std::cerr << error.what() << std::endl;
     return 1;
