@@ -1459,6 +1459,7 @@ void rubber_collision_bonus_survives_breakage() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   leech_recorded_geometry();
   leech_mob_collision_filter();
   leech_shared_health_and_status();

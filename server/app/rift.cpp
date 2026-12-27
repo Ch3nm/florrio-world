@@ -42,9 +42,8 @@ bool Sessions::revive_rift(LogicalSession& state) {
   state.rift_revive_pending = true;
   return true;
 }
-void Sessions::rift_death(world::WorldInstance& instance, const world::WorldEvent& event) {
-  const auto* death = std::get_if<world::event::Death>(&event.payload);
-  const auto* record = death ? instance.players().find_life(event.life) : nullptr;
+void Sessions::rift_death(world::WorldInstance& instance, const world::RiftDeath& event) {
+  const auto* record = instance.players().find_life(event.life);
   if (!record) return;
   const auto participant = rift_players_.find(record->account);
   if (participant == rift_players_.end() || participant->second.death == event.life) return;
@@ -56,8 +55,8 @@ void Sessions::rift_death(world::WorldInstance& instance, const world::WorldEven
     state->rift_revive_pending = false;
   }
   if (rift_ended_) return;
-  if (death->source.account.valid() && death->source.account != record->account) {
-    const auto killer = rift_players_.find(death->source.account);
+  if (event.killer.valid() && event.killer != record->account) {
+    const auto killer = rift_players_.find(event.killer);
     if (killer != rift_players_.end() && !killer->second.left) {
       const auto score = guests_.experience(participant->second.identity);
       guests_.add_score(killer->second.identity, score / 10 * 9 + score % 10 * 9 / 10);
@@ -133,13 +132,7 @@ void Sessions::update_rift(double dt) {
   rift_elapsed_ += dt;
   for (const auto& [route, instance] : router_->worlds()) {
     instance->set_rift_elapsed(rift_elapsed_);
-    auto& cursor = rift_event_cursors_[instance->id()];
-    std::vector<world::WorldEvent> deaths;
-    for (auto event = instance->events_after(cursor); event != instance->events().end(); ++event)
-      if (event->get<world::event::Death>()) deaths.push_back(*event);
-    cursor = instance->event_cursor();
-    // Death drops append world events, invalidating deque iterators.
-    for (const auto& death : deaths) rift_death(*instance, death);
+    for (const auto& death : instance->take_rift_deaths()) rift_death(*instance, death);
   }
   auto board = std::make_shared<world::HelScoreboard>();
   const auto time_left = rift_ended_ ? 0u : remaining_rift_seconds(rift_elapsed_);

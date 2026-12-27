@@ -110,7 +110,9 @@ WorldSnapshot::WorldSnapshot(const WorldInstance& world, std::uint64_t event_flo
   } else {
     for (const auto& [account, record] : world.players_.records()) capture_player(record);
   }
-  events_.insert(events_.end(), world.events_after(event_floor), world.events().end());
+  const auto& published = world.published_events();
+  events_.insert(events_.end(), std::ranges::upper_bound(published, event_floor, {},
+                                                         &WorldEvent::sequence), published.end());
 }
 
 const WorldSnapshot::Entity* WorldSnapshot::entity(core::EntityId id) const {

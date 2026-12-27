@@ -365,6 +365,99 @@ void selected_snapshot_preserves_baseline_and_deltas(const std::string& map_name
   }
 }
 
+void feedback_burst_preserves_consumers() {
+  world::WorldInstance instance(core::WorldInstanceId(1), map("garden"), 42, catalog());
+  instance.set_publication_interval(2);
+  instance.enable_rift_deaths();
+  instance.enable_mound_contributions();
+  const core::AccountId account(1), departing(2);
+  instance.enqueue_join(account, core::ConnectionId(1));
+  instance.enqueue_join(departing, core::ConnectionId(2));
+  instance.step(.03);
+  const auto* player = instance.players().find_account(account);
+  const auto life = instance.players().find_account(departing)->life;
+  instance.enqueue_kill(life);
+  check(instance.events().empty(), "join diagnostics leaked into the publication pool");
+  const core::Vec2 position{2300, 2300};
+  constexpr auto count = world::limits::maximum_event_log + 100;
+  const auto target = instance.spawn_mob(world::Mob::rock, position, 40, count);
+  instance.profile(target)->armor = instance.profile(target)->damage = 0;
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto id = instance.spawn_entity(world::EntityKind::petal, "Glass", position, 5,
+                                          100, account, player->life);
+    auto* value = instance.profile(id);
+    value->petal = world::Petal::glass;
+    value->orbit = true;
+    value->damage = 1;
+  }
+  instance.step(.03);
+  const auto deaths = instance.take_rift_deaths();
+  const auto credit = instance.take_mound_contributions();
+  check(deaths.size() == 1 && deaths.front().life == life && instance.take_rift_deaths().empty() &&
+            credit.size() == 1 && credit.front().contributor == account &&
+            credit.front().damage == count && instance.take_mound_contributions().empty(),
+        "gameplay consumers lost or replayed a death or contribution during a burst");
+  instance.step(.03);
+  const world::WorldSnapshot snapshot(instance, 0);
+  const world::WorldRead frozen(&instance, &snapshot);
+  check(frozen.events().size() == count && frozen.events().front().sequence == 1 &&
+            instance.feedback_overflows() == 0, "the publication window lost early mob numbers");
+  const app::PublishEvents index(frozen, 0);
+  check(index.feedback_after(0).size() == count && index.feedback_after(count - 1).size() == 1 &&
+            index.feedback_after(count).empty(), "feedback index lost a number or replayed a cursor");
+  for (const auto& event : frozen.events()) {
+    const auto* health = event.get<world::event::HealthChange>();
+    check(health && event.entity == target && health->hit.source.account == account,
+          "diagnostic or unowned hit entered the feedback burst");
+  }
+  instance.step(.03);
+  check(instance.events().size() <= world::limits::maximum_event_log &&
+            frozen.events().size() == count, "published overflow did not retire independently");
+}
+
+void relic_feedback_is_bounded_by_visible_hits() {
+  world::WorldInstance instance(core::WorldInstanceId(1), map("garden"), 42, catalog());
+  world::Loadout relic{};
+  relic[0] = {world::Petal::relic, world::Rarity::eternal};
+  instance.enqueue_loadout(core::AccountId(1), relic);
+  constexpr unsigned count = 50;
+  for (unsigned i = 1; i <= count; ++i) {
+    instance.enqueue_join(core::AccountId(i), core::ConnectionId(i));
+  }
+  instance.step(.03);
+  check(instance.players().live_count() == count, "not all Relic players joined");
+  for (auto& [account, player] : instance.players().present()) {
+    const auto i = account.value() - 1;
+    instance.bodies().find(player.body)->position = {1200. + (i % 10) * 100, 1200. + (i / 10) * 100};
+    auto& status = instance.profile(player.body)->status;
+    status.invulnerable_until = 0;
+    status.poison_dps = 100;
+    status.poison_until = 2;
+  }
+  instance.step(.03);
+  for (const auto& [account, player] : instance.players().present()) {
+    const auto* flower = instance.profile(player.body);
+    check(std::abs(flower->max_health - flower->health - 3) < 1e-6,
+          "Relic changed total per-player poison damage");
+  }
+  check(instance.event_cursor() == 0, "continuous flower damage has no client feedback");
+  const auto* owner = instance.players().find_account(core::AccountId(1));
+  for (int i = 0; i < 3; ++i) {
+    const auto id = instance.spawn_entity(world::EntityKind::projectile, "shot",
+                                          instance.bodies().find(owner->body)->position, 2, 10);
+    auto* shot = instance.profile(id);
+    shot->hostile = true;
+    shot->damage = 50 * (i + 1);
+    shot->lifetime = 1;
+  }
+  instance.step(.03);
+  check(instance.events().size() == count, "shared impacts must flash each flower only once");
+  for (const auto& event : instance.events()) {
+    const auto* health = event.get<world::event::HealthChange>();
+    check(health && health->hit.damage == 1, "shared impacts must preserve the first hit amount");
+  }
+}
+
 void publication_keeps_its_camera_and_event_cursor() {
   Fixture fixture;
   const auto* player = fixture.primary.players().find_account(fixture.client.session.account());
@@ -372,7 +465,8 @@ void publication_keeps_its_camera_and_event_cursor() {
   const auto floor = fixture.primary.event_cursor();
   fixture.publish([&] {
     fixture.primary.bodies().find(body)->position = {3000, 3000};
-    fixture.primary.spawn_drop(world::Petal::basic, world::Rarity::common, {700, 700});
+    fixture.primary.spawn_drop(world::Petal::basic, world::Rarity::common,
+                               {3000, 3000}, player->account);
   });
   check(fixture.client.contains(wire::camera_delta(app::view_handle, 512, 512)),
         "publication read a future camera position");
@@ -389,6 +483,9 @@ void publication_keeps_its_camera_and_event_cursor() {
             static_cast<std::int64_t>(next_floor), "concurrent simulation moved the publish cursor");
   check(fixture.primary.players().find_account(player->account)->phase == sim::PlayerPhase::dead,
         "next simulation did not actually overlap publication");
+  check(fixture.primary.event_cursor() > next_floor &&
+            fixture.primary.events().back().is<world::event::Pickup>(),
+        "the concurrent step must emit a death pickup after the frozen cursor");
   fixture.publish();
   check(fixture.client.state().at("eventCursor").as_integer() ==
             static_cast<std::int64_t>(fixture.primary.event_cursor()), "later events were lost");
@@ -553,6 +650,8 @@ int main() {
     selected_snapshot_keeps_current_lives_and_talent_versions();
     selected_snapshot_preserves_baseline_and_deltas("garden");
     selected_snapshot_preserves_baseline_and_deltas("pyramid");
+    feedback_burst_preserves_consumers();
+    relic_feedback_is_bounded_by_visible_hits();
     publication_keeps_its_camera_and_event_cursor();
     saturated_pool_does_not_block_publication();
     shutdown_drains_a_future_step_without_waiting_for_its_deadline();

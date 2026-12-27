@@ -275,6 +275,7 @@ void broccoli_collision_exclusions() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   coral_recursive_lifecycle();
   coral_contact_damage_and_cleanup();
   broccoli_payload_and_motion();

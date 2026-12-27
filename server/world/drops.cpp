@@ -72,7 +72,7 @@ void WorldInstance::collect_retryable_rewards(std::set<std::string>& keys) const
   for (const auto& drop : drops_) {
     if (drop.pickup_attempted) keys.insert(drop.key);
   }
-  for (const auto& [account, player] : players_.records()) {
+  for (const auto& [account, player] : players_.present()) {
     if (player.life.valid()) keys.insert(sacrifice_key(player.life));
   }
 }
@@ -216,8 +216,8 @@ void WorldInstance::collect_drops(const TickTasks& tasks) {
     bool alive;
   };
   std::vector<Collector> collectors;
-  collectors.reserve(players_.records().size());
-  for (const auto& [account, player] : players_.records()) {
+  collectors.reserve(players_.present().size());
+  for (const auto& [account, player] : players_.present()) {
     const auto* body = store_.find(player.body);
     if (!body) continue;
     if (player.phase == sim::PlayerPhase::dead && player.controller.valid()) {

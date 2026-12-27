@@ -33,8 +33,16 @@ bool InteractionRules::squadmates(core::AccountId first, core::AccountId second)
 }
 
 bool InteractionRules::corrupted(core::LifeId life) const {
-  // Includes equipped Corruption even when ordinary petal abilities are disabled.
-  return (world_.flower_appearance(life) & 512u) != 0;
+  const auto* player = world_.players_.find_life(life);
+  const auto* flower = player ? world_.profile(player->body) : nullptr;
+  if (player && player->phase == sim::PlayerPhase::dead) {
+    return flower && (flower->death_appearance_flags & 512u);
+  }
+  if (flower && flower->status.corrupted_until > world_.elapsed_) return true;
+  // Equipped Corruption applies even if the slot or ordinary abilities are disabled.
+  return std::ranges::any_of(world_.petal_indices(life), [&](auto index) {
+    return world_.petal_slots_[index].kind == Petal::corruption;
+  });
 }
 
 bool InteractionRules::status_corrupted(core::LifeId life) const {
@@ -61,7 +69,12 @@ bool InteractionRules::unique_corruption_account(core::AccountId account) const 
 }
 
 bool InteractionRules::pvp_corrupted_account(core::AccountId account) const {
-  return status_corrupted_account(account) || unique_corruption_account(account);
+  const auto& players = world_.players_.present();
+  const auto it = players.find(account);
+  if (it == players.end() || it->second.phase != sim::PlayerPhase::alive) return false;
+  const auto* flower = world_.profile(it->second.body);
+  return (flower && flower->status.corrupted_until > world_.elapsed_) ||
+         world_.has_unique_corruption(it->second.life);
 }
 
 bool InteractionRules::shares_damage(const EntityProfile& a, const EntityProfile& b) {
@@ -107,7 +120,7 @@ bool InteractionRules::pvp_candidate(const EntityProfile& target) const {
 }
 
 bool InteractionRules::pvp_target(core::AccountId owner, const EntityProfile& target) const {
-  if (!pvp_candidate(target) || !owner.valid() || owner == target.owner) {
+  if (!owner.valid() || owner == target.owner || !pvp_candidate(target)) {
     return false;
   }
   if (pvp_) {
@@ -115,7 +128,7 @@ bool InteractionRules::pvp_target(core::AccountId owner, const EntityProfile& ta
   }
   // Status-corrupted flowers (e.g. Gambler or Unique Corruption aura) and Unique
   // Corruption wearers can PvP each other; Eternal and lower Corruption cannot.
-  return pvp_corrupted_account(owner) && pvp_corrupted_account(target.owner);
+  return pvp_corrupted_account(owner);
 }
 
 bool InteractionRules::can_target(AttackSource source, const EntityProfile& target,

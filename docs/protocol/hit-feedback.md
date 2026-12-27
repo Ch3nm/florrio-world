@@ -14,7 +14,7 @@ amount = min(255, floor(D / maxHealth * 255))
 
 ## 完整伤害与实际扣血
 
-`WorldEvent.value` 仍记录实际生命变化，供生命结算、贡献和吸血等逻辑使用；`WorldEvent.hit_damage` 另行记录未按剩余生命裁剪的伤害，供闪色和伤害数字使用。
+生命结算、贡献和吸血直接使用实际生命变化，不依赖事件池。需要发布的 `HealthChange` 用 `delta` 记录实际生命变化，`hit.damage` 另行记录未按剩余生命裁剪的伤害，供闪色和伤害数字使用。花朵持续毒伤和 Sponge 定期还款既无伤害数字也无新闪色，不写入发布池。
 
 当前伤害数字命令 99 使用 `u32le handle + u8 kind + f32 amount`，普通伤害 kind=0。显示值取 `hit_damage`，不以实际扣血代替，也不在服务端预先合并。治疗数字继续使用实际治疗量和原生 kind=3。
 

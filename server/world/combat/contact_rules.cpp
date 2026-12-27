@@ -93,6 +93,30 @@ bool InteractionRules::in_contact_index(const EntityProfile& value, bool bodies_
          (value.kind != EntityKind::petal || orbiting(value));
 }
 
+bool InteractionRules::friendly_effect(const EntityProfile& value) {
+  // Keep solids (Moon/Wax) and shared-health parts in the body grid. Ground
+  // effects query that grid alone and may redirect a hit to a segment head.
+  return (value.kind == EntityKind::petal || value.kind == EntityKind::projectile) &&
+         !value.hostile && !value.health_owner.valid() && !solid(value);
+}
+
+bool InteractionRules::attacks_player_side(Source role, const EntityProfile& source) const {
+  if (role == Source::hostile_projectile || (role == Source::ground && source.hostile)) {
+    return true;
+  }
+  return source.owner.valid() && (pvp_ || pvp_corrupted_account(source.owner));
+}
+
+bool InteractionRules::collides_with_friendly_effects(const Collider& body) const {
+  // A non-solid friendly effect can push wild mobs and PvP flowers. Only
+  // hostile non-solids can initiate the reverse push (see collision below).
+  // A prior correction can move Unique Corruption out of a disabled area;
+  // use the conservative equipment/status flag, not current attack rights.
+  const auto& value = *body.profile;
+  return is_hostile_mob_body(value) || (!body.solid && value.hostile) ||
+         (value.kind == EntityKind::player && (pvp_ || !body.ordinary_flower));
+}
+
 bool InteractionRules::contact_layer(const sim::Body& body, const EntityProfile& value) const {
   return body.alive && value.native_projectile_type != 10 &&
          (value.kind != EntityKind::player || value.status.burrow_until <= world_.elapsed_) &&

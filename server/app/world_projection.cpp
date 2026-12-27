@@ -19,12 +19,16 @@ namespace florr::app {
 PublishEvents::PublishEvents(world::WorldRead world, std::uint64_t cursor) : floor(cursor) {
   for (auto next = world->events_after(floor); next != world->events().end(); ++next) {
     const auto& event = *next;
-    if (event.is<world::event::HealthChange>() || event.is<world::event::DamageHit>() ||
-        event.is<world::event::SpongeHit>() || event.is<world::event::ShieldAbsorb>() ||
-        event.is<world::event::DamageBlocked>()) {
-      feedback.push_back(&event);
-    } else if (event.is<world::event::NpcChat>() || event.is<world::event::LightningArc>() ||
-               event.is<world::event::DamageDodged>()) {
+    const auto impact = [&](const auto& payload) {
+      impacts.push_back({event.sequence, event.entity, world::event::feedback(payload)});
+    };
+    if (const auto* health = event.get<world::event::HealthChange>()) impact(*health);
+    else if (const auto* hit = event.get<world::event::DamageHit>()) impact(*hit);
+    else if (const auto* sponge = event.get<world::event::SpongeHit>()) impact(*sponge);
+    else if (const auto* shield = event.get<world::event::ShieldAbsorb>()) impact(*shield);
+    else if (const auto* blocked = event.get<world::event::DamageBlocked>()) impact(*blocked);
+    else if (event.is<world::event::NpcChat>() || event.is<world::event::LightningArc>() ||
+             event.is<world::event::DamageDodged>()) {
       effects.push_back(&event);
     } else if (event.is<world::event::Pickup>() || event.is<world::event::DropMerged>()) {
       drops.push_back(&event);
@@ -33,6 +37,11 @@ PublishEvents::PublishEvents(world::WorldRead world, std::uint64_t cursor) : flo
   std::sort(drops.begin(), drops.end(), [](const auto* a, const auto* b) {
     return a->entity != b->entity ? a->entity < b->entity : a->sequence < b->sequence;
   });
+}
+
+std::span<const PublishEvents::Impact> PublishEvents::feedback_after(std::uint64_t cursor) const {
+  if (cursor == floor) return impacts;
+  return {std::ranges::upper_bound(impacts, cursor, {}, &Impact::sequence), impacts.end()};
 }
 
 std::span<const world::WorldEvent* const> PublishEvents::after(

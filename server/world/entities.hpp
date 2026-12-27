@@ -113,6 +113,7 @@ struct EntityProfile {
   core::Vec2 previous_position;
   // Retained across ticks so a slower publication still snaps native interpolation.
   std::uint64_t teleport_revision{};
+  std::uint64_t last_flash_tick{};
   core::Vec2 reachable_position;
   double reachable_radius{-1};
   double lifetime{};

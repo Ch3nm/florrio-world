@@ -181,7 +181,7 @@ void WorldInstance::sync_champion_petals() {
     const double radius = behavior.param("radius", 320);
     const auto limit = static_cast<std::size_t>(std::clamp(behavior.param("limit", 25), 0.0, 25.0));
     std::vector<std::pair<double, core::LifeId>> nearby;
-    for (const auto& [account, other] : players_.records()) {
+    for (const auto& [account, other] : players_.present()) {
       if (account == holder->account || other.phase != sim::PlayerPhase::alive) continue;
       const auto* recipient = store_.find(other.body);
       if (!recipient) continue;

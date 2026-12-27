@@ -327,6 +327,7 @@ void fang_and_salt() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     body_contacts();
     petal_contacts();

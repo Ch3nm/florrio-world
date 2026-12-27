@@ -2152,6 +2152,7 @@ void ghost_requires_matching_goggles_for_combat_and_collision() {
 }
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     bean_fixed_damage_and_allied_bonus();
     tomato_damage_grows_after_activation();

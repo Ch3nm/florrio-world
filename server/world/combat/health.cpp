@@ -19,33 +19,10 @@ void WorldInstance::apply_health_changes() {
   if (!entity_query_) {
     targets.emplace(*this);
   }
-  std::vector<DamageEvent> changes;
-  changes.swap(pending_health_);
-  for (auto& change : changes) {
-    if (const auto* segment = profile(change.target); segment && segment->health_owner.valid()) {
-      change.target = segment->health_owner;
-    }
-  }
-  // Ordinary effects keep their established deterministic order. Contact
-  // exchanges follow in discovery order, with each retaliation preceding the
-  // next outgoing hit. Sorting them by victim would apply all ten hits at
-  // full durability and let dead participants keep attacking.
-  const auto contact_begin =
-      std::stable_partition(changes.begin(), changes.end(),
-                            [](const auto& change) { return !change.contact_petal.valid(); });
-  std::stable_sort(changes.begin(), contact_begin, [](const auto& left, const auto& right) {
-    if (left.target != right.target) {
-      return left.target < right.target;
-    }
-    if (left.attacker != right.attacker) {
-      return left.attacker < right.attacker;
-    }
-    return left.amount < right.amount;
-  });
-  HealthPass(*this).resolve(changes);
-  if (!pending_health_.empty()) {
-    apply_health_changes();
-    return;  // The innermost pass already mirrored final head state.
+  std::vector<HealthPass::Recipient> recipients;
+  while (!pending_health_.empty()) {
+    auto changes = std::exchange(pending_health_, {});
+    HealthPass(*this).resolve(changes, recipients);
   }
   for (auto& [id, segment] : profiles_) {
     (void)id;
@@ -58,20 +35,66 @@ void WorldInstance::apply_health_changes() {
   }
 }
 
-void WorldInstance::HealthPass::resolve(std::span<DamageEvent> changes) {
+void WorldInstance::HealthPass::resolve(std::span<DamageEvent> changes,
+                                        std::vector<Recipient>& recipients) {
   collect_connections(changes);
-  for (auto& change : changes) {
-    if (change.contact_petal.valid() && !begin_contact(change)) {
-      continue;
-    }
-    auto* body = world.store_.find(change.target);
-    auto* victim = world.profile(change.target);
-    if (body && body->alive && victim && std::isfinite(change.amount)) {
-      resolve_hit({change, *body, *victim});
+  // A split has one immutable payload and many recipients. Append ordinary
+  // hits to that same buffer; the source index restores enqueue order on ties.
+  bool contacts = false;
+  for (std::size_t i = 0; i < changes.size(); ++i) {
+    auto& change = changes[i];
+    if (change.psionic_shared) continue;
+    if (change.contact_petal.valid()) {
+      contacts = true;
+      if (const auto* part = world.profile(change.target); part && part->health_owner.valid()) {
+        change.target = part->health_owner;
+      }
+    } else {
+      recipients.push_back({change.target, i});
     }
   }
-  for (const auto& followup : followups) {
-    world.apply_damage(followup);
+  for (auto& item : recipients) {
+    if (const auto* part = world.profile(item.target); part && part->health_owner.valid()) {
+      item.target = part->health_owner;
+    }
+  }
+  std::stable_sort(recipients.begin(), recipients.end(), [&](const auto& a, const auto& b) {
+    if (a.target != b.target) return a.target < b.target;
+    const auto& left = changes[a.source];
+    const auto& right = changes[b.source];
+    if (left.attacker != right.attacker) return left.attacker < right.attacker;
+    if (left.amount != right.amount) return left.amount < right.amount;
+    return a.source < b.source;
+  });
+  for (const auto& item : recipients) {
+    auto hit = changes[item.source];
+    hit.target = item.target;
+    apply(hit);
+  }
+  // Contact exchanges stay in discovery order: each retaliation precedes
+  // the next outgoing hit, which may no longer have a living source.
+  if (contacts) {
+    for (auto& change : changes) {
+      if (change.contact_petal.valid() && begin_contact(change)) apply(change);
+    }
+  }
+  // Chains and Fang heals may have queued hits during this pass. They
+  // precede deferred effects even for equal sort keys.
+  auto& pending = world.pending_health_;
+  if (pending.empty()) {
+    pending.swap(followups);
+  } else {
+    for (auto& share : shares) share.source += pending.size();
+    pending.insert(pending.end(), followups.begin(), followups.end());
+  }
+  recipients = std::move(shares);
+}
+
+void WorldInstance::HealthPass::apply(DamageEvent& change) {
+  auto* body = world.store_.find(change.target);
+  auto* victim = world.profile(change.target);
+  if (body && body->alive && victim && std::isfinite(change.amount)) {
+    resolve_hit({change, *body, *victim});
   }
 }
 
@@ -170,12 +193,13 @@ void WorldInstance::HealthPass::resolve_hit(Hit hit) {
     }
   }
   TalentEffects source_talents;
-  if (const auto* owner = world.players_.find_life(change.attacker_life)) {
-    source_talents = world.talent_stats(owner->account);
-  }
-  if (change.kind == DamageKind::poison && change.cause != DamageCause::poison &&
-      change.cause != DamageCause::privet) {
-    amount *= source_talents.poison;
+  const bool scales_poison = change.kind == DamageKind::poison &&
+      change.cause != DamageCause::poison && change.cause != DamageCause::privet;
+  if (scales_poison || change.poison_dps > 0) {
+    if (const auto* owner = world.players_.find_life(change.attacker_life)) {
+      source_talents = world.talent_stats(owner->account);
+    }
+    if (scales_poison) amount *= source_talents.poison;
   }
   if (victim.kind == EntityKind::player) {
     amount = mitigate_player_hit(hit, amount);
@@ -265,6 +289,9 @@ void WorldInstance::HealthPass::heal(Hit hit) {
 }
 
 void WorldInstance::HealthPass::collect_connections(std::span<const DamageEvent> changes) {
+  if (std::ranges::all_of(changes, [](const auto& change) {
+        return change.psionic_shared || change.amount > 0;
+      })) return;
   std::vector<core::LifeId> relic_auras;
   if (std::ranges::any_of(changes, [](const auto& change) {
         return change.amount < 0 && !change.psionic_shared;
@@ -287,17 +314,32 @@ void WorldInstance::HealthPass::collect_connections(std::span<const DamageEvent>
     if (!source_body || !source_profile || source_profile->health <= 0) {
       continue;
     }
-    for (const auto& [account, player] : world.players_.records()) {
+    for (const auto& [account, player] : world.players_.present()) {
       (void)account;
+      if (player.phase != sim::PlayerPhase::alive || psionic_players.contains(player.life)) continue;
       const auto* body = world.store_.find(player.body);
       const auto* candidate = world.profile(player.body);
-      if (player.phase == sim::PlayerPhase::alive && body && candidate && candidate->health > 0 &&
-          interactions.shares_damage(*source_profile, *candidate) &&
-          (body->position - source_body->position).squared_length() <= 2000 * 2000) {
+      if (body && candidate && candidate->health > 0 &&
+          (body->position - source_body->position).squared_length() <= 2000 * 2000 &&
+          interactions.shares_damage(*source_profile, *candidate)) {
         psionic_players.insert(player.life);
       }
     }
+    if (psionic_players.size() == world.players_.present().size()) break;
   }
+  // Wild termites never connect to owned bodies. Keep the smaller owned
+  // group in the same slot order as the spatial query. HP stays live.
+  members.reserve(psionic_players.size() + world.friendly_psionic_mobs_.size());
+  for (const auto life : psionic_players) {
+    if (const auto* player = world.players_.find_life(life)) {
+      const bool ordinary = interactions.allows_team_healing() && !interactions.corrupted(life);
+      members.push_back({player->body, ordinary});
+    }
+  }
+  for (const auto id : world.friendly_psionic_mobs_) {
+    members.push_back({id, false});
+  }
+  std::ranges::sort(members, {}, &Member::id);
 }
 
 bool WorldInstance::HealthPass::connected(const EntityProfile& candidate) const {
@@ -317,37 +359,52 @@ void WorldInstance::HealthPass::split_damage(Hit hit) {
     const double radius = victim.kind == EntityKind::mob
                               ? world.behavior(victim.mob).mechanic("psionicRadius", 2000)
                               : 2000;
-    psionic_neighbors.clear();
-    world.entity_query_->query(core::aabb_around(body.position, radius), psionic_candidates);
-    for (const auto slot : psionic_candidates) {
-      const auto* other = world.store_.find_slot(slot);
-      const auto* candidate = other ? world.profile(other->id) : nullptr;
-      if (!other || other->id == body.id || !other->alive || !candidate || candidate->health <= 0 ||
-          !connected(*candidate) || !interactions.shares_damage(victim, *candidate) ||
-          (other->position - body.position).squared_length() > radius * radius) {
-        continue;
+    const auto first = shares.size();
+    if (victim.owner.valid()) {
+      const bool ordinary = victim.kind == EntityKind::player && interactions.allows_team_healing() &&
+                            !interactions.corrupted(body.life);
+      for (const auto& member : members) {
+        if (member.id == body.id) continue;
+        const auto* other = world.store_.find(member.id);
+        if (!other || !other->alive ||
+            (other->position - body.position).squared_length() > radius * radius) continue;
+        const auto* candidate = world.profile(member.id);
+        if (!candidate || candidate->health <= 0) continue;
+        if (!(ordinary && member.ordinary) && !interactions.shares_damage(victim, *candidate)) {
+          continue;
+        }
+        shares.push_back({member.id, followups.size()});
       }
-      psionic_neighbors.push_back(other->id);
+    } else {
+      world.entity_query_->index().query_if(core::aabb_around(body.position, radius),
+                                             psionic_candidates, [&](std::size_t slot) {
+        const auto* entry = world.profiles_.find_slot(slot);
+        return entry && !entry->second.owner.valid() && entry->second.kind == EntityKind::mob &&
+               is_psionic_mob(entry->second.mob) && entry->second.health > 0;
+      });
+      for (const auto slot : psionic_candidates) {
+        const auto* other = world.store_.find_slot(slot);
+        if (other && other->alive && other->id != body.id &&
+            (other->position - body.position).squared_length() <= radius * radius) {
+          shares.push_back({other->id, followups.size()});
+        }
+      }
     }
-    if (!psionic_neighbors.empty()) {
-      change.amount /= static_cast<double>(psionic_neighbors.size() + 1);
-      for (const auto other : psionic_neighbors) {
-        DamageEvent split;
-        split.target = other;
-        split.attacker = change.attacker;
-        split.owner = change.owner;
-        split.attacker_life = change.attacker_life;
-        split.amount = change.amount;
-        split.kind = change.kind;
-        split.cause = change.cause;
-        split.armor_pierce = change.armor_pierce;
-        split.lifesteal = change.lifesteal;
-        split.interval_seconds = change.interval_seconds;
-        split.interval_start = change.interval_start;
-        split.pvp_body_petal = change.pvp_body_petal;
-        split.psionic_shared = true;
-        followups.push_back(split);
-      }
+    if (shares.size() != first) {
+      change.amount /= static_cast<double>(shares.size() - first + 1);
+      auto& split = followups.emplace_back();
+      split.attacker = change.attacker;
+      split.owner = change.owner;
+      split.attacker_life = change.attacker_life;
+      split.amount = change.amount;
+      split.kind = change.kind;
+      split.cause = change.cause;
+      split.armor_pierce = change.armor_pierce;
+      split.lifesteal = change.lifesteal;
+      split.interval_seconds = change.interval_seconds;
+      split.interval_start = change.interval_start;
+      split.pvp_body_petal = change.pvp_body_petal;
+      split.psionic_shared = true;
       world.record(event::PsionicSplit{-change.amount,
                      {change.attacker, change.owner, change.attacker_life}},
                    body.id, body.life, body.position);

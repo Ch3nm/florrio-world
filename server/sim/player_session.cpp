@@ -21,7 +21,7 @@ core::EntityId PlayerRegistry::spawn_body(PlayerRecord& record, core::Vec2 spawn
   if (!spawn.finite()) {
     throw std::invalid_argument("Player spawn must be finite");
   }
-  life_accounts_.erase(record.life);
+  life_players_.erase(record.life);
   record.life = lives_.next();
   record.body = store_.insert(record.life, spawn);
   record.phase = PlayerPhase::alive;
@@ -29,7 +29,8 @@ core::EntityId PlayerRegistry::spawn_body(PlayerRecord& record, core::Vec2 spawn
   record.orbit_speed_control = 1;
   record.camera_zoom = 1;
   ++record.lifeEpoch;
-  life_accounts_[record.life] = record.account;
+  life_players_[record.life] = &record;
+  present_.try_emplace(record.account, record);
   return record.body;
 }
 
@@ -53,7 +54,7 @@ void PlayerRegistry::bind_controller(PlayerRecord& record, core::ConnectionId co
     if (activated != ActivateStatus::activated) {
       throw std::logic_error("Player control activation failed after a valid spawn");
     }
-    connections_[connection] = record.account;
+    connections_[connection] = &record;
   }
 }
 
@@ -205,7 +206,8 @@ LeaveResult PlayerRegistry::release_player(PlayerRecord& record, LeaveKind kind)
     return {true, false, record.phase, {}};
   }
   store_.erase(record.body);
-  life_accounts_.erase(record.life);
+  life_players_.erase(record.life);
+  present_.erase(record.account);
   record.phase = PlayerPhase::departed;
   record.life = {};
   record.body = {};
@@ -218,11 +220,11 @@ const PlayerRecord* PlayerRegistry::find_account(core::AccountId account) const 
 }
 const PlayerRecord* PlayerRegistry::find_connection(core::ConnectionId connection) const {
   const auto found = connections_.find(connection);
-  return found == connections_.end() ? nullptr : find_account(found->second);
+  return found == connections_.end() ? nullptr : found->second;
 }
 const PlayerRecord* PlayerRegistry::find_life(core::LifeId life) const {
-  const auto found = life_accounts_.find(life);
-  return found == life_accounts_.end() ? nullptr : find_account(found->second);
+  const auto found = life_players_.find(life);
+  return found == life_players_.end() ? nullptr : found->second;
 }
 PlayerRecord* PlayerRegistry::find_account_mut(core::AccountId account) {
   const auto found = records_.find(account);
@@ -230,11 +232,11 @@ PlayerRecord* PlayerRegistry::find_account_mut(core::AccountId account) {
 }
 PlayerRecord* PlayerRegistry::find_connection_mut(core::ConnectionId connection) {
   const auto found = connections_.find(connection);
-  return found == connections_.end() ? nullptr : find_account_mut(found->second);
+  return found == connections_.end() ? nullptr : found->second;
 }
 PlayerRecord* PlayerRegistry::find_life_mut(core::LifeId life) {
-  const auto found = life_accounts_.find(life);
-  return found == life_accounts_.end() ? nullptr : find_account_mut(found->second);
+  const auto found = life_players_.find(life);
+  return found == life_players_.end() ? nullptr : found->second;
 }
 bool PlayerRegistry::relocate(core::LifeId life, core::Vec2 position) {
   auto* record = find_life_mut(life);
@@ -248,7 +250,7 @@ bool PlayerRegistry::relocate(core::LifeId life, core::Vec2 position) {
 }
 std::size_t PlayerRegistry::live_count() const {
   return static_cast<std::size_t>(
-      std::count_if(records_.begin(), records_.end(),
+      std::count_if(present_.begin(), present_.end(),
                     [](const auto& entry) { return entry.second.phase == PlayerPhase::alive; }));
 }
 }  // namespace florr::sim

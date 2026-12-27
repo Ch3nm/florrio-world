@@ -539,6 +539,7 @@ void exceptions_join_workers_and_release_dispatchers(bool overlap = false) {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     for (const double dt : {0.03, 0.06}) {
       identical_simulation_and_external_effects(2, dt);

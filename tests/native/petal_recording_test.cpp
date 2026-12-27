@@ -3159,6 +3159,7 @@ void honey_slot_lifecycle() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   recorded_summon_radii();
   summons_use_selected_catalog();
   egg_summons_hold_slots_until_death();

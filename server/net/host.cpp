@@ -179,6 +179,7 @@ struct Host {
   void configure_instance(florr::world::WorldInstance& instance,
                           const florr::world::CombatRules& combat_rules) {
     instance.set_combat_rules(combat_rules);
+    instance.set_publication_interval(1 + (intervals.publish - 1) / intervals.simulation_step);
     std::random_device entropy;
     std::ostringstream epoch;
     for (int i = 0; i < 4; ++i) {
@@ -427,6 +428,7 @@ struct Host {
                         florr::core::sha256_hex(world.digest()) +
                         "\",\"manualClock\":" + (manual_clock ? "true" : "false") +
                         ",\"eventCursor\":" + std::to_string(world.event_cursor()) +
+                        ",\"feedbackOverflows\":" + std::to_string(world.feedback_overflows()) +
                         ",\"committedPickups\":" + std::to_string(guests.pickup_count()) +
                         ",\"entities\":[";
     bool first = true;
@@ -1079,6 +1081,9 @@ void Connection::stop() {
   host.connections.erase(shared_from_this());
 }
 int main(int argc, char** argv) {
+#ifdef WORLD_DEVELOPMENT
+  florr::world::WorldInstance::enable_event_diagnostics();
+#endif
   try {
     std::string listen_ip = "127.0.0.1";
     unsigned port = 8491;

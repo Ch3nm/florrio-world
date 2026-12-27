@@ -289,6 +289,7 @@ void recorded_flight() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   for (const auto kind : {w::Mob::hornet, w::Mob::wasp, w::Mob::wasp_mecha}) {
     for (const auto rarity : {w::Rarity::super, w::Rarity::eternal, w::Rarity::unique}) {
       spin(kind, rarity, kind == w::Mob::wasp ? .038 : .03);

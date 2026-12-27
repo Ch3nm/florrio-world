@@ -339,6 +339,7 @@ void recorded_wasp_flight() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   approach_and_strafe();
   wasp_windup_and_recoil();
   shooter_lock_hysteresis();

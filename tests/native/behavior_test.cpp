@@ -2724,6 +2724,7 @@ void pursuit_arrival_and_wall_reversal() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     catalog_coverage();
     staggered_mob_updates();

@@ -52,7 +52,7 @@ bool WorldInstance::spend_mana(const PetalSlot& slot, double cost, ManaUse cause
 }
 
 void WorldInstance::update_mana(double dt) {
-  for (const auto& [account, player] : players_.records()) {
+  for (const auto& [account, player] : players_.present()) {
     (void)account;
     if (player.phase != sim::PlayerPhase::alive) {
       continue;

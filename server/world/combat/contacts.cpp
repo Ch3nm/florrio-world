@@ -61,11 +61,12 @@ void WorldInstance::resolve_contacts(double dt, const TickTasks& tasks) {
                            std::max(previous.x, first->position.x) + envelope,
                            std::max(previous.y, first->position.y) + envelope};
     const auto start = pool.size();
-    snapshot_grid_.for_each(broad, [&](std::uint32_t slot) {
+    const bool player_side = interactions.attacks_player_side(source.role, *first_profile);
+    const auto consider = [&](std::uint32_t slot) {
       const auto* second = store_.find_slot(slot);
       if (!second || !second->alive || second == first) return;
       const auto* target = profile(second->id);
-      if (!target) return;
+      if (!target || (!player_side && target->kind == EntityKind::player)) return;
       // Summons can request a squad callback before the geometry test. Keep
       // that order even for a near miss. All other sweeps are read-only.
       if (source.deferred_sweep() ||
@@ -73,7 +74,9 @@ void WorldInstance::resolve_contacts(double dt, const TickTasks& tasks) {
                         second->position, first_profile->radius + target->radius)) {
         pool.push_back(slot);
       }
-    });
+    };
+    snapshot_grid_.for_each(broad, consider);
+    if (player_side) friendly_effect_grid_.for_each(broad, consider);
     auto candidates = std::span(pool).subspan(start);
     std::sort(candidates.begin(), candidates.end());
     if (first_profile->kind == EntityKind::projectile) {

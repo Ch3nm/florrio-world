@@ -30,6 +30,7 @@ WorldRouter::TermiteMound* WorldRouter::open_termite_mound(
     return nullptr;
   }
   failed_mound_opens_.erase(entrance);
+  instance->enable_mound_contributions();
   const auto route = "mound-" + std::to_string(source.id().value()) + "-" +
                      std::to_string(entrance.slot) + "-" + std::to_string(entrance.generation);
   auto* interior = instance.get();
@@ -57,7 +58,7 @@ void WorldRouter::update_termite_mounds() {
   std::vector<Entry> entries;
   for (const auto& [route, instance] : worlds_) {
     (void)route;
-    if (instance->players().records().empty() || instance->termite_mound_ids().empty()) continue;
+    if (instance->players().present().empty() || instance->termite_mound_ids().empty()) continue;
     std::vector<world::WorldEntityView> entrances;
     // Preserve slot order for overlapping entrances without rescanning the
     // entire population on the router thread after the simulation barrier.
@@ -68,7 +69,7 @@ void WorldRouter::update_termite_mounds() {
       }
     }
     if (entrances.empty()) continue;
-    for (const auto& [account, player] : instance->players().records()) {
+    for (const auto& [account, player] : instance->players().present()) {
       if (world_for(account) != instance || player.phase != sim::PlayerPhase::alive ||
           !player.controller.valid() || active_transfers_.contains(account)) {
         continue;
@@ -102,19 +103,14 @@ void WorldRouter::update_termite_mounds() {
   for (auto& [id, mound] : termite_mounds_) {
     (void)id;
     if (mound.finished || mound.deadline == 0) continue;
-    for (const auto& [account, player] : mound.interior->players().records()) {
+    for (const auto& [account, player] : mound.interior->players().present()) {
       if (world_for(account) == mound.interior && player.life.valid()) {
         mound.participants[player.life] = account;
       }
     }
-    for (auto event = mound.interior->events_after(mound.event_cursor);
-         event != mound.interior->events().end(); ++event) {
-      if (const auto* contribution = event->get<world::event::RewardContribution>();
-          contribution && contribution->contributor.valid()) {
-        mound.contributions[contribution->contributor] += contribution->damage;
-      }
+    for (const auto& credit : mound.interior->take_mound_contributions()) {
+      mound.contributions[credit.contributor] += credit.damage;
     }
-    mound.event_cursor = mound.interior->event_cursor();
     mound.interior->credit_diggers(mound.contributions);
     if (!mound.closed) {
       // Only wild termites count toward clearing; allied summons (e.g. Ant Egg
@@ -131,7 +127,7 @@ void WorldRouter::update_termite_mounds() {
       core::LifeId life;
     };
     std::vector<ReturnCandidate> return_candidates;
-    for (const auto& [account, player] : mound.interior->players().records()) {
+    for (const auto& [account, player] : mound.interior->players().present()) {
       if (world_for(account) != mound.interior) continue;
       if (!player.controller.valid()) {
         disconnected_inside.push_back(account);
@@ -168,7 +164,7 @@ void WorldRouter::update_termite_mounds() {
     }
     // Return first so the normal reward pipeline sees the recipients' new lives.
     bool living_inside{}, waiting{};
-    for (const auto& [account, player] : mound.interior->players().records()) {
+    for (const auto& [account, player] : mound.interior->players().present()) {
       if (world_for(account) != mound.interior) continue;
       waiting = true;
       living_inside = living_inside || player.phase == sim::PlayerPhase::alive;

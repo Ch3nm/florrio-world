@@ -814,6 +814,7 @@ void rotation_control_lifecycle() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     swept_collision();
     safe_spawn_fallback();

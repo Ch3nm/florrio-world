@@ -410,6 +410,7 @@ void illumination_gates_new_aggro_and_loot() {
 }
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     mummy_catalog_undead_lifecycle();
     crown_summons_start_undead();

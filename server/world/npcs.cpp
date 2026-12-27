@@ -209,7 +209,7 @@ void WorldInstance::update_npc_chat(core::EntityId entity) {
   }
   // LOCAL-CHOICE: the wiki records the lines, not their timing or audible range.
   value->npc_next_chat = elapsed_ + 30 + rng_.unit(core::RngStream::effects) * 30;
-  const bool listener = std::ranges::any_of(players_.records(), [&](const auto& entry) {
+  const bool listener = std::ranges::any_of(players_.present(), [&](const auto& entry) {
     const auto& player = entry.second;
     const auto* listener_body = store_.find(player.body);
     return player.controller.valid() && player.phase == sim::PlayerPhase::alive &&

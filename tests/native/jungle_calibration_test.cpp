@@ -363,6 +363,7 @@ void sandstorm_owner_input_and_wander() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   psionic_wild_damage_and_team_boundary();
   relic_players_share_with_friendly_termite();
   relic_pvp_squads_and_eternal_aura();

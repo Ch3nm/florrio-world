@@ -61,6 +61,31 @@ struct DamageBlocked {
   DamageKind kind{DamageKind::physical};
   double hit_damage{};
 };
+
+// Shared by simulation admission and the publisher. A zero-HP delta can still
+// carry a number or flash (e.g. a fully shielded hit).
+struct Feedback {
+  Hit hit;
+  double delta{};
+  bool sponge{};
+  [[nodiscard]] bool damage() const { return hit.damage > 0 || delta < 0; }
+  [[nodiscard]] bool flash() const {
+    return damage() && hit.kind != DamageKind::poison &&
+           hit.cause != DamageCause::sponge_repayment;
+  }
+  [[nodiscard]] bool instant_heal() const {
+    return delta > 0 && (hit.cause == DamageCause::petal_heal ||
+                         hit.cause == DamageCause::fang_heal ||
+                         hit.cause == DamageCause::lifesteal);
+  }
+};
+inline Feedback feedback(const HealthChange& e) { return {e.hit, e.delta}; }
+inline Feedback feedback(const DamageHit& e) { return {e.hit}; }
+inline Feedback feedback(const SpongeHit& e) { return {e.hit, 0, true}; }
+inline Feedback feedback(const ShieldAbsorb& e) { return {e.hit}; }
+inline Feedback feedback(const DamageBlocked& e) {
+  return {{e.source, DamageCause::unspecified, e.kind, e.hit_damage}};
+}
 struct DamageDodged {
   static constexpr std::string_view name = "damage-dodged";
   Source source;

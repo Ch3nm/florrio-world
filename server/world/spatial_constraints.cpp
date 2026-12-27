@@ -209,6 +209,7 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
     EntityProfile* profile;
     core::Vec2 velocity;
     InteractionRules::Collider collider;
+    bool accepts_friendly_effects;
     bool spatial_dirty{};
   };
   struct Preparation {
@@ -228,7 +229,8 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
     if (!body || !body->alive) return;
     if (const auto collider = interactions.collider(*body, value)) {
       if (block.bodies.empty()) block.bodies.reserve(std::min<std::size_t>(512, store_.size()));
-      block.bodies.push_back({body, &value, {}, *collider});
+      block.bodies.push_back({body, &value, {}, *collider,
+                              interactions.collides_with_friendly_effects(*collider)});
     }
     if (!InteractionRules::solid(value) || value.projectile_attached) return;
     // The map is immutable. Stationary bodies with unchanged clearance do not
@@ -300,12 +302,17 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
         : value.kind == EntityKind::petal && !value.web_flight ? value.orbit_velocity * 1000
                                                                : value.velocity;
     const auto area = core::aabb_around(entry.body->position, value.radius);
-    snapshot_grid_.for_each(area, [&](std::uint32_t slot) {
+    const bool effect = InteractionRules::friendly_effect(value);
+    const auto consider = [&](std::uint32_t slot) {
       const auto second = body_by_slot[slot];
-      if (second > first + 1) {
+      if (second > first + 1 && (!effect || bodies[second - 1]->accepts_friendly_effects)) {
         pool.push_back(second - 1);
       }
-    });
+    };
+    snapshot_grid_.for_each(area, consider);
+    if (entry.accepts_friendly_effects) {
+      friendly_effect_grid_.for_each(area, consider);
+    }
     std::sort(pool.begin() + static_cast<std::ptrdiff_t>(start), pool.end());
   });
   const auto push = [&](ContactBody& entry, core::Vec2 displacement) {
@@ -474,14 +481,12 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
 }
 
 bool WorldInstance::has_unique_corruption(core::LifeId life) const {
-  if (!life.valid() || petals_disabled(life, Petal::corruption)) {
-    return false;
-  }
+  if (!life.valid()) return false;
   for (const auto index : petal_indices(life)) {
     const auto& slot = petal_slots_[index];
     if (slot.owner_life == life && slot.kind == Petal::corruption &&
         slot.rarity == Rarity::unique) {
-      return true;
+      return !petals_disabled(life, Petal::corruption);
     }
   }
   return false;
@@ -508,9 +513,10 @@ void WorldInstance::refresh_relic_auras() {
         source_profile->health <= 0) {
       continue;
     }
-    for (const auto& [account, player] : players_.records()) {
+    for (const auto& [account, player] : players_.present()) {
       (void)account;
-      if (player.phase != sim::PlayerPhase::alive || player.life == aura_life) {
+      if (player.phase != sim::PlayerPhase::alive || player.life == aura_life ||
+          relic_aura_lives_.contains(player.life)) {
         continue;
       }
       const auto* body = store_.find(player.body);
@@ -518,8 +524,8 @@ void WorldInstance::refresh_relic_auras() {
       if (!body || !candidate || candidate->health <= 0) {
         continue;
       }
-      if (interactions.shares_damage(*source_profile, *candidate) &&
-          (body->position - source_body->position).squared_length() <= 2000 * 2000) {
+      if ((body->position - source_body->position).squared_length() <= 2000 * 2000 &&
+          interactions.shares_damage(*source_profile, *candidate)) {
         relic_aura_lives_.insert(player.life);
       }
     }
@@ -547,7 +553,7 @@ void WorldInstance::apply_unique_corruption_aura() {
         source_profile->health <= 0) {
       continue;
     }
-    for (const auto& [account, other] : players_.records()) {
+    for (const auto& [account, other] : players_.present()) {
       (void)account;
       if (other.phase != sim::PlayerPhase::alive || other.life == source_life) {
         continue;

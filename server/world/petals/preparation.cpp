@@ -89,8 +89,8 @@ void WorldInstance::prepare_petals(PetalPass& pass, double dt, const TickTasks& 
   std::map<core::LifeId, double> orbit_speeds;
   std::map<core::LifeId, double> cog_advances;
   std::vector<core::LifeId> lives;
-  lives.reserve(players_.records().size());
-  for (const auto& [account, player] : players_.records()) {
+  lives.reserve(players_.present().size());
+  for (const auto& [account, player] : players_.present()) {
     (void)account;
     if (player.phase == sim::PlayerPhase::alive) {
       lives.push_back(player.life);

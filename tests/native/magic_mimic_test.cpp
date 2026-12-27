@@ -1018,6 +1018,7 @@ void mana_transfer_and_wire() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     spawn_cost_and_recharge();
     blueberries_and_missile();

@@ -2,6 +2,7 @@
 #include "sim/authority.hpp"
 #include "sim/entity_store.hpp"
 #include "sim/entity_table.hpp"
+#include "sim/player_session.hpp"
 #include "sim/replay.hpp"
 #include "sim/state_digest.hpp"
 #include "world/instances.hpp"
@@ -162,6 +163,41 @@ void life_authority() {
           "zero input bound refused");
 }
 
+void present_players() {
+  const core::WorldInstanceId id(1);
+  sim::EntityStore store(id);
+  sim::LifeAuthority authority(store, 100);
+  core::IdSequence<core::LifeTag> lives(1);
+  sim::PlayerRegistry players(store, authority, id, lives);
+  const core::AccountId a(1), b(2);
+  const core::ConnectionId first(1), second(2), rebound(3);
+  const auto original = players.join(b, second, {});
+  for (unsigned i = 10; i < 1010; ++i) {
+    const core::ConnectionId connection(i);
+    check(players.join(core::AccountId(i), connection, {}).ok &&
+              players.leave(connection, sim::LeaveKind::transfer).ok,
+          "transfer releases historical life");
+  }
+  const auto other = players.join(a, first, {});
+  std::vector<core::LifeId> ordered;
+  players.for_each_present([&](const auto& player) { ordered.push_back(player.life); });
+  check(ordered == std::vector{original.life, other.life} && players.present().size() == 2 &&
+            players.present().begin()->first == a && players.records().size() == 1002,
+        "present indexes retain life and account order without departed accounts");
+  check(players.kill(original.life).ok && players.leave(second, sim::LeaveKind::disconnected).ok &&
+            players.present().at(b).phase == sim::PlayerPhase::dead &&
+            players.live_count() == 1 && players.join(b, rebound, {}).rebound,
+        "disconnected corpse stays present and can rebind");
+  const auto respawn = players.respawn(rebound, original.life, {});
+  check(respawn.ok && !players.find_life(original.life) && players.live_count() == 2 &&
+            players.find_life(respawn.life) == &players.present().at(b) &&
+            !players.find_connection(second), "respawn replaces only the life index");
+  check(players.expire(b).ok && !players.present().contains(b) && !players.find_life(respawn.life) &&
+            players.join(b, second, {}).ok && players.present().size() == 2 &&
+            players.find_connection(second) == players.find_account(b),
+        "expiry and re-entry do not duplicate or lose the record");
+}
+
 void instance_identity() {
   florr::world::InstanceRegistry registry;
   const auto garden = registry.create(core::MapId(1));
@@ -241,6 +277,7 @@ int main() {
   try {
     entity_generations();
     life_authority();
+    present_players();
     instance_identity();
     replay_fixture();
   } catch (const std::exception& error) {

@@ -87,6 +87,8 @@ class PlayerRegistry {
  public:
   PlayerRegistry(EntityStore& store, LifeAuthority& authority, core::WorldInstanceId world,
                  core::IdSequence<core::LifeTag>& lives);
+  PlayerRegistry(const PlayerRegistry&) = delete;
+  PlayerRegistry& operator=(const PlayerRegistry&) = delete;
 
   [[nodiscard]] JoinResult join(core::AccountId account, core::ConnectionId connection,
                                 core::Vec2 spawn);
@@ -114,11 +116,13 @@ class PlayerRegistry {
   [[nodiscard]] const PlayerRecord* find_connection(core::ConnectionId connection) const;
   [[nodiscard]] const PlayerRecord* find_life(core::LifeId life) const;
   [[nodiscard]] const std::map<core::AccountId, PlayerRecord>& records() const { return records_; }
-  // Includes dead and disconnected players until their life is released.
+  // Account order is significant for tie breaks and pickup searches. Both
+  // indexes include dead and disconnected players until their life is released.
+  [[nodiscard]] const auto& present() const { return present_; }
   template <typename Visitor>
   void for_each_present(Visitor&& visit) const {
-    for (const auto& [life, account] : life_accounts_) {
-      visit(records_.at(account));
+    for (const auto& [life, player] : life_players_) {
+      visit(std::as_const(*player));
     }
   }
   [[nodiscard]] std::size_t live_count() const;
@@ -137,8 +141,10 @@ class PlayerRegistry {
   LifeAuthority& authority_;
   core::IdSequence<core::LifeTag>& lives_;
   std::map<core::AccountId, PlayerRecord> records_;
-  std::map<core::ConnectionId, core::AccountId> connections_;
-  std::map<core::LifeId, core::AccountId> life_accounts_;
+  // records_ owns stable nodes, including accounts that have since left.
+  std::map<core::AccountId, const PlayerRecord&> present_;
+  std::map<core::ConnectionId, PlayerRecord*> connections_;
+  std::map<core::LifeId, PlayerRecord*> life_players_;
 };
 
 }  // namespace florr::sim

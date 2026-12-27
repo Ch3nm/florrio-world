@@ -60,7 +60,7 @@ void WorldInstance::set_reentry_point(core::AccountId account, std::optional<cor
 }
 
 void WorldInstance::update_checkpoints() {
-  for (const auto& [account, player] : players_.records()) {
+  for (const auto& [account, player] : players_.present()) {
     const auto* body = store_.find(player.body);
     if (player.phase != sim::PlayerPhase::alive || !body || !body->alive) {
       continue;

@@ -158,10 +158,9 @@ void WorldInstance::apply_join(const JoinQueueEntry& entry) {
     recharge_petals(result.life);
   }
   const auto* body = store_.find(result.body);
-  record(previous_life == result.life
-         ? WorldEventPayload{event::Reattach{}}
-         : WorldEventPayload{event::Join{}},
-         result.body, result.life, body ? body->position : map_->spawn_point());
+  const auto position = body ? body->position : map_->spawn_point();
+  if (previous_life == result.life) record(event::Reattach{}, result.body, result.life, position);
+  else record(event::Join{}, result.body, result.life, position);
 }
 
 void WorldInstance::remove_owned_entities(core::LifeId life) {
@@ -396,8 +395,10 @@ void WorldInstance::apply_death(core::LifeId life) {
   const auto cause = detail.cause == DamageCause::unspecified
                          ? Cause{event::Death::OtherCause::development_kill}
                          : Cause{detail.cause};
+  const auto position = body ? body->position : map_->spawn_point();
+  if (rift_deaths_) rift_deaths_->push_back({life, detail.owner, position});
   record(event::Death{cause, {detail.attacker, detail.owner, detail.attacker_life}},
-         result.body, life, body ? body->position : map_->spawn_point());
+         result.body, life, position);
   remove_owned_entities(life);
   resize_loadout(player->account, slots, talent_stats(player->account).slots);
 }
@@ -588,10 +589,11 @@ bool WorldInstance::apply_input(const InputQueueEntry& entry, double dt, bool co
   const auto* body = player ? store_.find(player->body) : nullptr;
   if (body) {
     if (body->position != previous_position) refresh_entity_query(body->id);
-    record(status == sim::InputApplyStatus::applied
-           ? WorldEventPayload{event::Move{entry.input.distance}}
-           : WorldEventPayload{event::Stop{entry.input.distance}},
-           body->id, entry.life, body->position);
+    if (status == sim::InputApplyStatus::applied) {
+      record(event::Move{entry.input.distance}, body->id, entry.life, body->position);
+    } else {
+      record(event::Stop{entry.input.distance}, body->id, entry.life, body->position);
+    }
   }
   return true;
 }

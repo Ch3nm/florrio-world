@@ -1350,6 +1350,7 @@ void bandage_slot_lock() {
 }
 }
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     all_original_maps_load();
     original_npc_spawners_and_authority();

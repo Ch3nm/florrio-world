@@ -1132,6 +1132,7 @@ void pursuit_determinism_and_event_bounds() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     catalog_enum_rarity_lifecycle();
     collision_death_recharge_and_pickup();

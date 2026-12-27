@@ -57,7 +57,11 @@ struct Fixture {
   const florr::sim::Body& body(Id id) const { return *world.bodies().find(id); }
   bool hits(Id a, Id b) {
     const auto role = rules.contact_source(body(a), profile(a));
-    return rules.damage_contact(role, body(a), profile(a), body(b), profile(b)).has_value();
+    const bool accepted = rules.damage_contact(role, body(a), profile(a), body(b), profile(b)).has_value();
+    if (accepted && (Rules::friendly_effect(profile(b)) || profile(b).kind == Kind::player)) {
+      check(rules.attacks_player_side(role, profile(a)), "broad phase rejected a legal hit");
+    }
+    return accepted;
   }
   void pair(Id a, Id b, Response expected, int exchanges) {
     const auto left = rules.collider(body(a), profile(a));
@@ -66,6 +70,11 @@ struct Fixture {
       check(rules.collision(*left, *right) == expected &&
                 rules.collision(*right, *left) == expected,
             "unexpected or asymmetric physical response");
+      if (expected != Response::ignore) {
+        check((!Rules::friendly_effect(profile(a)) || rules.collides_with_friendly_effects(*right)) &&
+                  (!Rules::friendly_effect(profile(b)) || rules.collides_with_friendly_effects(*left)),
+              "broad phase rejected a physical response");
+      }
     } else {
       check(expected == Response::ignore, "missing physical collider");
     }
@@ -139,6 +148,32 @@ void contact_channels() {
   f.profile(wild).mob = w::Mob::assembler;
   check(!f.rules.summon_target(f.profile(summon), f.profile(wild)) && !f.hits(summon, wild),
         "AI and contact must both exclude the Assembler");
+}
+
+void friendly_effect_layer() {
+  Fixture f("garden");
+  f.world.enqueue_join(alice, core::ConnectionId(1));
+  f.world.enqueue_join(bob, core::ConnectionId(2));
+  f.world.step(.03);
+  const auto a = f.world.players().find_account(alice)->body;
+  const auto b = f.world.players().find_account(bob)->body;
+  const auto petal = f.add(Kind::petal, alice);
+  const auto other = f.add(Kind::petal, bob);
+  const auto shot = f.add(Kind::projectile);
+  f.profile(shot).hostile = true;
+  check(Rules::friendly_effect(f.profile(petal)) && !Rules::friendly_effect(f.profile(shot)) &&
+            !f.rules.attacks_player_side(Rules::Source::petal, f.profile(petal)),
+        "PvE petals must skip the friendly layer");
+  f.pair(petal, other, Response::ignore, 0);
+  f.pair(b, petal, Response::ignore, 0);
+  f.pair(shot, petal, Response::impulse, 2);
+  f.profile(a).status.corrupted_until = f.profile(b).status.corrupted_until = 5;
+  f.pair(petal, other, Response::ignore, 1);
+  f.pair(b, petal, Response::impulse, 1);
+  for (auto kind : {w::Petal::wax, w::Petal::moon}) {
+    f.profile(petal).petal = kind;
+    check(!Rules::friendly_effect(f.profile(petal)), "solid petal left the body grid");
+  }
 }
 
 void moon_allied_collisions() {
@@ -215,6 +250,7 @@ int main() {
   try {
     owner_relations();
     contact_channels();
+    friendly_effect_layer();
     moon_allied_collisions();
     targeting();
   } catch (const std::exception& error) {

@@ -11,7 +11,11 @@ namespace florr::world {
 // owns its own scratch buffers, retaliation state and interval budgets.
 struct WorldInstance::HealthPass {
   explicit HealthPass(WorldInstance& instance) : world(instance), interactions(instance) {}
-  void resolve(std::span<DamageEvent> changes);
+  struct Recipient {
+    core::EntityId target;
+    std::size_t source;
+  };
+  void resolve(std::span<DamageEvent> changes, std::vector<Recipient>& recipients);
 
  private:
   struct Hit {
@@ -23,6 +27,7 @@ struct WorldInstance::HealthPass {
   void collect_connections(std::span<const DamageEvent> changes);
   bool connected(const EntityProfile& candidate) const;
   void split_damage(Hit hit);
+  void apply(DamageEvent& change);
   bool begin_contact(DamageEvent& change);
   void resolve_hit(Hit hit);
   void heal(Hit hit);
@@ -43,9 +48,14 @@ struct WorldInstance::HealthPass {
   bool contact_exchange_active{};
   double contact_retaliation_scale{};
   std::vector<DamageEvent> followups;
+  std::vector<Recipient> shares;
   std::set<core::LifeId> psionic_players;
+  struct Member {
+    core::EntityId id;
+    bool ordinary;
+  };
+  std::vector<Member> members;
   std::vector<std::size_t> psionic_candidates;
-  std::vector<core::EntityId> psionic_neighbors;
   std::vector<const PetalSlot*> absorbers;
   // Different poison sources in the same interval share each Lotus copy's finite DPS budget.
   std::map<std::tuple<core::EntityId, std::size_t, unsigned, double>, double> lotus_budgets;

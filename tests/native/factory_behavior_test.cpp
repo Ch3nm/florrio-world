@@ -566,6 +566,7 @@ void assembler_remains_an_invulnerable_object() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     flower_native_cogs_and_contacts();
     flower_excludes_mecha_targets();

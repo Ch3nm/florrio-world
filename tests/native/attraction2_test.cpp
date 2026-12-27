@@ -181,6 +181,7 @@ void sequential_contacts() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   recorded_motion("petal-attraction2-orbit.json", false);
   recorded_motion("petal-attraction2-attraction.json", true);
   sequential_contacts();

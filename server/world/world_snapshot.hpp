@@ -108,7 +108,7 @@ class WorldRead {
     return frozen_ ? frozen_->cursor_ : live_->event_cursor();
   }
   [[nodiscard]] const std::deque<WorldEvent>& events() const {
-    return frozen_ ? frozen_->events_ : live_->events();
+    return frozen_ ? frozen_->events_ : live_->published_events();
   }
   [[nodiscard]] std::deque<WorldEvent>::const_iterator events_after(std::uint64_t cursor) const;
   [[nodiscard]] std::optional<WorldEntityView> view(core::EntityId id) const;

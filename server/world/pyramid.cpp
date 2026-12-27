@@ -248,6 +248,7 @@ void WorldInstance::reset_pyramid() {
   entity_query_radii_.clear();
   entity_query_maximum_radius_dirty_ = false;
   snapshot_grid_ = core::SnapshotGrid(map_->bounds());
+  friendly_effect_grid_ = core::SnapshotGrid(map_->bounds());
   interest_grid_.reset();
   pyramid_light_index_.reset();
   pyramid_light_dirty_ = true;
@@ -257,7 +258,7 @@ void WorldInstance::reset_pyramid() {
   checkpoints_.clear();
   input_queue_.clear();
   rescue_queue_.clear();
-  for (const auto& [account, player] : players_.records()) {
+  for (const auto& [account, player] : players_.present()) {
     (void)account;
     auto* body = store_.find(player.body);
     if (!body) {

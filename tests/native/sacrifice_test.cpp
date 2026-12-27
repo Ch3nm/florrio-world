@@ -177,6 +177,7 @@ void narrow_corridor_sacrifice() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     desert_local_pools();
     fallback_pool();

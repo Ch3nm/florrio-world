@@ -158,6 +158,12 @@ struct MarkRequest {
   double confinement_seconds{};
 };
 
+struct RiftDeath {
+  core::LifeId life;
+  core::AccountId killer;
+  core::Vec2 position;
+};
+
 // One authoritative world. Network callbacks enqueue work; step() applies the
 // documented provisional phases. The pickup callback commits durable state
 // synchronously before a drop is removed or a pickup event becomes visible.
@@ -195,8 +201,27 @@ class WorldInstance {
   [[nodiscard]] sim::PlayerRegistry& players() { return players_; }
   [[nodiscard]] const sim::LifeAuthority& authority() const { return authority_; }
   [[nodiscard]] sim::LifeAuthority& authority() { return authority_; }
-  [[nodiscard]] const std::deque<WorldEvent>& events() const { return events_; }
+  // Development hosts and trace-based tests opt in before constructing worlds.
+  static void enable_event_diagnostics();
+  [[nodiscard]] const std::deque<WorldEvent>& events() const {
+    return trace_ ? *trace_ : events_;
+  }
+  [[nodiscard]] const std::deque<WorldEvent>& published_events() const { return events_; }
+  void set_publication_interval(std::uint64_t ticks) {
+    publication_ticks_ = std::max<std::uint64_t>(ticks, 1);
+  }
+  [[nodiscard]] std::uint64_t feedback_overflows() const { return feedback_overflows_; }
   // Drained by the session owner after parallel simulation has joined.
+  void enable_rift_deaths() {
+    if (!rift_deaths_) rift_deaths_.emplace();
+  }
+  [[nodiscard]] std::vector<RiftDeath> take_rift_deaths() {
+    return rift_deaths_ ? std::exchange(*rift_deaths_, {}) : std::vector<RiftDeath>{};
+  }
+  void enable_mound_contributions() { mound_contributions_.emplace(); }
+  [[nodiscard]] std::vector<event::RewardContribution> take_mound_contributions() {
+    return std::exchange(mound_contributions_.value(), {});
+  }
   [[nodiscard]] std::vector<ChatEvent> take_chat_events() {
     return std::exchange(chat_events_, {});
   }
@@ -706,8 +731,25 @@ class WorldInstance {
   std::optional<core::Vec2> safe_near(core::Vec2 center, double radius,
                                       const MapShape* region = nullptr,
                                       core::EntityId ignore = {}) const;
-  void record(WorldEventPayload payload, core::EntityId entity, core::LifeId life,
-              core::Vec2 position);
+  bool admit_feedback(core::EntityId entity, const event::Feedback& feedback);
+  void append_event(WorldEventPayload payload, core::EntityId entity, core::LifeId life,
+                    core::Vec2 position, bool publish);
+  template <class Payload>
+  void record(Payload payload, core::EntityId entity, core::LifeId life, core::Vec2 position) {
+    bool publish = false;
+    if constexpr (requires { event::feedback(payload); }) {
+      publish = admit_feedback(entity, event::feedback(payload));
+    } else if constexpr (std::is_same_v<Payload, event::DamageDodged>) {
+      const auto* value = profile(entity);
+      publish = value && (value->kind == EntityKind::player || value->kind == EntityKind::mob);
+    } else if constexpr (std::is_same_v<Payload, event::NpcChat> ||
+                         std::is_same_v<Payload, event::LightningArc> ||
+                         std::is_same_v<Payload, event::Pickup> ||
+                         std::is_same_v<Payload, event::DropMerged>) {
+      publish = true;
+    }
+    if (publish || trace_) append_event(std::move(payload), entity, life, position, publish);
+  }
 
   core::WorldInstanceId id_;
   std::shared_ptr<const GardenMap> map_;
@@ -803,6 +845,10 @@ class WorldInstance {
   std::deque<core::AccountId> expire_queue_;
   std::vector<DroppedItem> drops_;
   std::deque<WorldEvent> events_;
+  std::optional<std::deque<WorldEvent>> trace_;
+  std::uint64_t publication_ticks_{1}, feedback_overflows_{};
+  std::optional<std::vector<RiftDeath>> rift_deaths_;
+  std::optional<std::vector<event::RewardContribution>> mound_contributions_;
   std::vector<ChatEvent> chat_events_;
   std::vector<DamageEvent> pending_health_;
   std::map<core::EntityId, std::map<core::AccountId, double>> contributions_;
@@ -853,6 +899,8 @@ class WorldInstance {
   bool entity_query_maximum_radius_dirty_{};
   bool entity_query_index_ready_{};
   core::SnapshotGrid snapshot_grid_;
+  core::SnapshotGrid friendly_effect_grid_;
+  std::vector<core::EntityId> friendly_psionic_mobs_;
   // Post-step AOI is read-only until the next mutation. Store each center once,
   // including off-map bodies clamped into the outer cells.
   struct InterestGrid {

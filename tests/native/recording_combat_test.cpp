@@ -1456,6 +1456,7 @@ void claw_extra_damage_per_exchange() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   petal_health_scaled_contacts();
   fly_contact_payloads_and_damage_channels();
   claw_extra_damage_per_exchange();

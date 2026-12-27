@@ -5249,6 +5249,7 @@ void ankh_teleport_camera_sync(const std::filesystem::path& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  florr::world::WorldInstance::enable_event_diagnostics();
   frozen_publication = argc == 2 && std::string_view(argv[1]) == "--frozen";
   try {
     TemporaryDirectory temporary;

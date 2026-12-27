@@ -250,10 +250,7 @@ double WorldInstance::HealthPass::mitigate_player_hit(Hit hit, double amount) {
   // Cotton/Rubber receive the periodic repayments later in the pipeline.
   for (const auto i : equipped) {
     const auto& slot = world.petal_slots_[i];
-    if (!world.petal_enabled(slot)) {
-      continue;
-    }
-    if (slot.kind != Petal::sponge) {
+    if (slot.kind != Petal::sponge || !world.petal_enabled(slot)) {
       continue;
     }
     auto* petal_body = world.store_.find(slot.entity);
@@ -367,10 +364,9 @@ double WorldInstance::HealthPass::absorb_with_petals(Hit hit, double amount) {
   absorbers.clear();
   for (const auto i : world.petal_indices(body.life)) {
     const auto& slot = world.petal_slots_[i];
-    if (world.petal_enabled(slot) &&
-        (slot.kind == Petal::cotton || slot.kind == Petal::magic_cotton ||
+    if ((slot.kind == Petal::cotton || slot.kind == Petal::magic_cotton ||
          (slot.kind == Petal::rubber && change.kind == DamageKind::lightning) ||
-         slot.kind == Petal::lotus)) {
+         slot.kind == Petal::lotus) && world.petal_enabled(slot)) {
       absorbers.push_back(&slot);
     }
   }

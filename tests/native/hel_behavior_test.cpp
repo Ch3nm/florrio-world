@@ -753,6 +753,7 @@ void hel_daily_eternal_sacrifice_spawn_and_announcement() {
 }
 }  // namespace
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   player_domino_damage_matches_face_for_every_rarity();
   beetle_warning_and_fixed_destination();
   wasp_physical_five_shot_fan();

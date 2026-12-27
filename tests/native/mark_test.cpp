@@ -268,6 +268,7 @@ void hel_random_entry_and_respawn() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     countdown_and_transfer();
     cancellation_and_rift();

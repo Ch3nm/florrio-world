@@ -352,7 +352,9 @@ void WorldInstance::settle_deaths(const TickTasks& tasks) {
     std::vector<std::pair<core::AccountId, double>> ranked;
     const auto& contributions = contributions_[id];
     for (const auto& [account, contribution] : contributions) {
-      record(event::RewardContribution{account, contribution}, id, life, position);
+      const event::RewardContribution credit{account, contribution};
+      if (mound_contributions_ && account.valid()) mound_contributions_->push_back(credit);
+      record(credit, id, life, position);
       if (contribution > 0 && contribution + 1e-9 >= minimum_damage) {
         ranked.emplace_back(account, contribution);
       }

@@ -98,6 +98,8 @@ class InteractionRules {
     bool gambler_petal;
   };
   [[nodiscard]] static bool in_contact_index(const EntityProfile& value, bool bodies_only);
+  [[nodiscard]] static bool friendly_effect(const EntityProfile& value);
+  [[nodiscard]] bool attacks_player_side(Source role, const EntityProfile& source) const;
   [[nodiscard]] Source contact_source(const sim::Body& body, const EntityProfile& value) const;
   [[nodiscard]] std::optional<Contact> damage_contact(Source role, const sim::Body& body,
                                                       const EntityProfile& source,
@@ -121,6 +123,7 @@ class InteractionRules {
   };
   [[nodiscard]] static bool solid(const EntityProfile& value);
   [[nodiscard]] static bool blocks_placement(const EntityProfile& value);
+  [[nodiscard]] bool collides_with_friendly_effects(const Collider& body) const;
   [[nodiscard]] std::optional<Collider> collider(const sim::Body& body,
                                                  const EntityProfile& value) const;
   [[nodiscard]] Response collision(const Collider& a, const Collider& b);

@@ -49,9 +49,9 @@ bool WorldInstance::provoke_target(MobBrain& brain, core::EntityId mob, core::En
 }
 
 void WorldInstance::collect_mob_targets(MobTargets& candidates) {
-  candidates.lod_views.reserve(players_.records().size());
-  candidates.player_targets.reserve(players_.records().size());
-  for (const auto& [account, player] : players_.records()) {
+  candidates.lod_views.reserve(players_.present().size());
+  candidates.player_targets.reserve(players_.present().size());
+  for (const auto& [account, player] : players_.present()) {
     (void)account;
     if (player.phase != sim::PlayerPhase::alive && player.phase != sim::PlayerPhase::dead) {
       continue;

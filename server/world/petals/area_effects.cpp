@@ -131,7 +131,7 @@ void WorldInstance::apply_monstera_healing(std::vector<core::EntityId>& monstera
 
 void WorldInstance::collect_monstera_heals(const MonsteraAura& aura, double dt,
                                            std::map<core::EntityId, DamageEvent>& best_heals) {
-  for (const auto& [account, other] : players_.records()) {
+  for (const auto& [account, other] : players_.present()) {
     if (other.phase != sim::PlayerPhase::alive) continue;
     if (other.life != aura.life && aura.account.valid() &&
         aura.interactions.relation(aura.account, account) == InteractionRules::Relation::enemy) {

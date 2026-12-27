@@ -530,6 +530,7 @@ void reward_capacities() {
 }  // namespace
 
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     qualifying_damage_and_nonattacking_member();
     rarity_thresholds_and_rank_limits();

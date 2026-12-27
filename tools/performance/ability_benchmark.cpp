@@ -488,6 +488,7 @@ void run(const Options& opts) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     run(options(argc, argv));
     return 0;

@@ -120,6 +120,7 @@ void Sessions::prune_operations() {
 }
 
 void Sessions::configure_rewards(world::WorldInstance& instance) {
+  if (rift_mode()) instance.enable_rift_deaths();
   if (forge_projection_dirty_) {
     forged_unique_types_.clear();
     for (const auto& forge : guests_.forge_states()) {

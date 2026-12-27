@@ -247,6 +247,7 @@ void duplicated_passives_and_rotation() {
 }
 }
 int main() {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     definitions_and_effects();
     level_and_live_attributes();

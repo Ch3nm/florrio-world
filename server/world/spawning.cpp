@@ -422,12 +422,13 @@ void WorldInstance::update_spawn_areas() {
         }
         ++population;
         spawned = true;
-        record(special
-               ? WorldEventPayload{event::NpcSpawn{rarity, area.id}}
-               : WorldEventPayload{event::MobSpawn{rarity, area.id}},
-               entity, {}, position);
-        if (rarity >= Rarity::ultra && (!special || choice->map_object == MapObjectKind::assembler)) {
-          record(event::RareSpawn{rarity, area.id}, entity, {}, position);
+        if (trace_) {
+          if (special) record(event::NpcSpawn{rarity, area.id}, entity, {}, position);
+          else record(event::MobSpawn{rarity, area.id}, entity, {}, position);
+          if (rarity >= Rarity::ultra &&
+              (!special || choice->map_object == MapObjectKind::assembler)) {
+            record(event::RareSpawn{rarity, area.id}, entity, {}, position);
+          }
         }
       }
       if (!spawned) {

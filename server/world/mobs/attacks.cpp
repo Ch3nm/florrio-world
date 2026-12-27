@@ -529,7 +529,7 @@ void WorldInstance::MobAttack::laser(const MobAbility& ability, double range) {
       ability.damage > 0 ? ability.damage : rarity_attribute(rules, "damage_lightning", mob.damage);
   const auto heading = core::normalized_or(target_position - origin, {1, 0}, 1e-9);
   const auto end = origin + heading * range;
-  for (const auto& [account, player] : world.players_.records()) {
+  for (const auto& [account, player] : world.players_.present()) {
     (void)account;
     const auto* player_body = active_body(player);
     if (!player_body) {
@@ -696,7 +696,7 @@ void WorldInstance::MobAttack::aura(const MobAbility& ability) {
   }
   const double radius = ability.radius > 0 ? ability.radius : 120;
   const double damage = ability.damage > 0 ? ability.damage : mob.damage * 0.5;
-  for (const auto& [account, player] : world.players_.records()) {
+  for (const auto& [account, player] : world.players_.present()) {
     (void)account;
     const auto* player_body = active_body(player);
     if (!player_body) {
@@ -722,7 +722,7 @@ void WorldInstance::MobAttack::summon(const MobAbility& ability, double range) {
       (ability.trigger == MobTrigger::on_damage && world.elapsed_ - brain.last_damage_time < 0.2);
   if (ability.trigger == MobTrigger::player_nearby) {
     // Structures can wake on proximity without a combat target.
-    for (const auto& [account, player] : world.players_.records()) {
+    for (const auto& [account, player] : world.players_.present()) {
       (void)account;
       const auto* player_body = active_body(player);
       if (player_body && (player_body->position - origin).length() < range) {
@@ -741,7 +741,7 @@ void WorldInstance::MobAttack::psionic(const MobAbility& ability) {
     return;
   }
   const double radius = ability.radius > 0 ? ability.radius : 420;
-  for (const auto& [account, player] : world.players_.records()) {
+  for (const auto& [account, player] : world.players_.present()) {
     (void)account;
     const auto* player_body = active_body(player);
     if (!player_body) {

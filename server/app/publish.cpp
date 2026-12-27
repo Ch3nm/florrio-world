@@ -203,40 +203,19 @@ void Session::tick_world(Publication& publication, PhaseDurations& phases, Publi
   }
   struct FeedbackEvent {
     core::EntityId entity;
-    world::event::Hit hit;
-    double health_delta{};
+    const world::event::Feedback* feedback;
     std::uint32_t handle{};
     double max_health{};
     world::EntityKind kind{world::EntityKind::projectile};
-    bool sponge{};
   };
   std::vector<FeedbackEvent> feedback_events;
   const auto& events = views.events(state_->event_cursor);
-  for (const auto* next : events.after(events.feedback, state_->event_cursor)) {
-    const auto& event = *next;
-    using world::DamageCause;
-    FeedbackEvent feedback{event.entity, {{}, DamageCause::unspecified}};
-    if (const auto* health = event.get<world::event::HealthChange>()) {
-      const bool instant_heal = health->delta > 0 &&
-          (health->hit.cause == DamageCause::petal_heal ||
-           health->hit.cause == DamageCause::fang_heal ||
-           health->hit.cause == DamageCause::lifesteal);
-      if (health->hit.damage <= 0 && health->delta >= 0 && !instant_heal) continue;
-      feedback.hit = health->hit;
-      feedback.health_delta = health->delta;
-    } else if (const auto* hit = event.get<world::event::DamageHit>()) {
-      feedback.hit = hit->hit;
-    } else if (const auto* sponge = event.get<world::event::SpongeHit>()) {
-      feedback.hit = sponge->hit;
-      feedback.sponge = true;
-    } else if (const auto* shield = event.get<world::event::ShieldAbsorb>()) {
-      feedback.hit = shield->hit;
-    } else if (const auto* blocked = event.get<world::event::DamageBlocked>()) {
-      feedback.hit = {blocked->source, DamageCause::unspecified, blocked->kind, blocked->hit_damage};
-    } else {
-      continue;
-    }
-    if (feedback.hit.damage <= 0 && feedback.health_delta == 0) continue;
+  const auto impacts = events.feedback_after(state_->event_cursor);
+  feedback_events.reserve(impacts.size());
+  for (const auto& event : impacts) {
+    if (event.feedback.damage() && !event.feedback.flash() &&
+        event.feedback.hit.source.account != state_->account) continue;
+    FeedbackEvent feedback{event.entity, &event.feedback};
     if (const auto known = state_->wire_handles.find(event.entity);
         known != state_->wire_handles.end()) {
       feedback.handle = known->second;
@@ -337,15 +316,17 @@ void Session::tick_world(Publication& publication, PhaseDurations& phases, Publi
     if (!pending.handle || pending.max_health <= 0) {
       continue;
     }
-    if (pending.hit.damage > 0 || pending.health_delta < 0) {
-      const auto damage = pending.hit.damage > 0 ? pending.hit.damage : -pending.health_delta;
+    const auto& feedback = *pending.feedback;
+    if (feedback.damage()) {
+      const auto& hit = feedback.hit;
+      const auto damage = hit.damage > 0 ? hit.damage : -feedback.delta;
       // Both Sewers recordings omit numeric flower damage, while retaining
       // native Evade and healing labels. Mob damage retains its original color.
       // Native damage labels and dummy statistics belong to the damage owner.
-      if (pending.kind == world::EntityKind::mob && pending.hit.source.account == state_->account) {
-        const auto kind = pending.hit.kind == world::DamageKind::poison      ? 1
-                          : pending.hit.kind == world::DamageKind::lightning ? 2
-                                                                            : 0;
+      if (pending.kind == world::EntityKind::mob && hit.source.account == state_->account) {
+        const auto kind = hit.kind == world::DamageKind::poison      ? 1
+                          : hit.kind == world::DamageKind::lightning ? 2
+                                                                    : 0;
         commands.push_back(wire::combat_number_command(pending.handle, damage, kind));
       }
       // Recorded snapshots keep every damage number, but flash each target
@@ -353,16 +334,14 @@ void Session::tick_world(Publication& publication, PhaseDurations& phases, Publi
       // Hit flash also shakes the followed flower's camera. Continuous poison
       // and periodic Sponge repayments have no fresh impact; initial absorption
       // and immediate debt release still flash.
-      if (pending.hit.kind != world::DamageKind::poison &&
-          pending.hit.cause != world::DamageCause::sponge_repayment &&
-          flashed.insert(pending.handle).second) {
-        commands.push_back(pending.sponge
+      if (feedback.flash() && flashed.insert(pending.handle).second) {
+        commands.push_back(feedback.sponge
                                ? wire::hit_flash_command(pending.handle, std::uint8_t{0})
                                : wire::hit_flash_command(pending.handle, damage, pending.max_health));
       }
     } else if (pending.kind == world::EntityKind::player ||
                pending.kind == world::EntityKind::mob) {
-      commands.push_back(wire::healing_number_command(pending.handle, pending.health_delta));
+      commands.push_back(wire::healing_number_command(pending.handle, feedback.delta));
     }
   }
   state_->event_cursor = world->event_cursor();

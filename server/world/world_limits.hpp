@@ -17,6 +17,7 @@ inline constexpr double spring_integral_ms = 125;
 inline constexpr double spring_drag_scale = 124.99999999999989;
 inline constexpr double orbit_acceleration = 0.007;
 inline constexpr std::size_t maximum_event_log = 2048;
+inline constexpr std::size_t maximum_pending_feedback = 65536;
 inline constexpr std::size_t maximum_reward_batch = 128;
 inline constexpr std::size_t maximum_drops = 102400;
 inline constexpr std::size_t maximum_entities = 819200;

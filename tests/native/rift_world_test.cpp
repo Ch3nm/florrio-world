@@ -325,6 +325,7 @@ void fixtures() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  florr::world::WorldInstance::enable_event_diagnostics();
   try {
     if (argc == 2 && std::string_view(argv[1]) == "--emit-fixtures") {
       fixtures();

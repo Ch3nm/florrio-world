@@ -393,7 +393,7 @@ std::optional<PetalBreakCause> WorldInstance::approach_corpse(SupportAction& act
     slot.revive_target = {};
     slot.revive_seconds = 0;
     double nearest = action.search_radius();
-    for (const auto& [account, other] : players_.records()) {
+    for (const auto& [account, other] : players_.present()) {
       (void)account;
       if (!eligible(&other)) {
         continue;
@@ -541,7 +541,7 @@ std::optional<PetalBreakCause> WorldInstance::update_support_petal(SupportAction
   if (player_shell || ((shell || !recipient.valid()) && owner.interactions.allows_team_healing() &&
                        (!player || !owner.interactions.corrupted(player->life)))) {
     const double radius = action.search_radius();
-    for (const auto& [account, other] : players_.records()) {
+    for (const auto& [account, other] : players_.present()) {
       (void)account;
       if (other.phase != sim::PlayerPhase::alive || other.life == owner.body.life) continue;
       const auto* other_body = store_.find(other.body);

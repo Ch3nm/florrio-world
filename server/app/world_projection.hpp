@@ -20,12 +20,19 @@ inline core::Vec2 world_interest_extents(const LogicalSession& state) {
 // Event pointers borrow the same immutable publication as PublishViews.
 struct PublishEvents {
   using List = std::vector<const world::WorldEvent*>;
+  struct Impact {
+    std::uint64_t sequence;
+    core::EntityId entity;
+    world::event::Feedback feedback;
+  };
   PublishEvents(world::WorldRead world, std::uint64_t floor);
+  [[nodiscard]] std::span<const Impact> feedback_after(std::uint64_t cursor) const;
   [[nodiscard]] std::span<const world::WorldEvent* const> after(
       const List& events, std::uint64_t cursor) const;
   [[nodiscard]] const world::WorldEvent* drop_after(core::EntityId id, std::uint64_t cursor) const;
   std::uint64_t floor;
-  List feedback, effects, drops;
+  std::vector<Impact> impacts;
+  List effects, drops;
 };
 
 // Each worker extends its own cache. Crowded maps share immutable flower

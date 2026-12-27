@@ -402,14 +402,13 @@ class Sessions {
     bool left{}, revived{}, winner{}, receipt_ack{};
   };
   std::map<core::AccountId, RiftPlayer> rift_players_;
-  std::map<core::WorldInstanceId, std::uint64_t> rift_event_cursors_;
   bool rift_started_{}, rift_ended_{};
   double rift_elapsed_{};
   unsigned rift_ending_notice_{};
   std::function<std::string(std::uint32_t, int)> rift_reward_issuer_;
   std::vector<bool> rift_pickups(std::span<const world::PickupRequest> pickups);
   void end_rift(std::optional<core::AccountId> winner);
-  void rift_death(world::WorldInstance& instance, const world::WorldEvent& event);
+  void rift_death(world::WorldInstance& instance, const world::RiftDeath& event);
   std::shared_ptr<const Bytes> forge_projection_;
   std::shared_ptr<const Bytes> shop_projection_;
   double shop_next_refresh_{};

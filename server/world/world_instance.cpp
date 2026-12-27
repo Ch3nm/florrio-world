@@ -5,6 +5,7 @@
 #include "world/interactions.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -15,6 +16,8 @@
 namespace florr::world {
 
 namespace {
+std::atomic<bool> trace_new_worlds{};
+
 std::uint64_t first_life(core::WorldInstanceId id) {
   if (!id.valid() || id.value() > 0xffff'ffffULL) {
     throw std::invalid_argument("World identity exceeds life namespace");
@@ -23,6 +26,10 @@ std::uint64_t first_life(core::WorldInstanceId id) {
 }
 
 }  // namespace
+
+void WorldInstance::enable_event_diagnostics() {
+  trace_new_worlds = true;
+}
 
 WorldInstance::WorldInstance(core::WorldInstanceId id, GardenMap map, std::uint64_t seed,
                              std::shared_ptr<const WorldCatalog> catalog)
@@ -35,10 +42,12 @@ WorldInstance::WorldInstance(core::WorldInstanceId id, std::shared_ptr<const Gar
       store_(id), authority_(store_, 4096), players_(store_, authority_, id_, lives_), rng_(seed),
       drop_epoch_("replay-" + std::to_string(id.value()) + "-" + std::to_string(seed)),
       entity_query_index_(map_ ? map_->bounds() : core::Aabb{}, 16, 8),
-      snapshot_grid_(entity_query_index_.bounds()) {
+      snapshot_grid_(entity_query_index_.bounds()),
+      friendly_effect_grid_(entity_query_index_.bounds()) {
   if (!id_.valid() || !map_ || !catalog_) {
     throw std::invalid_argument("WorldInstance requires an identity, map and content catalog");
   }
+  if (trace_new_worlds) trace_.emplace();
   store_.set_erase_handler([this](core::EntityId entity) {
     orphaned_entities_.push_back(entity);
     // PlayerRegistry owns a few direct erase paths. Keep the broad phase in
@@ -251,12 +260,18 @@ void WorldInstance::enqueue_name(core::AccountId account, std::string name) {
 
 void WorldInstance::rebuild_snapshot() {
   snapshot_grid_.clear();
+  friendly_effect_grid_.clear();
+  friendly_psionic_mobs_.clear();
   for (const auto& [id, value] : profiles_) {
     if (!InteractionRules::in_contact_index(value, false)) {
       continue;
     }
     if (const auto* body = store_.find(id); body && body->alive) {
-      snapshot_grid_.insert(id.slot, core::aabb_around(body->position, value.radius));
+      if (value.kind == EntityKind::mob && value.owner.valid() && is_psionic_mob(value.mob)) {
+        friendly_psionic_mobs_.push_back(id);
+      }
+      auto& grid = InteractionRules::friendly_effect(value) ? friendly_effect_grid_ : snapshot_grid_;
+      grid.insert(id.slot, core::aabb_around(body->position, value.radius));
     }
   }
 }
@@ -271,6 +286,11 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
     throw std::invalid_argument("World step requires a bounded positive interval and tick");
   }
   ++tick_;
+  // Keep the normal history budget, but do not evict a burst before its
+  // publication boundary. No work here on a quiet tick.
+  while (events_.size() > maximum_event_log && tick_ - events_.front().tick >= publication_ticks_) {
+    events_.pop_front();
+  }
   interest_index_state_ = InterestIndex::unavailable;
   pyramid_light_dirty_ = true;
   elapsed_ += dt;
@@ -333,7 +353,7 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
     }
   }
   input_queue_.clear();
-  for (const auto& [account, player] : players_.records()) {
+  for (const auto& [account, player] : players_.present()) {
     (void)account;
     if (player.phase != sim::PlayerPhase::alive || !player.controller.valid() ||
         !player.lastInputSequence || player.aimDistance <= 1e-3 ||
@@ -438,21 +458,45 @@ void WorldInstance::queue_chat(ChatEvent event) {
   }
 }
 
-void WorldInstance::record(WorldEventPayload payload, core::EntityId entity, core::LifeId life,
-                           core::Vec2 position) {
+bool WorldInstance::admit_feedback(core::EntityId entity, const event::Feedback& feedback) {
+  auto* value = profile(entity);
+  if (!value) return false;
+  const bool mob = value->kind == EntityKind::mob;
+  if (!feedback.damage()) {
+    return feedback.instant_heal() && (mob || value->kind == EntityKind::player);
+  }
+  // Only owned hits on mobs produce numbers. All other impacts have at most
+  // one visible flash per target per step, including Sponge's special flash.
+  const bool number = mob && feedback.hit.source.account.valid();
+  if (!feedback.flash() || (tick_ && value->last_flash_tick == tick_)) return number;
+  value->last_flash_tick = tick_;
+  return true;
+}
+
+void WorldInstance::append_event(WorldEventPayload payload, core::EntityId entity, core::LifeId life,
+                                 core::Vec2 position, bool publish) {
   if (event_sequence_ == std::numeric_limits<std::uint64_t>::max()) {
     throw std::overflow_error("World event sequence exhausted");
   }
   const auto* entity_profile = profile(entity);
-  events_.push_back({tick_, ++event_sequence_, entity, life, position,
-                     entity_profile ? entity_profile->health : 0, std::move(payload)});
-  if (events_.size() > maximum_event_log) {
+  WorldEvent event{tick_, ++event_sequence_, entity, life, position,
+                   entity_profile ? entity_profile->health : 0, std::move(payload)};
+  if (trace_) {
+    trace_->push_back(event);
+    if (trace_->size() > maximum_event_log) trace_->pop_front();
+  }
+  if (!publish) return;
+  events_.push_back(std::move(event));
+  if (events_.size() > maximum_event_log && tick_ - events_.front().tick >= publication_ticks_) {
     events_.pop_front();
+  } else if (events_.size() > limits::maximum_pending_feedback) {
+    events_.pop_front();
+    ++feedback_overflows_;
   }
 }
 
 std::deque<WorldEvent>::const_iterator WorldInstance::events_after(std::uint64_t cursor) const {
-  return std::ranges::upper_bound(events_, cursor, {}, &WorldEvent::sequence);
+  return std::ranges::upper_bound(events(), cursor, {}, &WorldEvent::sequence);
 }
 
 std::string WorldInstance::digest() const {
