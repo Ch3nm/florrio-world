@@ -1315,13 +1315,19 @@
       }
     }
 
+    let pendingGuildPage = null;
     async function requestGuildPage(targetPage) {
-      if (pagePostInFlight || typeof window.fetch !== 'function') return;
+      if (typeof window.fetch !== 'function') return;
       const token = readToken();
       if (!token) return;
       const clamped = Math.max(0, Math.min(guildState.pageCount - 1, targetPage));
-      if (clamped === guildState.page) return;
+      if (clamped === guildState.page && pendingGuildPage === null) return;
+      if (pagePostInFlight) {
+        pendingGuildPage = clamped;
+        return;
+      }
       pagePostInFlight = true;
+      const prevPage = guildState.page;
       guildState = { ...guildState, page: clamped };
       try {
         const resp = await window.fetch('/world/accounts/guild-ui', {
@@ -1335,11 +1341,21 @@
           credentials: 'omit',
           referrerPolicy: 'no-referrer',
         });
-        if (resp.ok) applyGuildState(await resp.json());
-      } catch {}
-      finally {
+        if (resp.ok) {
+          applyGuildState(await resp.json());
+        } else {
+          guildState = { ...guildState, page: prevPage };
+        }
+      } catch {
+        guildState = { ...guildState, page: prevPage };
+      } finally {
         pagePostInFlight = false;
         lastFetchAt = performance.now();
+        if (pendingGuildPage !== null) {
+          const nextPage = pendingGuildPage;
+          pendingGuildPage = null;
+          if (nextPage !== guildState.page) void requestGuildPage(nextPage);
+        }
       }
     }
 
@@ -1422,7 +1438,8 @@
     let lastGuildHeader = null;
     let lastScrollBox = null;
     let lastLeaderColOffset = null;
-    let lastFooterDrawAt = -1e9;
+    let lastFooterHeader = null;
+    let lastPointerDownAt = -1e9;
     let lastPressAt = -1e9;
     const recentRowNames = [];
     const frameMemberRows = [];
@@ -1809,13 +1826,13 @@
     };
 
     const maybeDrawGuildOverlays = (ctx, leaveBox, now) => {
-      if (!guildState.inGuild || !lastGuildHeader || now - lastGuildHeader.time > 60) return;
-      if (now - lastFooterDrawAt < 8) return;
+      if (!guildState.inGuild || !lastGuildHeader || now - lastGuildHeader.time > 100) return;
+      if (lastFooterHeader === lastGuildHeader) return;
       const u = Math.max(0.45, lastGuildHeader.fontSize / 16);
       if (leaveBox.cy <= lastGuildHeader.cy + 80 * u) return;
       if (leaveBox.left <= lastGuildHeader.cx + 20 * u) return;
       if (leaveBox.right > lastGuildHeader.cx + 380 * u) return;
-      lastFooterDrawAt = now;
+      lastFooterHeader = lastGuildHeader;
       const overOfficer = drawOfficerToggleButtons(ctx, leaveBox, now);
       const overPager = drawPagerControls(ctx, lastGuildHeader.cx, leaveBox.cy, lastGuildHeader.fontSize, now, leaveBox.left);
       if (ctx.canvas?.style) {
@@ -2282,8 +2299,14 @@
       }
       if (!hitPrev && !hitNext && !hitOfficer) return;
       const now = performance.now();
-      const isTrigger = event.type === 'pointerdown' || event.type === 'touchstart' || event.type === 'mousedown';
-      if (isTrigger && now - lastPressAt > 120) {
+      let shouldTrigger = false;
+      if (event.type === 'pointerdown') {
+        lastPointerDownAt = now;
+        shouldTrigger = now - lastPressAt > 25;
+      } else if (event.type === 'touchstart' || event.type === 'mousedown') {
+        shouldTrigger = now - lastPointerDownAt > 80 && now - lastPressAt > 25;
+      }
+      if (shouldTrigger) {
         lastPressAt = now;
         if (hitPrev && prevBtnRect?.enabled) void requestGuildPage(guildState.page - 1);
         else if (hitNext && nextBtnRect?.enabled) void requestGuildPage(guildState.page + 1);
