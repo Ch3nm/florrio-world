@@ -359,7 +359,10 @@ bool Sessions::handle_admin_chat_command(LogicalSession& state, std::string_view
       verb != "!giverandom" && verb != "!givestar" && verb != "!star" && verb != "!stars" &&
       verb != "!giveallstar" && verb != "!starall" && verb != "!starsall" &&
       verb != "!giverandomstar" && verb != "!starrandom" && verb != "!undo" && verb != "!ban" &&
-      verb != "!unban" && verb != "!unhel" && verb != "!release" && verb != "!tp") {
+      verb != "!unban" && verb != "!unhel" && verb != "!release" && verb != "!tp" &&
+      verb != "!tphere" && verb != "!restart" && verb != "!shutdown" && verb != "!cancelrestart" &&
+      verb != "!status" && verb != "!kick" && verb != "!kill" && verb != "!heal" &&
+      verb != "!clearmobs" && verb != "!cleardrops" && verb != "!shift") {
     return false;
   }
 
@@ -379,7 +382,10 @@ bool Sessions::handle_admin_chat_command(LogicalSession& state, std::string_view
     reply("!undo [记录ID] — 撤销最近一次或指定 ID 的可撤销操作");
     reply("!ban <玩家> <1h/7d/perm> / !unban <玩家> — 封禁或解封（支持 !undo）");
     reply("!unhel <玩家> [stay] — 解除地狱禁足并送回花园（加 stay 仅解除禁足，支持 !undo）");
-    reply("!tp <玩家|地图|x y> — 传送到指定玩家、地图或坐标");
+    reply("!tp <玩家|地图|x y> / !tphere <玩家> — 传送或拉取玩家到身边");
+    reply("!kick <玩家> [原因] / !kill <玩家> / !heal [玩家|self|all] — 踢出、击杀或治疗/复活");
+    reply("!clearmobs [all] / !cleardrops / !shift — 清怪、清掉落或触发金字塔换图");
+    reply("!status / !restart [秒=10] [原因] / !shutdown [秒=10] [原因] / !cancelrestart — 状态与启停控制");
     return true;
   }
 
@@ -1167,6 +1173,260 @@ bool Sessions::handle_admin_chat_command(LogicalSession& state, std::string_view
     }
 
     reply("[ADMIN] 未找到在线玩家或地图：" + dest);
+    return true;
+  }
+
+  if (verb == "!status") {
+    const auto st = server_runtime_status();
+    std::string line = "[ADMIN] 运行 " + std::to_string(st.uptime_seconds) + "s · 在线 " +
+                       std::to_string(st.online_players) + " 人 · 连接 " +
+                       std::to_string(st.active_connections) + " · 活跃地图 " +
+                       std::to_string(st.active_worlds) + " · 怪物 " +
+                       std::to_string(st.total_mobs) + " · 掉落 " +
+                       std::to_string(st.total_drops);
+    if (st.scheduled.mode != ScheduledLifecycle::Mode::none) {
+      line += std::string(" · 计划") +
+              (st.scheduled.mode == ScheduledLifecycle::Mode::restart ? "重启(" : "关服(") +
+              std::to_string(st.scheduled.remaining_seconds) + "s)";
+    }
+    reply(line);
+    return true;
+  }
+
+  if (verb == "!restart" || verb == "!shutdown") {
+    std::int64_t delay = 10;
+    std::size_t reason_start = 1;
+    if (tokens.size() >= 2) {
+      if (const auto parsed = parse_i64(tokens[1])) {
+        if (*parsed < 0 || *parsed > 300) {
+          reply("[ADMIN] 倒计时须为 0 ~ 300 秒。");
+          return true;
+        }
+        delay = *parsed;
+        reason_start = 2;
+      }
+    }
+    const auto reason =
+        reason_start < tokens.size() ? join_tokens(tokens, reason_start, tokens.size()) : std::string{};
+    const auto mode = verb == "!restart" ? ScheduledLifecycle::Mode::restart
+                                         : ScheduledLifecycle::Mode::shutdown;
+    const auto who = state.name.empty() ? store::public_account_id(state.identity) : state.name;
+    if (!schedule_server_lifecycle(mode, static_cast<std::uint32_t>(delay), reason, who)) {
+      reply("[ADMIN] 当前运行模式不支持进程启停控制。");
+      return true;
+    }
+    const std::string action_text = verb == "!restart" ? "重启服务器" : "关闭服务器";
+    std::string summary =
+        delay == 0 ? "计划立即" + action_text
+                   : "计划 " + std::to_string(delay) + " 秒后" + action_text;
+    if (!reason.empty()) summary += "（" + reason + "）";
+    const auto audit = guests_.admin_record_audit(
+        state.identity, verb == "!restart" ? "server_restart" : "server_shutdown", summary,
+        "server", "服务器", false, "");
+    reply("[ADMIN] 已" + summary + "（#" + std::to_string(audit.audit_id) +
+          "，可用 !cancelrestart 取消）。");
+    return true;
+  }
+
+  if (verb == "!cancelrestart") {
+    const auto who = state.name.empty() ? store::public_account_id(state.identity) : state.name;
+    if (!cancel_server_lifecycle(who)) {
+      reply("[ADMIN] 当前没有计划中的重启或关服任务。");
+      return true;
+    }
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "server_cancel", "取消计划中的服务器重启/关闭", "server", "服务器", false, "");
+    reply("[ADMIN] 已取消计划中的服务器重启/关闭（#" + std::to_string(audit.audit_id) + "）。");
+    return true;
+  }
+
+  if (verb == "!kick") {
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：!kick <玩家名> [原因]");
+      return true;
+    }
+    const auto target_account = resolve_account(tokens[1]);
+    if (!target_account) {
+      reply("[ADMIN] 未找到玩家：" + tokens[1]);
+      return true;
+    }
+    if (*target_account == state.identity) {
+      reply("[ADMIN] 不能踢出自己。");
+      return true;
+    }
+    const auto reason = tokens.size() > 2 ? join_tokens(tokens, 2, tokens.size()) : std::string{};
+    const auto outcome = kick_admin_player(*target_account, reason);
+    if (!outcome.ok) {
+      reply("[ADMIN] 玩家 " + tokens[1] + " 当前不在线。");
+      return true;
+    }
+    const auto target_name = guests_.name(*target_account);
+    std::string summary = "踢出在线玩家";
+    if (!reason.empty()) summary += "（" + reason + "）";
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "kick", summary, store::public_account_id(*target_account), target_name,
+        false, "");
+    reply("[ADMIN] 已踢出 " + (target_name.empty() ? tokens[1] : target_name) + "（断开 " +
+          std::to_string(outcome.count) + " 个连接，#" + std::to_string(audit.audit_id) + "）。");
+    return true;
+  }
+
+  if (verb == "!kill") {
+    if (tokens.size() != 2) {
+      reply("[ADMIN] 用法：!kill <玩家名|self>");
+      return true;
+    }
+    const auto target_account = resolve_account(tokens[1]);
+    if (!target_account) {
+      reply("[ADMIN] 未找到玩家：" + tokens[1]);
+      return true;
+    }
+    const auto outcome = kill_admin_player(*target_account);
+    if (!outcome.ok) {
+      reply("[ADMIN] 目标玩家当前不在地图中或已死亡。");
+      return true;
+    }
+    const auto target_name = guests_.name(*target_account);
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "kill_player", "强制击杀在线玩家（" + outcome.map_id + "）",
+        store::public_account_id(*target_account), target_name, false, "");
+    reply("[ADMIN] 已击杀 " + (target_name.empty() ? tokens[1] : target_name) + "（#" +
+          std::to_string(audit.audit_id) + "）。");
+    return true;
+  }
+
+  if (verb == "!heal") {
+    if (tokens.size() == 2 && to_lower_ascii(tokens[1]) == "all") {
+      if (!state.world) {
+        reply("[ADMIN] 当前未绑定世界实例。");
+        return true;
+      }
+      const auto map_id = state.world->map().map_id();
+      const auto healed = state.world->heal_all_players();
+      const auto audit = guests_.admin_record_audit(
+          state.identity, "heal_map",
+          "对 " + map_id + " 全体玩家执行满血/复活（影响 " + std::to_string(healed) + " 人）",
+          map_id, map_id, false, "");
+      reply("[ADMIN] 已为 " + map_id + " 共 " + std::to_string(healed) + " 名玩家满血/复活（#" +
+            std::to_string(audit.audit_id) + "）。");
+      return true;
+    }
+    const std::string target_query = tokens.size() >= 2 ? join_tokens(tokens, 1, tokens.size()) : "self";
+    const auto target_account = resolve_account(target_query);
+    if (!target_account) {
+      reply("[ADMIN] 未找到玩家：" + target_query);
+      return true;
+    }
+    const auto outcome = heal_admin_player(*target_account);
+    if (!outcome.ok) {
+      reply("[ADMIN] 目标玩家当前未进入地图。");
+      return true;
+    }
+    const auto target_name = guests_.name(*target_account);
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "heal_player", "为在线玩家恢复满血 / 复活（" + outcome.map_id + "）",
+        store::public_account_id(*target_account), target_name, false, "");
+    reply("[ADMIN] 已为 " + (target_name.empty() ? target_query : target_name) + " 恢复满血/复活（#" +
+          std::to_string(audit.audit_id) + "）。");
+    return true;
+  }
+
+  if (verb == "!tphere") {
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：!tphere <玩家名>");
+      return true;
+    }
+    if (!state.world) {
+      reply("[ADMIN] 当前未绑定世界实例。");
+      return true;
+    }
+    const auto target_query = join_tokens(tokens, 1, tokens.size());
+    const auto target_account = resolve_account(target_query);
+    if (!target_account) {
+      reply("[ADMIN] 未找到玩家：" + target_query);
+      return true;
+    }
+    if (*target_account == state.identity) {
+      reply("[ADMIN] 不能把自己拉到自己身边。");
+      return true;
+    }
+    core::Vec2 dest = state.world->spawn_point();
+    if (state.playing) {
+      if (const auto* self_player = state.world->players().find_account(state.account)) {
+        if (const auto* body = state.world->bodies().find(self_player->body)) {
+          dest = body->position;
+        }
+      }
+    }
+    const auto map_id = state.world->map().map_id();
+    const auto outcome = teleport_admin_player(*target_account, map_id, dest);
+    if (!outcome.ok) {
+      reply("[ADMIN] 拉取玩家失败：" + outcome.error);
+      return true;
+    }
+    const auto target_name = guests_.name(*target_account);
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "teleport", "将玩家拉取至 " + map_id,
+        store::public_account_id(*target_account), target_name, false, "");
+    reply("[ADMIN] 已将 " + (target_name.empty() ? target_query : target_name) + " 传送至你身边（#" +
+          std::to_string(audit.audit_id) + "）。");
+    return true;
+  }
+
+  if (verb == "!clearmobs") {
+    if (!state.world) {
+      reply("[ADMIN] 当前未绑定世界实例。");
+      return true;
+    }
+    const bool include_rare =
+        tokens.size() >= 2 &&
+        (to_lower_ascii(tokens[1]) == "all" || to_lower_ascii(tokens[1]) == "rare" ||
+         tokens[1] == "全部");
+    const auto map_id = state.world->map().map_id();
+    const auto cleared = state.world->clear_wild_mobs(include_rare);
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "clear_mobs",
+        "清理 " + map_id + " " + (include_rare ? "全部野生怪物（含稀有）" : "普通野生怪物") +
+            "（共 " + std::to_string(cleared) + " 只）",
+        map_id, map_id, false, "");
+    reply("[ADMIN] 已清理 " + map_id + " 共 " + std::to_string(cleared) + " 只" +
+          (include_rare ? "野生怪物（含稀有）" : "普通野生怪物") + "（#" +
+          std::to_string(audit.audit_id) + "）。");
+    return true;
+  }
+
+  if (verb == "!cleardrops") {
+    if (!state.world) {
+      reply("[ADMIN] 当前未绑定世界实例。");
+      return true;
+    }
+    const auto map_id = state.world->map().map_id();
+    const auto cleared = state.world->clear_drops(false);
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "clear_drops",
+        "清理 " + map_id + " 地面掉落物（共 " + std::to_string(cleared) + " 项）",
+        map_id, map_id, false, "");
+    reply("[ADMIN] 已清理 " + map_id + " 共 " + std::to_string(cleared) + " 项地面掉落物（#" +
+          std::to_string(audit.audit_id) + "）。");
+    return true;
+  }
+
+  if (verb == "!shift") {
+    world::WorldInstance* pyramid =
+        router_ ? router_->admin_world("pyramid")
+                : (world_ && world_->map().map_id() == "pyramid" ? world_ : nullptr);
+    if (!pyramid) {
+      reply("[ADMIN] 金字塔地图当前不可用。");
+      return true;
+    }
+    if (pyramid->pyramid_changing()) {
+      reply("[ADMIN] 金字塔正在流沙换图中，请稍候。");
+      return true;
+    }
+    pyramid->begin_pyramid_shift();
+    const auto audit = guests_.admin_record_audit(
+        state.identity, "pyramid_shift", "强制触发金字塔流沙换图", "pyramid", "pyramid", false, "");
+    reply("[ADMIN] 已强制触发金字塔流沙换图（#" + std::to_string(audit.audit_id) + "）。");
     return true;
   }
 

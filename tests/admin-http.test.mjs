@@ -1225,3 +1225,172 @@ for (const tickPublishPipeline of ['on', 'off']) {
     }
   });
 }
+
+test('admin expanded ops: server lifecycle, map cleanup, player controls and auth', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'world-admin-ops-'));
+  const database = path.join(directory, 'accounts.sqlite');
+  let host;
+  try {
+    host = await startWorldHost({ database });
+    const register = async (username) => {
+      const res = await fetch(host.url + 'world/accounts/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password: 'ops-password' }),
+      });
+      assert.equal(res.status, 201);
+      return res.json();
+    };
+    const admin = await register('OpsAdmin');
+    const player = await register('OpsPlayer');
+    sql(database, 'UPDATE guests SET is_admin=1 WHERE token=?', [admin.token]);
+
+    const req = (route, { method = 'GET', token = admin.token, body } = {}) =>
+      fetch(host.url + 'world/admin/' + route, {
+        method,
+        headers: {
+          ...(token ? { Authorization: 'Bearer ' + token } : {}),
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+
+    // Unauthenticated (401) and non-admin (403) must be rejected on all new routes.
+    for (const [route, method, body] of [
+      ['server/status', 'GET', undefined],
+      ['server/restart', 'POST', { delaySeconds: 30 }],
+      ['server/shutdown', 'POST', { delaySeconds: 30 }],
+      ['server/cancel-restart', 'POST', {}],
+      ['maps/garden/clear-mobs', 'POST', {}],
+      ['maps/garden/clear-drops', 'POST', {}],
+      ['maps/garden/heal-all', 'POST', {}],
+      ['maps/pyramid/shift', 'POST', {}],
+    ]) {
+      assert.equal((await req(route, { method, token: '', body })).status, 401);
+      assert.equal((await req(route, { method, token: player.token, body })).status, 403);
+    }
+
+    // Catalog includes selfId matching admin's public account id.
+    const catalog = await (await req('catalog')).json();
+    assert.ok(typeof catalog.selfId === 'string' && catalog.selfId.length > 0);
+    const users = (await (await req('users')).json()).users;
+    const adminUser = users.find((u) => u.name === 'OpsAdmin');
+    const playerUser = users.find((u) => u.name === 'OpsPlayer');
+    assert.equal(catalog.selfId, adminUser.id);
+
+    // Non-admin also blocked on user ops.
+    for (const [route, method, body] of [
+      [`users/${playerUser.id}/kick`, 'POST', {}],
+      [`users/${playerUser.id}/kill`, 'POST', {}],
+      [`users/${playerUser.id}/heal`, 'POST', {}],
+      [`users/${playerUser.id}/teleport`, 'POST', { map: 'garden' }],
+      [`users/${playerUser.id}/reset-talents`, 'POST', {}],
+      [`users/${playerUser.id}/admin`, 'PATCH', { isAdmin: true }],
+    ]) {
+      assert.equal((await req(route, { method, token: player.token, body })).status, 403);
+    }
+
+    // Server status returns live map stats and null schedule.
+    const status0 = await (await req('server/status')).json();
+    assert.ok(status0.uptimeSeconds >= 0);
+    assert.equal(status0.scheduled, null);
+    assert.ok(status0.maps.some((m) => m.id === 'garden' && m.loaded));
+
+    // Schedule restart, inspect status, cancel, and verify 409 on duplicate cancel.
+    assert.equal((await req('server/restart', { method: 'POST', body: { delaySeconds: 999 } })).status, 400);
+    const sched = await req('server/restart', {
+      method: 'POST',
+      body: { delaySeconds: 60, reason: 'planned-check' },
+    });
+    assert.equal(sched.status, 200);
+    const schedBody = await sched.json();
+    assert.equal(schedBody.scheduled, true);
+    assert.equal(schedBody.mode, 'restart');
+    assert.ok(schedBody.auditId > 0);
+    const status1 = await (await req('server/status')).json();
+    assert.equal(status1.scheduled?.mode, 'restart');
+    assert.equal(status1.scheduled?.reason, 'planned-check');
+
+    const cancel1 = await req('server/cancel-restart', { method: 'POST', body: {} });
+    assert.equal(cancel1.status, 200);
+    assert.equal((await (await req('server/status')).json()).scheduled, null);
+    assert.equal((await req('server/cancel-restart', { method: 'POST', body: {} })).status, 409);
+
+    // Map clear-mobs, clear-drops, heal-all, and pyramid shift.
+    const clearMobs = await req('maps/garden/clear-mobs', { method: 'POST', body: { includeRare: false } });
+    assert.equal(clearMobs.status, 200);
+    assert.ok(typeof (await clearMobs.json()).cleared === 'number');
+    assert.equal((await req('maps/garden/clear-drops', { method: 'POST', body: {} })).status, 200);
+    assert.equal((await req('maps/garden/heal-all', { method: 'POST', body: {} })).status, 200);
+    assert.equal((await req('maps/garden/shift', { method: 'POST', body: {} })).status, 400);
+    assert.equal((await req('maps/pyramid/shift', { method: 'POST', body: {} })).status, 200);
+    assert.equal((await req('maps/pyramid/shift', { method: 'POST', body: {} })).status, 409);
+
+    // Self-demotion & self-kick strictly blocked.
+    assert.equal(
+      (await req(`users/${adminUser.id}/admin`, { method: 'PATCH', body: { isAdmin: false } })).status,
+      400,
+    );
+    assert.equal((await req(`users/${adminUser.id}/kick`, { method: 'POST', body: {} })).status, 400);
+
+    // Promote player to admin, verify access, then undo via audit log.
+    const promote = await req(`users/${playerUser.id}/admin`, { method: 'PATCH', body: { isAdmin: true } });
+    assert.equal(promote.status, 200);
+    const promoteBody = await promote.json();
+    assert.equal(promoteBody.isAdmin, true);
+    assert.equal((await req('server/status', { token: player.token })).status, 200);
+    assert.equal((await req(`audit/${promoteBody.auditId}/undo`, { method: 'POST', body: {} })).status, 200);
+    assert.equal((await req('server/status', { token: player.token })).status, 403);
+
+    // Reset talents with undo.
+    assert.equal((await req(`users/${playerUser.id}/reset-talents`, { method: 'POST', body: {} })).status, 400);
+    sql(database, 'UPDATE profiles SET experience=100000 WHERE account=?', [player.token]);
+    sql(database, 'INSERT INTO talents(account,id) VALUES(?,7)', [player.token]);
+    const resetTalents = await req(`users/${playerUser.id}/reset-talents`, { method: 'POST', body: {} });
+    assert.equal(resetTalents.status, 200);
+    const resetBody = await resetTalents.json();
+    assert.equal(sql(database, 'SELECT count(*) FROM talents WHERE account=?', [player.token])[0][0], 0);
+    const undoReset = await req(`audit/${resetBody.auditId}/undo`, { method: 'POST', body: {} });
+    assert.equal(undoReset.status, 200, await undoReset.clone().text());
+    assert.equal(sql(database, 'SELECT count(*) FROM talents WHERE account=?', [player.token])[0][0], 1);
+
+    // Offline player live ops cleanly return 409.
+    assert.equal((await req(`users/${playerUser.id}/kick`, { method: 'POST', body: {} })).status, 409);
+    assert.equal((await req(`users/${playerUser.id}/kill`, { method: 'POST', body: {} })).status, 409);
+    assert.equal((await req(`users/${playerUser.id}/heal`, { method: 'POST', body: {} })).status, 409);
+    assert.equal(
+      (await req(`users/${playerUser.id}/teleport`, { method: 'POST', body: { map: 'garden' } })).status,
+      409,
+    );
+
+    // End-to-end live graceful restart (exit code 42 -> serve.mjs automatic respawn).
+    const immediate = await req('server/restart', {
+      method: 'POST',
+      body: { delaySeconds: 0, reason: 'e2e-auto-respawn' },
+    });
+    assert.equal(immediate.status, 200);
+    // Wait for world_host to exit 42 and serve.mjs to respawn a fresh healthy backend.
+    let recovered = false;
+    const deadline = Date.now() + 12000;
+    await new Promise((r) => setTimeout(r, 350));
+    while (Date.now() < deadline) {
+      try {
+        const res = await req('server/status');
+        if (res.status === 200 && host.nativeLog.includes('"event":"server-restart"')) {
+          const st = await res.json();
+          if (st.scheduled === null) {
+            recovered = true;
+            break;
+          }
+        }
+      } catch {
+        /* backend restarting */
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.ok(recovered, 'Expected serve.mjs to respawn world_host after exit code 42');
+  } finally {
+    await host?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

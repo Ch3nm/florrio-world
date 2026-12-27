@@ -77,6 +77,7 @@
           <button id="spawn-tab" type="button" aria-pressed="false">刷怪</button>
           <button id="notices-tab" type="button" aria-pressed="false">系统通知</button>
           <button id="settings-tab" type="button" aria-pressed="false">全局设置</button>
+          <button id="ops-tab" type="button" aria-pressed="false">运维控制</button>
           <button id="audit-tab" type="button" aria-pressed="false">操作记录</button>
           <button id="performance-tab" type="button" aria-pressed="false">性能</button>
         </nav>
@@ -215,6 +216,27 @@
                     <button id="release-hel-garden" class="primary" type="button">解除禁足并送回花园</button>
                   </div>
                   <p id="hel-status" class="message" role="status" hidden></p>
+                </section>
+
+                <section id="user-ops-panel" class="editor-card user-ops-panel">
+                  <div class="section-heading">
+                    <h3>快捷操作</h3>
+                    <span id="user-ops-hint" class="muted"></span>
+                  </div>
+                  <div class="user-ops-row">
+                    <button id="user-op-heal" type="button" title="恢复满血或原地复活">满血 / 复活</button>
+                    <button id="user-op-kill" class="danger" type="button" title="击杀在线玩家花朵">强制击杀</button>
+                    <button id="user-op-kick" class="danger" type="button" title="断开在线连接（不封禁）">踢出在线</button>
+                  </div>
+                  <div class="user-ops-row user-ops-tp-row">
+                    <select id="user-op-map" aria-label="传送目标地图"></select>
+                    <button id="user-op-teleport" type="button">传送到地图</button>
+                  </div>
+                  <div class="user-ops-row">
+                    <button id="user-op-reset-talents" type="button">重置天赋</button>
+                    <button id="user-op-toggle-admin" type="button">设为管理员</button>
+                  </div>
+                  <p id="user-ops-status" class="message" role="status" hidden></p>
                 </section>
 
                 <form id="ban-form" class="ban-panel editor-card">
@@ -573,7 +595,7 @@
                       id="squad-level-limit"
                       type="number"
                       min="0"
-                      max="199"
+                      max="319"
                       step="1"
                       value="20"
                       required
@@ -839,6 +861,19 @@
                 <option value="settings">全局设置</option>
                 <option value="shop_refresh">商店刷新</option>
                 <option value="unique_cooldown">Unique 冷却</option>
+                <option value="server_restart">计划重启</option>
+                <option value="server_shutdown">计划关服</option>
+                <option value="server_cancel">取消启停</option>
+                <option value="clear_mobs">地图清怪</option>
+                <option value="clear_drops">地图清掉落</option>
+                <option value="heal_map">全图治疗</option>
+                <option value="pyramid_shift">金字塔换图</option>
+                <option value="kick">踢出玩家</option>
+                <option value="kill_player">击杀玩家</option>
+                <option value="heal_player">玩家治疗</option>
+                <option value="teleport">传送玩家</option>
+                <option value="admin_role">管理员权限</option>
+                <option value="reset_talents">重置天赋</option>
               </select>
               <label class="checkbox"><input id="audit-undoable-only" type="checkbox" />仅看可撤销</label>
               <span id="audit-count" class="result-count"></span>
@@ -861,6 +896,90 @@
               <p id="audit-empty" class="empty" hidden>暂无符合条件的操作记录</p>
             </div>
           </div>
+        </section>
+
+        <!-- ==================== OPS CONTROL VIEW ==================== -->
+        <section id="ops-view" hidden>
+          <div class="section-heading view-heading">
+            <div>
+              <h2>服务器与世界运维控制</h2>
+              <p class="muted">管理服务器优雅重启/关服倒计时，以及各地图实时清怪、清掉落、全体复活与金字塔换图。</p>
+            </div>
+          </div>
+          <p id="ops-status" class="message" role="status" hidden></p>
+
+          <div id="ops-scheduled-banner" class="ops-scheduled-banner" hidden>
+            <div class="ops-scheduled-info">
+              <strong id="ops-scheduled-title">已计划服务器操作</strong>
+              <span id="ops-scheduled-detail" class="muted"></span>
+            </div>
+            <button id="ops-cancel-lifecycle" type="button">取消计划</button>
+          </div>
+
+          <dl class="performance-overview">
+            <div class="kpi-card">
+              <dt>运行时长</dt>
+              <dd id="ops-uptime">—</dd>
+            </div>
+            <div class="kpi-card">
+              <dt>在线玩家 / 连接</dt>
+              <dd id="ops-online">—</dd>
+            </div>
+            <div class="kpi-card">
+              <dt>活跃地图</dt>
+              <dd id="ops-worlds">—</dd>
+            </div>
+            <div class="kpi-card">
+              <dt>野生怪 / 地面掉落</dt>
+              <dd id="ops-entities">—</dd>
+            </div>
+          </dl>
+
+          <section class="card ops-lifecycle-card">
+            <div class="section-heading">
+              <h3>进程启停控制</h3>
+              <span class="muted">倒计时期间会向全服广播红色提醒，并在结束前刷盘落库</span>
+            </div>
+            <div class="ops-lifecycle-controls">
+              <label for="ops-delay">倒计时（秒）</label>
+              <input id="ops-delay" type="number" min="0" max="300" step="1" value="10" />
+              <div class="quick-chips" aria-label="快捷倒计时">
+                <button type="button" class="chip-btn" data-ops-delay="0">立即</button>
+                <button type="button" class="chip-btn" data-ops-delay="10">10 秒</button>
+                <button type="button" class="chip-btn" data-ops-delay="30">30 秒</button>
+                <button type="button" class="chip-btn" data-ops-delay="60">60 秒</button>
+              </div>
+              <input id="ops-reason" type="text" maxlength="160" placeholder="原因说明（可选，会显示在全服公告与操作记录中）" aria-label="重启或关服原因" />
+            </div>
+            <div class="save-row compact-save">
+              <span class="muted">通过 serve.mjs 运行时重启会自动拉起；独立进程退出码为 42（重启）/ 0（关服）。</span>
+              <button id="ops-restart-btn" class="accent" type="button">重启服务器</button>
+              <button id="ops-shutdown-btn" class="danger" type="button">关闭服务器</button>
+            </div>
+          </section>
+
+          <section class="card ops-maps-card">
+            <div class="section-heading">
+              <h3>各地图实时控制</h3>
+              <span class="muted">仅对已加载的地图生效</span>
+            </div>
+            <div class="table-scroll">
+              <table class="ops-maps-table">
+                <thead>
+                  <tr>
+                    <th>地图</th>
+                    <th>状态</th>
+                    <th class="number">Tick</th>
+                    <th class="number">玩家</th>
+                    <th class="number">野生怪（稀有）</th>
+                    <th class="number">掉落物</th>
+                    <th>快捷操作</th>
+                  </tr>
+                </thead>
+                <tbody id="ops-maps-list"></tbody>
+              </table>
+            </div>
+          </section>
         </section>
 
         <!-- ==================== PERFORMANCE VIEW ==================== -->

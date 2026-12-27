@@ -457,6 +457,158 @@ void Sessions::notify_admin_message(const std::string& identity, std::string_vie
   }
 }
 
+ServerRuntimeStatus Sessions::server_runtime_status() const {
+  ServerRuntimeStatus status;
+  if (lifecycle_hooks_.uptime_seconds) {
+    status.uptime_seconds = lifecycle_hooks_.uptime_seconds();
+  }
+  if (lifecycle_hooks_.active_connections) {
+    status.active_connections = lifecycle_hooks_.active_connections();
+  }
+  if (lifecycle_hooks_.scheduled_lifecycle) {
+    status.scheduled = lifecycle_hooks_.scheduled_lifecycle();
+  }
+  status.online_players = online_identities().size();
+  std::map<std::string, const world::WorldInstance*> maps;
+  if (router_) {
+    for (const auto& [id, resource] : router_->maps()) {
+      (void)resource;
+      if (id == "crystal_room") continue;
+      maps.emplace(id, nullptr);
+    }
+    for (const auto& [id, instance] : router_->worlds()) {
+      if (id == "crystal_room" || id.starts_with("crystal_room:")) continue;
+      maps[id] = instance;
+    }
+  } else if (world_) {
+    maps.emplace(world_->map().map_id(), world_);
+  }
+  for (const auto& [id, instance] : maps) {
+    ServerRuntimeStatus::MapStats entry;
+    entry.id = id;
+    entry.loaded = instance != nullptr;
+    if (instance) {
+      ++status.active_worlds;
+      const auto counts = instance->admin_entity_counts();
+      entry.tick = instance->tick();
+      entry.players = counts.players;
+      entry.mobs = counts.mobs;
+      entry.rare_mobs = counts.rare_mobs;
+      entry.drops = counts.drops;
+      entry.entities = counts.entities;
+      entry.pyramid_changing = instance->pyramid_changing();
+      status.total_mobs += counts.mobs;
+      status.total_drops += counts.drops;
+    }
+    status.maps.push_back(std::move(entry));
+  }
+  return status;
+}
+
+bool Sessions::schedule_server_lifecycle(ScheduledLifecycle::Mode mode, std::uint32_t delay_seconds,
+                                         std::string reason, std::string requested_by) {
+  if (!lifecycle_hooks_.schedule_lifecycle) return false;
+  return lifecycle_hooks_.schedule_lifecycle(mode, delay_seconds, std::move(reason),
+                                             std::move(requested_by));
+}
+
+bool Sessions::cancel_server_lifecycle(std::string cancelled_by) {
+  if (!lifecycle_hooks_.cancel_lifecycle) return false;
+  return lifecycle_hooks_.cancel_lifecycle(std::move(cancelled_by));
+}
+
+Sessions::AdminActionOutcome Sessions::kick_admin_player(const std::string& identity,
+                                                         std::string_view reason) {
+  const auto account = account_from_token(identity);
+  const auto found = by_identity_.find(identity);
+  const auto state = found == by_identity_.end() ? nullptr : found->second.lock();
+  std::size_t closed = 0;
+  if (lifecycle_hooks_.kick_account) {
+    closed = lifecycle_hooks_.kick_account(account, reason.empty() ? "Kicked by administrator" : reason);
+  }
+  bool was_online = closed > 0;
+  if (state) {
+    was_online = was_online || !state->connections.empty() || state->playing;
+    leave_squad(identity);
+    if (state->world) {
+      state->world->expire_account(state->account);
+    }
+    state->playing = false;
+    state->spawn_pending = false;
+    state->transfer_pending = false;
+  }
+  if (!was_online) return {false, "player-offline", 0, {}};
+  return {true, {}, closed, state && state->world ? state->world->map().map_id() : std::string{}};
+}
+
+Sessions::AdminActionOutcome Sessions::kill_admin_player(const std::string& identity) {
+  const auto state = online(identity);
+  if (!state || !state->world || !state->playing) {
+    return {false, "player-not-playing", 0, {}};
+  }
+  if (!state->world->kill_player(state->account)) {
+    return {false, "player-not-alive", 0, state->world->map().map_id()};
+  }
+  return {true, {}, 1, state->world->map().map_id()};
+}
+
+Sessions::AdminActionOutcome Sessions::heal_admin_player(const std::string& identity) {
+  const auto state = online(identity);
+  if (!state || !state->world || !state->playing) {
+    return {false, "player-not-playing", 0, {}};
+  }
+  if (!state->world->heal_or_revive_player(state->account)) {
+    return {false, "player-not-playing", 0, state->world->map().map_id()};
+  }
+  social_notice(*state, "[ADMIN] 管理员为你恢复了满血 / 复活。");
+  return {true, {}, 1, state->world->map().map_id()};
+}
+
+Sessions::AdminActionOutcome Sessions::teleport_admin_player(const std::string& identity,
+                                                             const std::string& map_id,
+                                                             std::optional<core::Vec2> position) {
+  if (map_id.empty() || map_id == "crystal_room" || map_id.starts_with("crystal_room:") ||
+      map_id.starts_with("mound-")) {
+    return {false, "unknown-map", 0, {}};
+  }
+  const auto state = online(identity);
+  if (!state || !state->world) {
+    return {false, "player-offline", 0, {}};
+  }
+  if (!selectable_main_map(router_, world_, map_id)) {
+    return {false, "unknown-map", 0, {}};
+  }
+  if (state->world->map().map_id() == map_id) {
+    if (!state->playing) {
+      return {true, {}, 1, map_id};
+    }
+    const core::Vec2 dest = position ? *position : state->world->spawn_point();
+    const auto landed = state->world->teleport_player(state->account, dest);
+    if (!landed) {
+      return {false, "invalid-destination", 0, map_id};
+    }
+    state->entity_x = static_cast<float>(landed->x);
+    state->entity_y = static_cast<float>(landed->y);
+    social_notice(*state, "[ADMIN] 管理员已将你传送至 " + map_id + "。");
+    return {true, {}, 1, map_id};
+  }
+  if (!router_) {
+    return {false, "unknown-map", 0, {}};
+  }
+  if (state->playing) {
+    const auto op = router_->admin_teleport(
+        state->account, core::ConnectionId(state->control_connection), state->life, map_id,
+        position);
+    if (!op.committed()) {
+      return {false, std::string(transfer_reason_name(op.reason)), 0, map_id};
+    }
+  } else if (!router_->restore_map(state->account, map_id)) {
+    return {false, "unknown-map", 0, map_id};
+  }
+  social_notice(*state, "[ADMIN] 管理员已将你传送至地图 " + map_id + "。");
+  return {true, {}, 1, map_id};
+}
+
 bool Session::update_ban() {
   if (!state_->ban_until) return false;
   if (*state_->ban_until <= sessions_.unix_seconds()) {

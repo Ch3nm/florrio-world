@@ -751,6 +751,56 @@ std::size_t WorldInstance::despawn_mobs(std::span<const core::EntityId> heads) {
   return removed_heads;
 }
 
+WorldInstance::AdminEntityCounts WorldInstance::admin_entity_counts() const {
+  AdminEntityCounts counts;
+  counts.players = players_.present().size();
+  counts.rare_mobs = rare_mob_ids_.size();
+  counts.drops = drops_.size();
+  counts.entities = store_.size();
+  for (const auto& [id, value] : profiles_) {
+    if (value.kind != EntityKind::mob || value.owner_life.valid() ||
+        value.map_object != MapObjectKind::none || !store_.find(id)) {
+      continue;
+    }
+    const auto* brain = mob_brains_.find(id);
+    if ((brain && brain->leader.valid()) || value.health_owner.valid()) continue;
+    ++counts.mobs;
+  }
+  return counts;
+}
+
+std::size_t WorldInstance::clear_wild_mobs(bool include_rare) {
+  std::vector<core::EntityId> heads;
+  for (const auto& [id, value] : profiles_) {
+    if (value.kind != EntityKind::mob || value.owner_life.valid() ||
+        value.map_object != MapObjectKind::none || !store_.find(id)) {
+      continue;
+    }
+    if (!include_rare && value.rarity >= Rarity::super) continue;
+    const auto* brain = mob_brains_.find(id);
+    if ((brain && brain->leader.valid()) || value.health_owner.valid()) continue;
+    heads.push_back(id);
+  }
+  if (heads.empty()) return 0;
+  return despawn_mobs(heads);
+}
+
+std::size_t WorldInstance::clear_drops(bool include_map_pickups) {
+  std::vector<core::EntityId> targets;
+  targets.reserve(drops_.size());
+  for (const auto& drop : drops_) {
+    if (!store_.find(drop.entity)) continue;
+    if (!include_map_pickups) {
+      if (const auto* value = profile(drop.entity); value && value->map_pickup) continue;
+    }
+    targets.push_back(drop.entity);
+  }
+  if (targets.empty()) return 0;
+  interest_index_state_ = InterestIndex::unavailable;
+  erase_drops(targets);
+  return targets.size();
+}
+
 double WorldInstance::sample_mob_radius(Mob kind, Rarity rarity, double scale) {
   const auto& definition = mob_definition(kind);
   if (!definition.rarities[rarity]) {

@@ -609,7 +609,9 @@ try {
   await superCooldown.fill('300');
   const squadLimit = adminPage.locator('#squad-level-limit');
   assert.equal(await squadLimit.inputValue(), '20');
-  for (const invalid of ['', '-1', '1.5', '200']) {
+  await squadLimit.fill('319');
+  assert.equal(await squadLimit.evaluate((input) => input.checkValidity()), true);
+  for (const invalid of ['', '-1', '1.5', '320']) {
     await squadLimit.fill(invalid);
     assert.equal(await squadLimit.evaluate((input) => input.checkValidity()), false);
   }

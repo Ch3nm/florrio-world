@@ -435,6 +435,64 @@ AdminResult Guests::admin_release_hel(const std::string& actor, const std::strin
   return {true, {}, audit_id};
 }
 
+AdminResult Guests::admin_set_admin(const std::string& actor, const std::string& account,
+                                    bool is_admin) {
+  if (memory_) return {false, "unavailable-in-rift"};
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  if (!administrator(db_, actor)) return {false, "admin-required"};
+  if (actor == account && !is_admin) return {false, "cannot-demote-self"};
+  Statement find(db_,
+                 "SELECT g.is_admin,COALESCE(p.name,'') FROM guests g "
+                 "JOIN profiles p ON p.account=g.token WHERE g.token=?1",
+                 account);
+  if (find.step() != SQLITE_ROW) return {false, "unknown-user"};
+  const bool prev_is_admin = sqlite3_column_int(find.value, 0) != 0;
+  const auto target_name = column_text(find.value, 1);
+  if (prev_is_admin == is_admin) return {false, "empty-update"};
+  run(db_, "UPDATE guests SET is_admin=?2 WHERE token=?1", account, is_admin ? 1 : 0);
+  const std::string summary = is_admin ? "授予管理员权限" : "撤销管理员权限";
+  const std::string payload = "{\"kind\":\"admin_role_restore\",\"account\":" +
+                              core::quote_json(account) + ",\"prevIsAdmin\":" +
+                              (prev_is_admin ? "true" : "false") + "}";
+  const auto audit_id = insert_audit_row(db_, actor, "admin_role", summary,
+                                         public_account_id(account), target_name, true, payload);
+  transaction.commit();
+  return {true, {}, audit_id};
+}
+
+AdminResult Guests::admin_reset_talents(const std::string& actor, const std::string& account) {
+  if (memory_) return {false, "unavailable-in-rift"};
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  if (!administrator(db_, actor)) return {false, "admin-required"};
+  Statement find(db_,
+                 "SELECT COALESCE(name,''),experience,stars FROM profiles WHERE account=?1",
+                 account);
+  if (find.step() != SQLITE_ROW) return {false, "unknown-user"};
+  const auto target_name = column_text(find.value, 0);
+  const auto exp = sqlite3_column_int64(find.value, 1);
+  const auto stars = static_cast<std::uint32_t>(sqlite3_column_int64(find.value, 2));
+  const auto before_talents = read_talents(db_, account);
+  if (before_talents.empty()) return {false, "empty-update"};
+  const auto old_slots = read_equipment_slots(db_, account);
+  run(db_, "DELETE FROM talents WHERE account=?1", account);
+  const auto new_slots = core::talent_effects({}).slots;
+  remap_equipment(db_, account, old_slots, new_slots, InventoryCheck::required);
+  run(db_,
+      "UPDATE profiles SET version=CASE WHEN version<9223372036854775807 THEN version+1 "
+      "ELSE version END WHERE account=?1",
+      account);
+  const std::string summary =
+      "重置玩家天赋（共清除 " + std::to_string(before_talents.size()) + " 项已点天赋）";
+  const std::string payload = encode_user_restore_payload(
+      account, false, exp, false, stars, {}, true, before_talents);
+  const auto audit_id = insert_audit_row(db_, actor, "reset_talents", summary,
+                                         public_account_id(account), target_name, true, payload);
+  transaction.commit();
+  return {true, {}, audit_id};
+}
+
 StarterGrant Guests::starter_grant() const {
   if (memory_) return {1, {{1, 0, 4}, {5, 0, 1}}};
   std::lock_guard lock(mutex_);
@@ -1576,6 +1634,15 @@ UndoResult Guests::admin_undo_audit(const std::string& actor, std::int64_t id, d
       result.affected_tokens.push_back(account);
       result.restored_accounts = 1;
       result.hel_changed = true;
+    } else if (kind == "admin_role_restore") {
+      const auto& account = payload.at("account").as_string();
+      const bool prev_is_admin = payload.at("prevIsAdmin").as_bool();
+      if (actor == account && !prev_is_admin) return {false, "cannot-demote-self"};
+      Statement exists(db_, "SELECT 1 FROM guests WHERE token=?1", account);
+      if (exists.step() != SQLITE_ROW) return {false, "unknown-user"};
+      run(db_, "UPDATE guests SET is_admin=?2 WHERE token=?1", account, prev_is_admin ? 1 : 0);
+      result.affected_tokens.push_back(account);
+      result.restored_accounts = 1;
     } else if (kind == "starter_restore") {
       run(db_,
           "UPDATE starter_grant_config SET version=CASE WHEN version<9223372036854775807 "

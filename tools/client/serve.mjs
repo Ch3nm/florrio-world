@@ -326,85 +326,100 @@ export async function startWorldHost({
   }
   try {
     if (!staticOnly) {
-      child = spawn(
-        nativeBinary,
-        [
-          '--port',
-          '0',
-          ...(rift ? ['--rift'] : ['--database', database]),
-          ...(catalog === undefined ? [] : ['--catalog', catalog]),
-          '--origin',
-          backendOrigin,
-          '--world-threads',
-          String(worldThreads),
-          ...(tickMs === undefined ? [] : ['--tick-ms', String(tickMs)]),
-          ...(publishMs === undefined ? [] : ['--publish-ms', String(publishMs)]),
-          ...(tickPublishPipeline === undefined ? [] : ['--tick-publish-pipeline', tickPublishPipeline]),
-        ],
-        {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, ...(riftMainUrl === undefined ? {} : { WORLD_RIFT_MAIN_URL: riftMainUrl }) },
-        },
-      );
-      childExit = new Promise((resolve) => {
-        child.once('exit', resolve);
-        child.once('error', resolve);
-      });
-      await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Native host startup timeout')), 10000);
-        const fail = (error) => {
-          clearTimeout(timeout);
-          reject(error);
-        };
-        child.once('error', fail);
-        let started = false;
-        child.once('exit', (code) => {
-          backendPort = undefined;
-          if (!started) fail(new Error(`Native host exited ${code}: ${nativeLog}`));
-          else if (rift) void close();
+      const spawnArgs = [
+        '--port',
+        '0',
+        ...(rift ? ['--rift'] : ['--database', database]),
+        ...(catalog === undefined ? [] : ['--catalog', catalog]),
+        '--origin',
+        backendOrigin,
+        '--world-threads',
+        String(worldThreads),
+        ...(tickMs === undefined ? [] : ['--tick-ms', String(tickMs)]),
+        ...(publishMs === undefined ? [] : ['--publish-ms', String(publishMs)]),
+        ...(tickPublishPipeline === undefined ? [] : ['--tick-publish-pipeline', tickPublishPipeline]),
+      ];
+      const spawnOptions = {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ...(riftMainUrl === undefined ? {} : { WORLD_RIFT_MAIN_URL: riftMainUrl }) },
+      };
+      const launchNativeHost = () => {
+        const proc = spawn(nativeBinary, spawnArgs, spawnOptions);
+        child = proc;
+        let shutdownRequested = false;
+        childExit = new Promise((resolve) => {
+          proc.once('exit', resolve);
+          proc.once('error', resolve);
         });
-        let pending = '';
-        const log = (chunk) => {
-          nativeLog = (nativeLog + chunk).slice(-1024 * 1024);
-        };
-        for (const stream of [child.stdout, child.stderr]) {
-          stream.on('error', (error) => {
-            log(`Native host pipe error ${error.code}\n`);
-            if (!started) fail(error);
-          });
-        }
-        child.stdout.on('data', (chunk) => {
-          log(chunk);
-          pending += chunk;
-          const lines = pending.split('\n');
-          pending = lines.pop();
-          if (pending.length > 1024 * 1024) {
-            fail(new Error('Native host log line too long'));
-            return;
-          }
-          for (const line of lines) {
-            try {
-              const item = JSON.parse(line);
-              if (item.event === 'rift-rewards') riftPublicKey = item.publicKey;
-              if (
-                !started &&
-                item.event === 'listening' &&
-                Number.isInteger(item.port) &&
-                item.port > 0 &&
-                item.port <= 65535
-              ) {
-                backendPort = item.port;
-                started = true;
-                clearTimeout(timeout);
-                resolve();
-              }
-            } catch {
-              /* incomplete line */
+        return new Promise((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('Native host startup timeout')), 10000);
+          const fail = (error) => {
+            clearTimeout(timeout);
+            reject(error);
+          };
+          proc.once('error', fail);
+          let started = false;
+          proc.once('exit', (code) => {
+            if (child === proc) backendPort = undefined;
+            if (!started) {
+              fail(new Error(`Native host exited ${code}: ${nativeLog}`));
+              return;
             }
+            if (closePromise) return;
+            if (code === 42 && !rift) {
+              for (const socket of upstreamSockets) socket.destroy();
+              void launchNativeHost().catch((error) => {
+                nativeLog = `${nativeLog}Native host restart failed: ${error.message}\n`.slice(-1024 * 1024);
+              });
+              return;
+            }
+            if (rift || (shutdownRequested && code === 0)) void close();
+          });
+          let pending = '';
+          const log = (chunk) => {
+            nativeLog = (nativeLog + chunk).slice(-1024 * 1024);
+          };
+          for (const stream of [proc.stdout, proc.stderr]) {
+            stream.on('error', (error) => {
+              log(`Native host pipe error ${error.code}\n`);
+              if (!started) fail(error);
+            });
           }
+          proc.stdout.on('data', (chunk) => {
+            log(chunk);
+            pending += chunk;
+            const lines = pending.split('\n');
+            pending = lines.pop();
+            if (pending.length > 1024 * 1024) {
+              fail(new Error('Native host log line too long'));
+              return;
+            }
+            for (const line of lines) {
+              try {
+                const item = JSON.parse(line);
+                if (item.event === 'rift-rewards') riftPublicKey = item.publicKey;
+                if (item.event === 'server-shutdown') shutdownRequested = true;
+                if (
+                  !started &&
+                  item.event === 'listening' &&
+                  Number.isInteger(item.port) &&
+                  item.port > 0 &&
+                  item.port <= 65535
+                ) {
+                  backendPort = item.port;
+                  started = true;
+                  clearTimeout(timeout);
+                  resolve();
+                }
+              } catch {
+                /* incomplete line */
+              }
+            }
+          });
+          proc.stderr.on('data', log);
         });
-        child.stderr.on('data', log);
-      });
+      };
+      await launchNativeHost();
     }
   } catch (error) {
     await close();
