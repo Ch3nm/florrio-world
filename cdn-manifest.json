@@ -18,14 +18,14 @@
     {
       "path": "admin.css",
       "contentType": "text/css; charset=utf-8",
-      "bytes": 45387,
-      "sha256": "a67ddd005c8f3e1d78ec4f700ffb7a094aeedf68b3e7a19fb4a9a6574c952cfd"
+      "bytes": 45614,
+      "sha256": "3d058df844b055a971d38f1b85b42d755b989203cdd5fc71f1b0c23556771145"
     },
     {
       "path": "admin.js",
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 109405,
-      "sha256": "305d64f289679075a228fc2535449029dadd7831d1b11caac88116d0a4e6daa9"
+      "bytes": 109549,
+      "sha256": "5c67dba8713dcef512255cac87d277dcce3d13613741bbed536234a85f5fcaa0"
     },
     {
       "path": "android-chrome-192x192.png",
@@ -1740,8 +1740,8 @@
     {
       "path": "local.js",
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 104112,
-      "sha256": "3c67bd220d5d4c4e589b1f6029586ada87a83b4cd6baac92b9e811feca368476"
+      "bytes": 56093,
+      "sha256": "cc831ec7a6d5a7cca6ff9167769d589d7dc416056caeaf64aae9da679244228c"
     },
     {
       "path": "manifest.json",
