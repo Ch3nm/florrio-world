@@ -126,4 +126,136 @@ AccountResponse handle_chat_preferences_request(std::string_view method,
   }
   return {200, std::string("{\"superCraft\":") + (enabled->as_bool() ? "true}" : "false}")};
 }
+
+namespace {
+std::string preferences_json(const store::PlayerUiPreferences& prefs) {
+  return std::string("{\"autoSwitchTalents\":") + (prefs.auto_switch_talents ? "true" : "false") +
+         ",\"hideLowRarityDrops\":" + (prefs.hide_low_rarity_drops ? "true" : "false") + "}";
+}
+
+std::string talent_presets_json(const app::Sessions::TalentPresetsState& state) {
+  std::string out = "{\"activeSlot\":" + std::to_string(state.active_slot) + ",\"slots\":[";
+  for (std::uint32_t slot = 0; slot < 5; ++slot) {
+    if (slot > 0) out += ',';
+    const store::TalentPreset* found = nullptr;
+    for (const auto& preset : state.presets) {
+      if (preset.slot == slot) {
+        found = &preset;
+        break;
+      }
+    }
+    out += "{\"slot\":" + std::to_string(slot) + ",\"saved\":" + (found ? "true" : "false") +
+           ",\"count\":" + std::to_string(found ? found->talents.size() : std::size_t{}) +
+           ",\"talents\":[";
+    if (found) {
+      bool first = true;
+      for (const auto id : found->talents) {
+        if (!first) out += ',';
+        first = false;
+        out += std::to_string(id);
+      }
+    }
+    out += "]}";
+  }
+  out += "]}";
+  return out;
+}
+}  // namespace
+
+AccountResponse handle_preferences_request(std::string_view method, std::string_view authorization,
+                                           std::string_view content_type, std::string_view body,
+                                           store::Guests& guests, app::Sessions& sessions) {
+  if (method != "GET" && method != "POST") {
+    return error(405, "method-not-allowed");
+  }
+  const auto account = authenticated_account(authorization, guests);
+  if (account.empty()) {
+    return error(401, "invalid-token");
+  }
+  if (method == "GET") {
+    return {200, preferences_json(sessions.ui_preferences(account))};
+  }
+  if (auto failure = validate_json_body(body, content_type, 512)) {
+    return *failure;
+  }
+  core::JsonValue input;
+  try {
+    input = core::parse_json(body);
+  } catch (const core::JsonError&) {
+    return error(400, "invalid-request");
+  }
+  if (!input.is_object() || input.size() == 0 || input.size() > 2) {
+    return error(400, "invalid-request");
+  }
+  std::optional<bool> auto_switch;
+  std::optional<bool> hide_drops;
+  for (const auto& [key, val] : input.members()) {
+    if (!val.is_boolean()) return error(400, "invalid-request");
+    if (key == "autoSwitchTalents") auto_switch = val.as_bool();
+    else if (key == "hideLowRarityDrops") hide_drops = val.as_bool();
+    else return error(400, "invalid-request");
+  }
+  if (!auto_switch && !hide_drops) {
+    return error(400, "invalid-request");
+  }
+  if (!sessions.set_ui_preferences(account, auto_switch, hide_drops)) {
+    return error(401, "invalid-token");
+  }
+  return {200, preferences_json(sessions.ui_preferences(account))};
+}
+
+AccountResponse handle_talent_presets_request(std::string_view method,
+                                              std::string_view authorization,
+                                              std::string_view content_type, std::string_view body,
+                                              store::Guests& guests, app::Sessions& sessions) {
+  if (method != "GET" && method != "POST") {
+    return error(405, "method-not-allowed");
+  }
+  const auto account = authenticated_account(authorization, guests);
+  if (account.empty()) {
+    return error(401, "invalid-token");
+  }
+  if (method == "GET") {
+    return {200, talent_presets_json(sessions.talent_presets_state(account))};
+  }
+  if (auto failure = validate_json_body(body, content_type, 512)) {
+    return *failure;
+  }
+  core::JsonValue input;
+  try {
+    input = core::parse_json(body);
+  } catch (const core::JsonError&) {
+    return error(400, "invalid-request");
+  }
+  if (!input.is_object() || input.size() != 2) {
+    return error(400, "invalid-request");
+  }
+  const auto* action = input.find("action");
+  const auto* slot = input.find("slot");
+  if (!action || !action->is_string() || !slot || !slot->is_number()) {
+    return error(400, "invalid-request");
+  }
+  const auto& act = action->as_string();
+  if (act != "load" && act != "save" && act != "delete") {
+    return error(400, "invalid-request");
+  }
+  std::int64_t slot_num{};
+  try {
+    slot_num = slot->as_integer();
+  } catch (const core::JsonError&) {
+    return error(400, "invalid-request");
+  }
+  if (slot_num < 0 || slot_num > 4) {
+    return error(400, "invalid-request");
+  }
+  const auto state =
+      sessions.mutate_talent_preset(account, act, static_cast<std::uint32_t>(slot_num));
+  if (!state.ok) {
+    const unsigned status = state.error == "unknown-account" ? 401
+                            : state.error == "preset-not-found" ? 404
+                                                                : 409;
+    return error(status, state.error.empty() ? "talent-preset-failed" : state.error);
+  }
+  return {200, talent_presets_json(state)};
+}
 }  // namespace florr::net

@@ -97,6 +97,7 @@ struct LogicalSession {
   core::WorldInstanceId projected_guild_world;
   std::vector<core::AccountId> squad_accounts, guild_accounts;
   store::SocialSettings social_settings;
+  store::PlayerUiPreferences ui_preferences;
   bool hide_other_petals{};
   double chat_credit{8};
   std::chrono::steady_clock::time_point chat_refilled{std::chrono::steady_clock::now()};
@@ -426,6 +427,18 @@ class Sessions {
   }
   std::size_t broadcast_notice(std::string_view message, std::array<std::uint8_t, 3> color);
   bool set_super_craft_chat(const std::string& identity, bool enabled);
+  [[nodiscard]] store::PlayerUiPreferences ui_preferences(const std::string& identity) const;
+  bool set_ui_preferences(const std::string& identity, std::optional<bool> auto_switch_talents,
+                          std::optional<bool> hide_low_rarity_drops);
+  struct TalentPresetsState {
+    bool ok{true};
+    int active_slot{-1};
+    std::vector<store::TalentPreset> presets;
+    std::string error;
+  };
+  [[nodiscard]] TalentPresetsState talent_presets_state(const std::string& identity) const;
+  TalentPresetsState mutate_talent_preset(const std::string& identity, std::string_view action,
+                                          std::uint32_t slot);
   [[nodiscard]] bool rift_mode() const { return guests_.transient(); }
   bool join_rift(LogicalSession& state);
   bool revive_rift(LogicalSession& state);
