@@ -257,7 +257,7 @@ test(
           [{ map: 'unknown', areaPerMob: 1 }], [{ map: 'mound-1', areaPerMob: 1 }],
           [{ map: 'garden', areaPerMob: 1 }, { map: 'garden', areaPerMob: 2 }],
         ].map((areaPerMobOverrides) => ({ ...settings, areaPerMobOverrides })),
-        ...[-1, 201, 1.5, '1', null].map((initialLevel) => ({ ...settings, initialLevel })),
+        ...[-1, 321, 1.5, '1', null].map((initialLevel) => ({ ...settings, initialLevel })),
         ...[0, 1, 'true', null, [], {}].map((cancelMarkConfinement) => ({
           ...settings, cancelMarkConfinement,
         })),
@@ -289,7 +289,7 @@ test(
         ...[undefined, null, false, '2', 0, -1, 1.5, 4294967296, 1e100, [], {}].map(
           (baseDropMultiplier) => ({ ...settings, allowGuests: true, baseDropMultiplier }),
         ),
-        ...[null, false, '2', -1, 200, 1.5, 4294967296, 1e100, [], {}].map(
+        ...[null, false, '2', -1, 320, 1.5, 4294967296, 1e100, [], {}].map(
           (squadLevelLimit) => ({ ...settings, squadLevelLimit }),
         ),
       ]) {
@@ -374,7 +374,7 @@ test(
       })).status, 200);
       assert.equal((await profile(id)).ban, null);
       const catalog = await (await request('catalog')).json();
-      assert.equal(catalog.maxLevel, 200);
+      assert.equal(catalog.maxLevel, 320);
       assert.ok(catalog.petals.some((petal) => petal.type === 5 && petal.rarities.includes(0)));
       assert.ok(catalog.petals.find((petal) => petal.type === 94).forgeableUnique);
       assert.equal(catalog.petals.find((petal) => petal.type === 104).forgeableUnique, false);
@@ -492,7 +492,7 @@ test(
       assert.notEqual(user.version, originalVersion);
       for (const body of [
         '{',
-        { version: user.version, level: 201 },
+        { version: user.version, level: 321 },
         { version: user.version, level: 0 },
         { version: user.version, level: 2.5 },
         ...[-1, 4294967296, 1.5, '1', null, false].map((stars) => ({
@@ -522,6 +522,16 @@ test(
         assert.equal(user.experience, previous.experience);
         assert.deepEqual(user.inventory, previous.inventory);
         assert.equal((await request('users/' + id, { method: 'PATCH', body })).status, 409);
+      }
+      // Verify levels past the old 200 cap (up to 320) can be set and persisted cleanly.
+      for (const highLevel of [250, 320, 20]) {
+        const res = await request('users/' + id, {
+          method: 'PATCH',
+          body: { version: user.version, level: highLevel },
+        });
+        assert.equal(res.status, 200);
+        user = await profile(id);
+        assert.equal(user.level, highLevel);
       }
       // Inventory-only edits preserve XP between level thresholds.
       sql(database, 'UPDATE profiles SET experience=experience+1 WHERE account=?', [player.token]);

@@ -153,13 +153,13 @@ void token_migration(const std::filesystem::path& path) {
     florr::store::Guests guests(path);
     original = guests.register_account("MigratePetal", "old-password").token;
   }
-  execute(path, "DROP TABLE account_tokens; DELETE FROM schema_migrations WHERE version=46; "
+  execute(path, "DROP TABLE account_tokens; DELETE FROM schema_migrations WHERE version>=46; "
                 "PRAGMA user_version=45;");
   {
     florr::store::Guests guests(path);
     require(guests.account_for_token(original) == original &&
                 guests.account_token("MigratePetal", "old-password").token == original &&
-                scalar(path, "PRAGMA user_version") == 46,
+                scalar(path, "PRAGMA user_version") == 47,
             "Schema 45 upgrade must preserve existing credentials");
     replacement = guests.reset_password(original, "new-password").token;
   }
@@ -325,7 +325,7 @@ void migration(const std::filesystem::path& path) {
                 guests.register_account("NewAccount", "example-password").success &&
                 guests.world_settings().allow_guests &&
                 guests.world_settings().base_drop_multiplier == 1 &&
-                scalar(path, "PRAGMA user_version") == 46 &&
+                scalar(path, "PRAGMA user_version") == 47 &&
                 scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=15") == 1,
             "Schema 14 migration must preserve existing accounts without inventing passwords");
   }
@@ -397,7 +397,7 @@ void drop_settings_migration(const std::filesystem::path& path) {
     require(migrated.has_account(account) && migrated.is_admin(account) &&
                 migrated.world_settings().version == 1 && !migrated.world_settings().allow_guests &&
                 migrated.world_settings().base_drop_multiplier == 1 &&
-                scalar(path, "PRAGMA user_version") == 46 &&
+                scalar(path, "PRAGMA user_version") == 47 &&
                 scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=18") == 1,
             "Schema 17 upgrades must default to 1x and preserve policy, version and accounts");
     require(migrated.admin_update_settings(account, 1, false, 4294967295LL).committed &&
@@ -498,13 +498,20 @@ void initial_level_settings(const std::filesystem::path& path) {
           "New accounts default to zero XP");
   const auto guest = guests.identify("").token;
   require(guests.experience(guest) == 14 &&
-              guests.admin_update_settings(admin, 1, true, 1, std::nullopt, std::nullopt, 200).committed &&
+              guests.admin_update_settings(admin, 1, true, 1, std::nullopt, std::nullopt, 250).committed &&
               guests.admin_update_settings(admin, 2, true, 2).committed &&
-              guests.world_settings().initial_level == 200,
-          "Initial XP stops before promotion and partial settings updates preserve the level");
-  require(guests.experience(guests.identify("").token) == 43191237795805LL &&
+              guests.world_settings().initial_level == 250,
+          "Initial XP stops before promotion and partial settings updates preserve levels past 200");
+  const auto guest250 = guests.identify("").token;
+  require(florr::core::level_from_experience(guests.experience(guest250)) == 250 &&
+              guests.experience(guest250) == florr::core::level_experience_thresholds.at(250) - 1 &&
               guests.experience(guests.identify(guest).token) == 14 && guests.experience(admin) == 0,
-          "The level cap applies only to newly created accounts");
+          "Initial level past 200 applies only to newly created accounts");
+  require(guests.admin_update_settings(admin, 3, true, 2, std::nullopt, std::nullopt, 320).committed &&
+              guests.world_settings().initial_level == 320 &&
+              guests.experience(guests.identify("").token) ==
+                  florr::core::level_experience_thresholds.back(),
+          "Initial level supports up to the int64 ceiling (level 320)");
 }
 
 void squad_settings_migration(const std::filesystem::path& path) {
@@ -523,7 +530,7 @@ void squad_settings_migration(const std::filesystem::path& path) {
                     "version-conflict" &&
                 guests.squad_level_limit() == 7,
             "Squad settings and their simulation cache must change only after a versioned commit");
-    for (const std::int64_t invalid : {-1LL, 200LL, 4294967296LL}) {
+    for (const std::int64_t invalid : {-1LL, 320LL, 4294967296LL}) {
       require(guests.admin_update_settings(account, 1, true, 1, std::nullopt, invalid).error ==
                   "invalid-squad-level-limit" &&
                   guests.world_settings().version == 1 && guests.squad_level_limit() == 7 &&
@@ -577,13 +584,13 @@ void squad_settings_migration(const std::filesystem::path& path) {
             migrated.world_settings().squad_level_limit == 20 &&
             migrated.world_settings().version == 3 && !migrated.world_settings().allow_guests &&
             migrated.world_settings().base_drop_multiplier == 5 &&
-            scalar(path, "PRAGMA user_version") == 46 &&
+            scalar(path, "PRAGMA user_version") == 47 &&
             scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=26") == 1 &&
-            migrated.admin_update_settings(account, 3, false, 5, std::nullopt, 199).committed,
+            migrated.admin_update_settings(account, 3, false, 5, std::nullopt, 319).committed,
         "Schema 25 migration must seed the old limit and preserve policy, version and accounts");
   }
   florr::store::Guests reopened(path);
-  require(reopened.squad_level_limit() == 199 &&
+  require(reopened.squad_level_limit() == 319 &&
               scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=26") == 1,
           "The maximum usable level difference must persist across an idempotent reopen");
 }
