@@ -1723,6 +1723,31 @@
       }
     };
 
+    const isCloseButtonColor = (color) => {
+      const rgb = parseRgb(color);
+      if (!rgb) return false;
+      const [r, g, b] = rgb;
+      return r >= 105 && r > g * 1.25 && r > b * 1.25 && Math.abs(g - b) <= 55;
+    };
+
+    const isTopRightCloseBtn = (sq, rp) => (
+      Boolean(rp) &&
+      sq.width >= 12 && sq.width <= 44 &&
+      sq.height >= 12 && sq.height <= 44 &&
+      Math.abs(sq.width - sq.height) <= 5 &&
+      sq.right <= rp.right + 6 &&
+      sq.left >= rp.right - Math.max(80, rp.width * 0.22) &&
+      sq.top >= rp.top - 6 &&
+      sq.bottom <= rp.top + Math.max(80, rp.height * 0.22)
+    );
+
+    const matchesCachedCloseBtn = (cb, rp) => (
+      Boolean(cb && rp) &&
+      Math.abs((cb.panelRight ?? -1e9) - rp.right) <= 4 &&
+      Math.abs((cb.panelTop ?? -1e9) - rp.top) <= 4 &&
+      Math.abs((cb.panelWidth ?? -1e9) - rp.width) <= 6
+    );
+
     const drawTalentPresetButtons = (ctx, panel, closeBtn, now) => {
       if (!panel) return;
       void syncTalentPresets();
@@ -1730,28 +1755,31 @@
       const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
       if (alpha <= 0.05) return;
 
-      // Match the native red X close button size (~21px body + ~3px stroke = ~25px outer at 1x)
-      // and align directly vertically underneath X.
+      // Match the native red X close button size, border, radius, and horizontal center,
+      // placing buttons 1..5 directly vertically underneath X.
       const u = Math.max(0.55, panel.width / 580);
-      const validClose = closeBtn && closeBtn.width >= 14 && closeBtn.width <= 38;
+      const validClose = closeBtn && closeBtn.width >= 12 && closeBtn.width <= 44;
       const borderW = validClose && closeBtn.lineWidth > 0
-        ? Math.max(2, Math.min(4.5, closeBtn.lineWidth))
+        ? Math.max(1.8, Math.min(4.5, closeBtn.lineWidth))
         : Math.max(2.2, 2.8 * u);
       const btnSize = validClose
-        ? Math.max(16, Math.min(34, (closeBtn.width + closeBtn.height) / 2))
+        ? Math.max(14, Math.min(34, (closeBtn.width + closeBtn.height) / 2))
         : Math.round(21.5 * u);
       const closeInset = Math.round(13 * u);
       const rawLeft = validClose
-        ? closeBtn.left
+        ? closeBtn.cx - btnSize / 2
         : panel.right - closeInset - btnSize - borderW * 0.5;
+      const maxVisibleLeft = ctx.canvas.width - btnSize - borderW * 0.5 - 2;
       const btnLeft = Math.max(
         panel.left + 8,
-        Math.min(rawLeft, ctx.canvas.width - btnSize - borderW - 6),
+        Math.min(rawLeft, maxVisibleLeft),
       );
-      const gap = Math.max(4, Math.round(btnSize * 0.28));
+      const visualGapTop = Math.max(4, Math.round(btnSize * 0.22));
+      const visualGapBtn = Math.max(3, Math.round(btnSize * 0.16));
+      const stepY = btnSize + borderW + visualGapBtn;
       const startTop = validClose
-        ? closeBtn.bottom + Math.max(5, Math.round(btnSize * 0.34))
-        : panel.top + closeInset + btnSize + borderW + Math.max(6, Math.round(btnSize * 0.36));
+        ? closeBtn.bottom + borderW + visualGapTop
+        : panel.top + closeInset + btnSize + borderW * 2 + visualGapTop;
       const radius = validClose && closeBtn.radius > 0
         ? closeBtn.radius
         : Math.max(3, Math.round(btnSize * 0.2));
@@ -1765,7 +1793,7 @@
         let hoveredBtn = null;
 
         for (let slot = 0; slot < 5; ++slot) {
-          const top = startTop + slot * (btnSize + gap);
+          const top = startTop + slot * stepY;
           const rect = {
             slot,
             left: btnLeft,
@@ -1821,7 +1849,7 @@
           left: btnLeft - borderW - 4,
           top: startTop - borderW - 4,
           right: btnLeft + btnSize + borderW + 4,
-          bottom: startTop + 5 * btnSize + 4 * gap + borderW + 4,
+          bottom: startTop + 4 * stepY + btnSize + borderW + 4,
           time: now,
         };
 
@@ -1864,7 +1892,7 @@
           const boxW = tw + padX * 2;
           const boxH = fSize + padY * 2;
           const boxX = Math.max(panel.left + 8, btnLeft + btnSize - boxW);
-          const boxY = startTop + 5 * (btnSize + gap) + Math.round(3 * u);
+          const boxY = startTop + 4 * stepY + btnSize + borderW + Math.round(4 * u);
           roundedPath(ctx, boxX, boxY, boxW, boxH, 5);
           ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
           ctx.fill();
@@ -1886,7 +1914,7 @@
     let lastSettingsSpec = null;
     let pendingTalentsSpec = null;
 
-    const flushUnclippedOverlays = (ctx) => {
+    const flushUnclippedOverlays = (ctx, forceTalents = false) => {
       if (pendingSettingsSpec && clipDepths.length <= pendingSettingsSpec.targetClips) {
         const spec = pendingSettingsSpec;
         pendingSettingsSpec = null;
@@ -1894,11 +1922,11 @@
         drawExtendedSettingsRows(ctx, spec);
       }
       if (pendingTalentsSpec && clipDepths.length <= pendingTalentsSpec.targetClips &&
-          (saveDepth <= pendingTalentsSpec.targetDepth || pendingTalentsSpec.closeBtn)) {
+          (pendingTalentsSpec.closeBtnReady || forceTalents || saveDepth === 0)) {
         const spec = pendingTalentsSpec;
         pendingTalentsSpec = null;
         talentsButtonsDrawnFrameAt = spec.now;
-        drawTalentPresetButtons(ctx, spec.panel, spec.closeBtn, spec.now);
+        drawTalentPresetButtons(ctx, spec.panel, spec.closeBtn || spec.cachedCloseBtn, spec.now);
       }
     };
 
@@ -1912,14 +1940,33 @@
       const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
       const lw = (Number(ctx.lineWidth) || 0) * scaleY;
 
-      if (width >= 14 && width <= 56 && height >= 14 && height <= 56 && Math.abs(width - height) <= 6) {
-        recentSmallSquares.push({
+      if (width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
+        const sq = {
           left, top, right, bottom, width, height,
           cx: (left + right) / 2, cy: (top + bottom) / 2,
           radius: radius * scaleY, lineWidth: lw,
           fillStyle: fill, strokeStyle: stroke, time: now,
-        });
+        };
+        recentSmallSquares.push(sq);
         if (recentSmallSquares.length > 128) recentSmallSquares.shift();
+        if (isCloseButtonColor(fill)) {
+          if (pendingTalentsSpec && isTopRightCloseBtn(sq, pendingTalentsSpec.panel)) {
+            pendingTalentsSpec.closeBtn = sq;
+            lastTalentsCloseBtn = {
+              ...sq,
+              panelRight: pendingTalentsSpec.panel.right,
+              panelTop: pendingTalentsSpec.panel.top,
+              panelWidth: pendingTalentsSpec.panel.width,
+            };
+          } else if (lastTalentsPanel && now - lastTalentsTitleAt <= 80 && isTopRightCloseBtn(sq, lastTalentsPanel)) {
+            lastTalentsCloseBtn = {
+              ...sq,
+              panelRight: lastTalentsPanel.right,
+              panelTop: lastTalentsPanel.top,
+              panelWidth: lastTalentsPanel.width,
+            };
+          }
+        }
       }
 
       if (width >= 180 && height >= 160) {
@@ -1976,20 +2023,48 @@
           drawExtendedSettingsRows(ctx, spec);
         }
       }
-      if (width >= 14 && width <= 56 && height >= 14 && height <= 56 && Math.abs(width - height) <= 6) {
+      if (width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
+        let matchedFill = null;
+        for (let i = recentSmallSquares.length - 1; i >= 0; --i) {
+          const prev = recentSmallSquares[i];
+          if (now - prev.time > 30) break;
+          if (Math.abs(prev.left - left) <= 2 && Math.abs(prev.top - top) <= 2 &&
+              Math.abs(prev.width - width) <= 2 && Math.abs(prev.height - height) <= 2) {
+            matchedFill = prev;
+            break;
+          }
+        }
         const sq = {
           left, top, right, bottom, width, height,
           cx: (left + right) / 2, cy: (top + bottom) / 2,
-          radius: radius * scaleY, lineWidth: lw, strokeStyle: stroke, time: now,
+          radius: radius > 0 ? radius * scaleY : (matchedFill?.radius || 0),
+          lineWidth: lw,
+          fillStyle: matchedFill?.fillStyle || '',
+          strokeStyle: stroke,
+          time: now,
         };
         recentSmallSquares.push(sq);
         if (recentSmallSquares.length > 128) recentSmallSquares.shift();
-        if (pendingTalentsSpec && !pendingTalentsSpec.closeBtn) {
-          const rp = pendingTalentsSpec.panel;
-          if (sq.right <= rp.right + 8 && sq.left >= rp.right - Math.max(70, rp.width * 0.2) &&
-              sq.top >= rp.top - 6 && sq.bottom <= rp.top + Math.max(70, rp.height * 0.2)) {
-            pendingTalentsSpec.closeBtn = sq;
+        const reddishClose = isCloseButtonColor(stroke) || isCloseButtonColor(sq.fillStyle);
+        if (reddishClose && pendingTalentsSpec && isTopRightCloseBtn(sq, pendingTalentsSpec.panel)) {
+          pendingTalentsSpec.closeBtn = sq;
+          pendingTalentsSpec.closeBtnReady = true;
+          lastTalentsCloseBtn = {
+            ...sq,
+            panelRight: pendingTalentsSpec.panel.right,
+            panelTop: pendingTalentsSpec.panel.top,
+            panelWidth: pendingTalentsSpec.panel.width,
+          };
+          if (clipDepths.length <= pendingTalentsSpec.targetClips) {
+            flushUnclippedOverlays(ctx);
           }
+        } else if (reddishClose && lastTalentsPanel && now - lastTalentsTitleAt <= 80 && isTopRightCloseBtn(sq, lastTalentsPanel)) {
+          lastTalentsCloseBtn = {
+            ...sq,
+            panelRight: lastTalentsPanel.right,
+            panelTop: lastTalentsPanel.top,
+            panelWidth: lastTalentsPanel.width,
+          };
         }
       }
     };
@@ -2067,22 +2142,31 @@
           for (let i = recentSmallSquares.length - 1; i >= 0; --i) {
             const sq = recentSmallSquares[i];
             if (now - sq.time > 60) break;
-            if (sq.right <= redPanel.right + 8 &&
-                sq.left >= redPanel.right - Math.max(70, redPanel.width * 0.2) &&
-                sq.top >= redPanel.top - 6 &&
-                sq.bottom <= redPanel.top + Math.max(70, redPanel.height * 0.2)) {
+            if ((isCloseButtonColor(sq.strokeStyle) || isCloseButtonColor(sq.fillStyle)) &&
+                isTopRightCloseBtn(sq, redPanel)) {
               closeBtn = sq;
               break;
             }
           }
-          lastTalentsCloseBtn = closeBtn;
+          if (closeBtn) {
+            lastTalentsCloseBtn = {
+              ...closeBtn,
+              panelRight: redPanel.right,
+              panelTop: redPanel.top,
+              panelWidth: redPanel.width,
+            };
+          }
+          const cachedCloseBtn = matchesCachedCloseBtn(lastTalentsCloseBtn, redPanel)
+            ? lastTalentsCloseBtn
+            : null;
           const targetClips = Math.max(0, clipDepths.length - 1);
           pendingTalentsSpec = {
             panel: redPanel,
             closeBtn,
+            cachedCloseBtn,
+            closeBtnReady: Boolean(closeBtn),
             now,
             targetClips,
-            targetDepth: Math.max(0, saveDepth - 1),
           };
           if (clipDepths.length === 0 && closeBtn) {
             flushUnclippedOverlays(ctx);
@@ -2217,7 +2301,9 @@
             pathCanvas = this.canvas;
             addPathPoint(this, x, y);
             addPathPoint(this, x + w, y + h);
-            const r = Array.isArray(radii) ? Number(radii[0]) : Number(radii);
+            const r = radii && typeof radii === 'object' && 'length' in radii
+              ? Number(radii[0])
+              : Number(radii);
             if (Number.isFinite(r) && r > 0) pathRadius = r;
           }
           return origRoundRect.call(this, x, y, w, h, radii);
@@ -2253,7 +2339,8 @@
       if (typeof origFill === 'function') {
         proto.fill = function (...args) {
           const res = origFill.apply(this, args);
-          if (!reentrant && this.canvas?.id === 'canvas' && hasValidPath(this.canvas)) {
+          const usesCurrentPath = args.length === 0 || typeof args[0] === 'string';
+          if (!reentrant && usesCurrentPath && this.canvas?.id === 'canvas' && hasValidPath(this.canvas)) {
             recordFilledBounds(this, pathMinX, pathMinY, pathMaxX, pathMaxY, pathRadius);
           }
           return res;
@@ -2263,7 +2350,8 @@
       if (typeof origStroke === 'function') {
         proto.stroke = function (...args) {
           const res = origStroke.apply(this, args);
-          if (!reentrant && this.canvas?.id === 'canvas' && hasValidPath(this.canvas)) {
+          const usesCurrentPath = args.length === 0;
+          if (!reentrant && usesCurrentPath && this.canvas?.id === 'canvas' && hasValidPath(this.canvas)) {
             recordStrokedBounds(this, pathMinX, pathMinY, pathMaxX, pathMaxY, pathRadius);
           }
           return res;
@@ -2376,10 +2464,13 @@
     const origPre = runtime.preMainLoop;
     runtime.preMainLoop = function (...args) {
       const now = performance.now();
-      if (lastTalentsPanel && now - lastTalentsTitleAt <= 80 && now - talentsButtonsDrawnFrameAt >= 12) {
-        const canvas = document.getElementById('canvas');
-        const ctx = canvas?.getContext?.('2d');
-        if (ctx) drawTalentPresetButtons(ctx, lastTalentsPanel, lastTalentsCloseBtn, now);
+      const canvas = document.getElementById('canvas');
+      const ctx = canvas?.getContext?.('2d');
+      if (ctx && pendingTalentsSpec && now - pendingTalentsSpec.now <= 80) {
+        flushUnclippedOverlays(ctx, true);
+      } else if (ctx && lastTalentsPanel && now - lastTalentsTitleAt <= 80 && now - talentsButtonsDrawnFrameAt >= 12) {
+        const cb = matchesCachedCloseBtn(lastTalentsCloseBtn, lastTalentsPanel) ? lastTalentsCloseBtn : null;
+        drawTalentPresetButtons(ctx, lastTalentsPanel, cb, now);
       }
       return origPre?.apply(this, args);
     };
