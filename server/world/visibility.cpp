@@ -205,6 +205,7 @@ HelScoreboard WorldInstance::hel_scoreboard() const {
   };
   result.leaders.reserve(10);
   players_.for_each_present([&](const auto& player) {
+    if (owner_account(player.account) != player.account) return;
     const auto* body = store_.find(player.body);
     const auto* flower = profile(player.body);
     if (player.phase != sim::PlayerPhase::alive || !body || !body->alive || !flower) return;
