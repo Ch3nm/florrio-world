@@ -146,6 +146,45 @@
         }
         render();
         timer = window.setInterval(render, 200);
+        // Build 52618cae in-place 2-byte LEB128 patches lifting the hardcoded 200 level cap
+        // in f869 (HUD XP bar), f2544 (updateExperience) and f5152 (profile XP bar) to the
+        // int64 ceiling (level 320, matching server/core/level_stats.hpp). Preserves streaming.
+        const levelCapPatches = [
+          { offset: 622677, expect: [0x41, 0xc7, 0x01], replace: [0x41, 0xbf, 0x02] },
+          { offset: 622947, expect: [0x41, 0xc7, 0x01], replace: [0x41, 0xbf, 0x02] },
+          { offset: 2829418, expect: [0x41, 0xc7, 0x01], replace: [0x41, 0xbf, 0x02] },
+          { offset: 2829678, expect: [0x41, 0xc8, 0x01], replace: [0x41, 0xc0, 0x02] },
+          { offset: 2829976, expect: [0x41, 0xc8, 0x01], replace: [0x41, 0xc0, 0x02] },
+          { offset: 4549051, expect: [0x41, 0xc7, 0x01], replace: [0x41, 0xbf, 0x02] },
+          { offset: 4549321, expect: [0x41, 0xc7, 0x01], replace: [0x41, 0xbf, 0x02] },
+        ].map((entry) => ({ ...entry, matched: [true, true, true] }));
+        let nextPatch = 0;
+        const patchEnabled = window.versionHash === '52618caec8c835bda88ce34c17aa6214ef3f7f84';
+        const patchWasmChunk = (chunk, startOffset) => {
+          if (!patchEnabled) return chunk;
+          const endOffset = startOffset + chunk.byteLength;
+          while (nextPatch < levelCapPatches.length &&
+              levelCapPatches[nextPatch].offset + 3 <= startOffset) {
+            ++nextPatch;
+          }
+          let out = chunk;
+          for (let i = nextPatch; i < levelCapPatches.length; ++i) {
+            const p = levelCapPatches[i];
+            if (p.offset >= endOffset) break;
+            for (let k = 0; k < 3; ++k) {
+              const abs = p.offset + k;
+              if (abs < startOffset || abs >= endOffset) continue;
+              const rel = abs - startOffset;
+              if (chunk[rel] !== p.expect[k]) {
+                p.matched[k] = false;
+              } else if (k > 0 && p.matched[0] && (k === 1 || p.matched[1])) {
+                if (out === chunk) out = new Uint8Array(chunk);
+                out[rel] = p.replace[k];
+              }
+            }
+          }
+          return out;
+        };
         const body = new ReadableStream({
           async pull(controller) {
             try {
@@ -155,8 +194,9 @@
                 stage(3, undefined, `Downloaded ${bytes(received)}`);
                 controller.close();
               } else {
+                const startOffset = received;
                 received += value.byteLength;
-                controller.enqueue(value);
+                controller.enqueue(patchWasmChunk(value, startOffset));
               }
             } catch (error) {
               window.clearInterval(timer);

@@ -6,7 +6,7 @@ const state = {
   users: [],
   usersPage: 0,
   usersPageSize: 10,
-  maxLevel: 200,
+  maxLevel: 320,
   selfId: '',
   catalog: [],
   mobs: [],
@@ -2724,7 +2724,6 @@ async function start() {
     state.maxLevel = result.maxLevel;
     state.selfId = result.selfId || '';
     $('level').max = result.maxLevel;
-    $('bulk-level').max = result.maxLevel;
     $('initial-level').max = result.maxLevel;
     $('squad-level-limit').max = result.maxLevel - 1;
     state.authorized = true;
