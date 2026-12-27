@@ -1193,6 +1193,16 @@
       { re: /^Thành viên \(\d+\)$/, format: (n, max) => `Thành viên (${n}/${max})` },
     ];
 
+    const leaveButtonLabels = new Set([
+      'Leave',
+      '离开',
+      '退出',
+      '脱退',
+      'Sair',
+      'Покинуть',
+      'Rời',
+    ]);
+
     const matchMembersHeader = (text) => {
       for (let i = 0; i < memberHeaderPatterns.length; ++i) {
         if (memberHeaderPatterns[i].re.test(text)) return memberHeaderPatterns[i];
@@ -1315,6 +1325,8 @@
     let cursorForced = false;
     let prevBtnRect = null;
     let nextBtnRect = null;
+    let lastGuildHeader = null;
+    let lastPagerDrawAt = -1e9;
     let lastPressAt = -1e9;
     const recentRowNames = [];
     const offscreenTexts = new WeakMap();
@@ -1427,7 +1439,7 @@
       return false;
     };
 
-    const drawPagerControls = (ctx, anchorRight, anchorCy, fontSize, now) => {
+    const drawPagerControls = (ctx, centerX, anchorCy, fontSize, now, leaveLeft = Infinity) => {
       if (!guildState.inGuild || guildState.pageCount <= 1) {
         prevBtnRect = null;
         nextBtnRect = null;
@@ -1436,10 +1448,10 @@
       const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
       if (alpha <= 0.01) return;
       const u = Math.max(0.45, fontSize / 16);
-      const btnW = 24 * u;
-      const btnH = 20 * u;
+      const btnW = 25 * u;
+      const btnH = 22 * u;
       const btnR = 4 * u;
-      const gap = 5 * u;
+      const gap = 6 * u;
       const pageLabel = `${guildState.page + 1}/${guildState.pageCount}`;
 
       reentrant = true;
@@ -1451,7 +1463,14 @@
         ctx.font = `700 ${labelSize}px Game, Ubuntu, Microsoft YaHei, sans-serif`;
         const labelW = ctx.measureText(pageLabel).width;
 
-        const leftStart = anchorRight + 10 * u;
+        const totalW = btnW + gap + labelW + gap + btnW;
+        let leftStart = centerX - totalW / 2;
+        if (Number.isFinite(leaveLeft)) {
+          const maxRight = leaveLeft - 28 * u;
+          if (leftStart + totalW > maxRight) {
+            leftStart = maxRight - totalW;
+          }
+        }
         const top = anchorCy - btnH / 2;
         const prevLeft = leftStart;
         const textCx = prevLeft + btnW + gap + labelW / 2;
@@ -1476,6 +1495,7 @@
           enabled: canNext,
           time: now,
         };
+        lastPagerDrawAt = now;
 
         const overPrev = pointerOnCanvas && canPrev &&
           pointerX >= prevBtnRect.left && pointerX <= prevBtnRect.right &&
@@ -1505,7 +1525,7 @@
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.lineJoin = 'round';
-          ctx.lineWidth = Math.max(1.5, labelSize * 0.22);
+          ctx.lineWidth = Math.max(1.5, labelSize * 0.2);
           ctx.strokeStyle = '#000000';
           ctx.fillStyle = enabled ? '#ffffff' : '#b8cccc';
           const cx = rect.left + btnW / 2;
@@ -1518,7 +1538,7 @@
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.lineJoin = 'round';
-        ctx.lineWidth = Math.max(1.5, labelSize * 0.24);
+        ctx.lineWidth = Math.max(1.5, labelSize * 0.2);
         ctx.strokeStyle = '#000000';
         ctx.fillStyle = '#ffffff';
         ctx.strokeText(pageLabel, textCx, anchorCy + 0.5 * u);
@@ -1528,6 +1548,16 @@
       } finally {
         reentrant = false;
       }
+    };
+
+    const maybeDrawFooterPager = (ctx, leaveBox, now) => {
+      if (!guildState.inGuild || !lastGuildHeader || now - lastGuildHeader.time > 60) return;
+      if (now - lastPagerDrawAt < 8) return;
+      const u = Math.max(0.45, lastGuildHeader.fontSize / 16);
+      if (leaveBox.cy <= lastGuildHeader.cy + 80 * u) return;
+      if (leaveBox.left <= lastGuildHeader.cx + 20 * u) return;
+      if (leaveBox.right > lastGuildHeader.cx + 380 * u) return;
+      drawPagerControls(ctx, lastGuildHeader.cx, leaveBox.cy, lastGuildHeader.fontSize, now, leaveBox.left);
     };
 
     const drawStyledReplacement = (ctx, text, box, font, fillStyle, strokeStyle, lineWidth, align = 'left') => {
@@ -1571,9 +1601,12 @@
         if (guildState.inGuild && guildState.totalMembers > 0) {
           const replacement = headerMatch.format(guildState.totalMembers, guildState.maxMembers);
           const replacedBox = measureBox(ctx, replacement, x, y, fontSize);
-          return { text: replacement, headerRight: replacedBox.right, headerCy: replacedBox.cy, fontSize: fontSize * box.scaleY };
+          return { text: replacement, headerCx: replacedBox.cx, headerCy: replacedBox.cy, fontSize: fontSize * box.scaleY };
         }
         return null;
+      }
+      if (leaveButtonLabels.has(trimmed)) {
+        return { text: null, leaveBox: box };
       }
       if (guildState.inGuild) {
         recordRowName(recentRowNames, trimmed, box.cy, box.right, now);
@@ -1606,9 +1639,12 @@
 
         if (this.canvas.id === 'canvas') {
           const resolved = resolveMainTextReplacement(this, trimmed, x, y, now);
-          const res = origFn.call(this, resolved ? resolved.text : rawText, x, y, ...rest);
-          if (isFill && resolved?.headerRight !== undefined) {
-            drawPagerControls(this, resolved.headerRight, resolved.headerCy, resolved.fontSize, now);
+          const textToDraw = resolved && resolved.text !== null ? resolved.text : rawText;
+          const res = origFn.call(this, textToDraw, x, y, ...rest);
+          if (isFill && resolved?.headerCx !== undefined) {
+            lastGuildHeader = { cx: resolved.headerCx, cy: resolved.headerCy, fontSize: resolved.fontSize, time: now };
+          } else if (isFill && resolved?.leaveBox) {
+            maybeDrawFooterPager(this, resolved.leaveBox, now);
           }
           return res;
         }
@@ -1619,6 +1655,7 @@
         const isSmallCache = this.canvas.width <= 320 && this.canvas.height <= 80;
         const headerMatch = matchMembersHeader(trimmed);
         const suffix = matchLeaderSuffix(trimmed);
+        const isLeaveButton = leaveButtonLabels.has(trimmed);
 
         if (!isSmallCache && guildState.inGuild) {
           let rowList = offscreenRowNames.get(this.canvas);
@@ -1648,7 +1685,7 @@
 
         const isRowName = guildState.inGuild &&
           (officerNameSet.has(trimmed.toLowerCase()) || trimmed.toLowerCase() === leaderNameLower);
-        if (headerMatch || suffix || isRowName) {
+        if (headerMatch || suffix || isLeaveButton || isRowName) {
           let list = offscreenTexts.get(this.canvas);
           if (!list) {
             list = [];
@@ -1656,7 +1693,13 @@
           }
           if (isSmallCache) list.length = 0;
           list.push({
-            kind: headerMatch ? 'members-header' : suffix ? 'leader-badge' : 'row-name',
+            kind: headerMatch
+              ? 'members-header'
+              : suffix
+                ? 'leader-badge'
+                : isLeaveButton
+                  ? 'leave-button'
+                  : 'row-name',
             text: trimmed,
             headerMatch,
             suffix,
@@ -1688,6 +1731,7 @@
           if (this.canvas.id === 'canvas') {
             if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
               recentRowNames.length = 0;
+              lastGuildHeader = null;
             }
           } else if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
             offscreenTexts.delete(this.canvas);
@@ -1757,12 +1801,17 @@
             if (guildState.inGuild && guildState.totalMembers > 0) {
               const replacement = entry.headerMatch.format(guildState.totalMembers, guildState.maxMembers);
               const drawn = drawStyledReplacement(
-                this, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'left',
+                this, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'center',
               );
-              drawPagerControls(this, drawn.right, box.cy, drawn.fontSize, now);
+              lastGuildHeader = { cx: box.cx, cy: box.cy, fontSize: drawn.fontSize, time: now };
               return;
             }
             return origDrawImage.apply(this, args);
+          }
+          if (entry.kind === 'leave-button') {
+            const res = origDrawImage.apply(this, args);
+            maybeDrawFooterPager(this, box, now);
+            return res;
           }
           if (entry.kind === 'leader-badge' && guildState.inGuild) {
             const shouldReplace = entry.suffix.prefix.length > 0
@@ -1780,12 +1829,16 @@
             }
           }
         } else {
+          const res = origDrawImage.apply(this, args);
           for (let i = 0; i < matched.length; ++i) {
             if (matched[i].kind === 'row-name') {
               const box = mapBox(matched[i]);
               recordRowName(recentRowNames, matched[i].text, box.cy, box.right, now);
+            } else if (matched[i].kind === 'leave-button') {
+              maybeDrawFooterPager(this, mapBox(matched[i]), now);
             }
           }
+          return res;
         }
         return origDrawImage.apply(this, args);
       };
