@@ -70,8 +70,10 @@ std::optional<WorldEntityView> WorldInstance::view(core::EntityId id) const {
                                             : 0;
   const auto unrevivable = unrevivable_until_.find(value->owner);
   const auto unrevivable_duration = unrevivable_duration_.find(value->owner);
-  const bool bandage_effect = value->status.undead(elapsed_) ||
-                              (!body->alive && value->status.undead_duration > 0);
+  const bool bandage_unrevivable =
+      !body->alive && value->status.undead_duration > 0 &&
+      unrevivable != unrevivable_until_.end() && unrevivable->second > elapsed_;
+  const bool bandage_effect = value->status.undead(elapsed_) || bandage_unrevivable;
   const bool dandelion_effect =
       value->status.heal_reduction_until > elapsed_ &&
       (!value->status.healing_debuffs.empty() || value->status.heal_reduction > 0);
@@ -235,8 +237,8 @@ std::array<PetalSlotStatus, active_loadout_slots>
 WorldInstance::petal_slot_status(core::LifeId life) const {
   std::array<PetalSlotStatus, active_loadout_slots> status{};
   if (const auto* player = players_.find_life(life)) {
-    if (const auto locked = locked_bandage_slot(player->account)) {
-      status[*locked].locked = true;
+    for (const auto locked : locked_equipment_slots(player->account)) {
+      if (locked < status.size()) status[locked].locked = true;
     }
   }
   if (const auto blocked = psionic_slots_.find(life); blocked != psionic_slots_.end()) {
@@ -274,7 +276,7 @@ WorldInstance::petal_slot_status(core::LifeId life) const {
       continue;
     }
     if (slot.behavior && slot.behavior->ability == PetalAbility::summon &&
-        slot.behavior->activation == PetalActivation::on_break) {
+        (slot.behavior->activation == PetalActivation::on_break || slot.kind == Petal::square)) {
       if (egg_copies[slot.loadout_slot]++ == 0) {
         current.health_fraction = 0;
         current.recharge_progress = 0;

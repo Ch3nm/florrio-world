@@ -863,8 +863,8 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
                 ? "{\"allowGuests\":true,\"rift\":true,\"rewardPublicKey\":" +
                       florr::core::quote_json(host.rift_signer->public_key()) + ",\"mainUrl\":" +
                       florr::core::quote_json(host.rift_main_url) +
-                      ",\"levelCap\":" + std::to_string(host.startup.progression.level_cap) +
-                      ",\"tpMultiplier\":" + std::to_string(host.startup.progression.tp_multiplier) +
+                      ",\"levelCap\":" + std::to_string(host.guests.progression().level_cap) +
+                      ",\"tpMultiplier\":" + std::to_string(host.guests.progression().tp_multiplier) +
                       ",\"catalog\":" +
                       host.startup.content->json() + "}"
                 : "{\"error\":\"method-not-allowed\"}");

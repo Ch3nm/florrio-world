@@ -2,6 +2,7 @@
 
 #include <sqlite3.h>
 
+#include "core/gameplay_tuning.hpp"
 #include "core/progression.hpp"
 #include "core/talents.hpp"
 #include "core/shop_rules.hpp"
@@ -149,6 +150,20 @@ struct WorldSettings {
   bool cancel_mark_confinement{};
   std::map<std::uint32_t, std::uint32_t> unique_fixed_cooldowns;
   ShopSettings shop;
+  core::GameplayTuning gameplay_tuning;
+  std::optional<std::uint32_t> level_cap;
+  std::optional<std::uint32_t> tp_multiplier;
+};
+
+enum class LevelAdjustMode { set, cap, delta, scale };
+
+struct BroadcastLevelResult {
+  bool committed{};
+  std::string error;
+  std::size_t affected_accounts{};
+  std::size_t talents_reset{};
+  std::int64_t audit_id{};
+  std::vector<std::string> affected_tokens;
 };
 
 struct AdminResult {
@@ -452,9 +467,12 @@ class Guests {
                                    std::uint32_t type, int rarity, double now = -1);
   explicit Guests(const std::filesystem::path& path, bool transient = false,
                   core::Progression progression = {});
-  [[nodiscard]] const core::Progression& progression() const { return progression_; }
+  [[nodiscard]] core::Progression progression() const {
+    return {progression_->level_cap.load(std::memory_order_relaxed),
+            progression_->tp_multiplier.load(std::memory_order_relaxed)};
+  }
   [[nodiscard]] std::uint32_t level(const std::string& token) const {
-    return progression_.level(experience(token));
+    return progression().level(experience(token));
   }
   ~Guests();
   Guests(const Guests&) = delete;
@@ -541,6 +559,11 @@ class Guests {
       const std::optional<std::vector<std::string>>& target_accounts, const std::string& summary,
       const std::string& scope_label, std::optional<std::size_t> random_count = std::nullopt,
       bool exclude_banned = false, double now = 0);
+  BroadcastLevelResult admin_broadcast_level(
+      const std::string& actor, LevelAdjustMode mode, double value,
+      const std::optional<std::vector<std::string>>& target_accounts, const std::string& summary,
+      const std::string& scope_label, bool reset_talents = false, bool exclude_banned = false,
+      double now = 0);
   AdminResult admin_record_audit(const std::string& actor, const std::string& action,
                                  const std::string& summary, const std::string& target_id,
                                  const std::string& target_name, bool undoable,
@@ -570,7 +593,10 @@ class Guests {
       std::optional<bool> cancel_mark_confinement = std::nullopt,
       const std::optional<std::map<std::uint32_t, std::uint32_t>>& unique_fixed_cooldowns =
           std::nullopt,
-      const std::optional<ShopSettings>& shop = std::nullopt);
+      const std::optional<ShopSettings>& shop = std::nullopt,
+      const std::optional<core::GameplayTuning>& gameplay_tuning = std::nullopt,
+      std::optional<std::uint32_t> level_cap = std::nullopt,
+      std::optional<std::uint32_t> tp_multiplier = std::nullopt);
   [[nodiscard]] std::vector<PublicUnique> public_uniques() const;
   AdminResult admin_update_unique(const std::string& actor, std::int64_t type,
                                   std::uint64_t forge_count, std::int64_t ready_at_ms,
@@ -593,8 +619,17 @@ class Guests {
   // Counts include equipped copies; all mutations serialize with pickup transactions.
   EconomyResult change_equipment(const std::string& token, const std::string& key,
                                  std::uint32_t operation, const std::vector<EquipmentEntry>& items,
+                                 std::optional<std::uint32_t> loadout_index,
+                                 std::span<const std::size_t> locked_slots);
+  EconomyResult change_equipment(const std::string& token, const std::string& key,
+                                 std::uint32_t operation, const std::vector<EquipmentEntry>& items,
                                  std::optional<std::uint32_t> loadout_index = std::nullopt,
-                                 std::optional<std::size_t> locked_slot = std::nullopt);
+                                 std::optional<std::size_t> locked_slot = std::nullopt) {
+    std::size_t single = locked_slot.value_or(0);
+    return change_equipment(token, key, operation, items, loadout_index,
+                            locked_slot ? std::span<const std::size_t>{&single, 1}
+                                        : std::span<const std::size_t>{});
+  }
   [[nodiscard]] PlayerSettings settings(const std::string& token) const;
   // Settings merge the supplied saved slots without consuming or equipping items.
   // A saved descriptor can outlive ownership; applying it still validates inventory.
@@ -714,8 +749,14 @@ class Guests {
   std::size_t clear_blocks(const std::string& actor);
 
  private:
+  struct SharedProgression {
+    std::atomic<std::uint32_t> level_cap{core::Progression{}.level_cap};
+    std::atomic<std::uint32_t> tp_multiplier{1};
+    SharedProgression(std::uint32_t cap, std::uint32_t mult)
+        : level_cap(cap), tp_multiplier(mult) {}
+  };
   explicit Guests(core::Progression progression);
-  const core::Progression progression_;
+  std::shared_ptr<SharedProgression> progression_;
   bool within_talent_budget(const core::TalentSet& talents, std::uint32_t level) const;
   class WalCheckpointer;
   std::unique_ptr<WalCheckpointer> checkpointer_;

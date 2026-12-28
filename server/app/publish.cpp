@@ -163,6 +163,23 @@ void Session::prepare_world_input() {
         }
         state_->follow_pending = true;
         state_->pending_input.reset();
+        if (!state_->transfer_pending && active.life.valid()) {
+          if (const auto* rec = world->players().find_life(active.life);
+              rec && rec->phase == sim::PlayerPhase::alive) {
+            const std::uint8_t held_buttons =
+                state_->last_input && (state_->last_input->buttons & 3u)
+                    ? static_cast<std::uint8_t>(state_->last_input->buttons & 3u)
+                    : state_->last_alive_buttons;
+            if (held_buttons) {
+              sim::PlayerInput carried = state_->last_input.value_or(sim::PlayerInput{});
+              carried.sequence = std::max<std::uint32_t>(1, carried.sequence);
+              carried.buttons = held_buttons;
+              carried.distance = 0;
+              state_->pending_input = carried;
+            }
+            state_->revive_input_pending = true;
+          }
+        }
         clear_petal_slots(*state_, state_->pending_deletions);
         state_->last_npc_interaction.clear();
       }
@@ -173,9 +190,24 @@ void Session::prepare_world_input() {
       state_->entity_handle = state_->base_player_handle;
       state_->follow_pending = true;
       state_->pending_input.reset();
+      state_->revive_input_pending = false;
       state_->last_confirmed_tick = 0;
       state_->receipt_floor = state_->transfer_pending
           ? std::numeric_limits<std::uint32_t>::max() : state_->world_tick + 1;
+      if (!state_->transfer_pending && base_record->phase == sim::PlayerPhase::alive) {
+        const std::uint8_t held_buttons =
+            state_->last_input && (state_->last_input->buttons & 3u)
+                ? static_cast<std::uint8_t>(state_->last_input->buttons & 3u)
+                : state_->last_alive_buttons;
+        if (held_buttons) {
+          sim::PlayerInput carried = state_->last_input.value_or(sim::PlayerInput{});
+          carried.sequence = std::max<std::uint32_t>(1, carried.sequence);
+          carried.buttons = held_buttons;
+          carried.distance = 0;
+          state_->pending_input = carried;
+        }
+        state_->revive_input_pending = true;
+      }
     }
     state_->life = base_record->life;
     state_->body = base_record->body;
@@ -190,6 +222,7 @@ void Session::prepare_world_input() {
     state_->world->enqueue_input(state_->active_connection(connection_), state_->life,
                                   *state_->pending_input);
     state_->pending_input.reset();
+    state_->revive_input_pending = false;
   }
 }
 

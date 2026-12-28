@@ -361,9 +361,99 @@ bool MapSpawnArea::contains(core::Vec2 position) const {
   return shape.contains(position, 1e-6);
 }
 
+std::vector<MapSpawnArea::SampleTriangle> triangulate_spawn_polygon(
+    std::span<const core::Vec2> polygon) {
+  if (polygon.size() < 3) return {};
+  std::vector<core::Vec2> ring;
+  ring.reserve(polygon.size());
+  for (const auto& pt : polygon) {
+    if (ring.empty() || (ring.back() - pt).squared_length() > 1e-9) {
+      ring.push_back(pt);
+    }
+  }
+  while (ring.size() >= 2 && (ring.front() - ring.back()).squared_length() <= 1e-9) {
+    ring.pop_back();
+  }
+  if (ring.size() < 3) return {};
+  double signed_area = 0.0;
+  for (std::size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+    signed_area += ring[j].x * ring[i].y - ring[j].y * ring[i].x;
+  }
+  if (std::abs(signed_area) < 1e-6) return {};
+  if (signed_area < 0) std::reverse(ring.begin(), ring.end());
+  const auto cross = [](core::Vec2 a, core::Vec2 b, core::Vec2 c) {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  };
+  const auto point_in_tri = [&](core::Vec2 p, core::Vec2 a, core::Vec2 b, core::Vec2 c) {
+    const double c1 = cross(a, b, p);
+    const double c2 = cross(b, c, p);
+    const double c3 = cross(c, a, p);
+    return c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9;
+  };
+  std::vector<std::size_t> indices(ring.size());
+  for (std::size_t i = 0; i < ring.size(); ++i) indices[i] = i;
+  std::vector<MapSpawnArea::SampleTriangle> triangles;
+  triangles.reserve(ring.size() - 2);
+  double total_area = 0.0;
+  std::size_t guard = ring.size() * ring.size();
+  while (indices.size() >= 3 && guard-- > 0) {
+    bool clipped = false;
+    const std::size_t n = indices.size();
+    for (std::size_t i = 0; i < n; ++i) {
+      const auto a = ring[indices[(i + n - 1) % n]];
+      const auto b = ring[indices[i]];
+      const auto c = ring[indices[(i + 1) % n]];
+      const double area2 = cross(a, b, c);
+      if (area2 <= 1e-9) continue;
+      bool contains_other = false;
+      for (std::size_t j = 0; j < n; ++j) {
+        if (j == i || j == (i + n - 1) % n || j == (i + 1) % n) continue;
+        const auto p = ring[indices[j]];
+        if ((p - a).squared_length() <= 1e-9 || (p - b).squared_length() <= 1e-9 ||
+            (p - c).squared_length() <= 1e-9) {
+          continue;
+        }
+        if (point_in_tri(p, a, b, c)) {
+          contains_other = true;
+          break;
+        }
+      }
+      if (contains_other) continue;
+      total_area += area2 * 0.5;
+      triangles.push_back({a, b, c, total_area});
+      indices.erase(indices.begin() + static_cast<std::ptrdiff_t>(i));
+      clipped = true;
+      break;
+    }
+    if (!clipped) break;
+  }
+  if (triangles.empty() || !(total_area > 0)) return {};
+  for (auto& tri : triangles) tri.cumulative_weight /= total_area;
+  triangles.back().cumulative_weight = 1.0;
+  return triangles;
+}
+
 core::Vec2 MapSpawnArea::sample_position(double horizontal, double vertical) const {
   if (point_spawn) {
     return points.front();
+  }
+  if (!sample_triangles.empty()) {
+    const double h = std::clamp(horizontal, 0.0, 1.0);
+    const double v = std::clamp(vertical, 0.0, 1.0);
+    auto it = std::lower_bound(sample_triangles.begin(), sample_triangles.end(), h,
+                               [](const SampleTriangle& tri, double val) {
+                                 return tri.cumulative_weight < val;
+                               });
+    if (it == sample_triangles.end()) it = sample_triangles.end() - 1;
+    const double prev = it == sample_triangles.begin() ? 0.0 : (it - 1)->cumulative_weight;
+    const double span = std::max(1e-12, it->cumulative_weight - prev);
+    double u = std::clamp((h - prev) / span, 0.0, 1.0);
+    double w = v;
+    if (u + w > 1.0) {
+      u = 1.0 - u;
+      w = 1.0 - w;
+    }
+    return it->a + (it->b - it->a) * u + (it->c - it->a) * w;
   }
   auto rectangle = bounds;
   if (!spawn_rectangles.empty()) {
@@ -485,6 +575,14 @@ GardenMap GardenMap::load_from_text(std::string_view text_value, std::string_vie
     if ((!area.point_spawn && !(area.area > 0)) || !std::isfinite(area.area) || area.density < 0 ||
         area.extra_spawn_delay < 0) {
       throw core::JsonError("Invalid spawn area, density or delay");
+    }
+    if (!area.point_spawn && area.points.size() >= 3 &&
+        std::holds_alternative<MapShape::Polygon>(area.shape.geometry)) {
+      const double box_area =
+          (area.bounds.max_x - area.bounds.min_x) * (area.bounds.max_y - area.bounds.min_y);
+      if (box_area > 0 && area.area < box_area * 0.35) {
+        area.sample_triangles = triangulate_spawn_polygon(area.points);
+      }
     }
     map.spawn_areas_.push_back(std::move(area));
   }

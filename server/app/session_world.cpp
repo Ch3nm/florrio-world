@@ -21,6 +21,17 @@ void Sessions::reload_spawn_area_settings() {
   }
 }
 
+void Sessions::reload_gameplay_tuning() {
+  const auto settings = guests_.world_settings(false);
+  world_->set_gameplay_tuning(settings.gameplay_tuning);
+  if (router_) {
+    for (const auto& [id, instance] : router_->worlds()) {
+      (void)id;
+      if (instance != world_) instance->share_spawn_settings(*world_);
+    }
+  }
+}
+
 namespace {
 void discard_world_projection(LogicalSession& state) {
   // Social effects retain their original ticks across a map transfer. Private

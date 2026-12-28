@@ -18,7 +18,7 @@ inline core::Vec2 world_interest_extents(const LogicalSession& state) {
 }
 
 inline core::Vec2 world_interest_center(const LogicalSession& state, core::Vec2 player_position) {
-  if (state.camera_glide && state.world_baseline && !state.spawn_pending) {
+  if (state.camera_glide_steps > 0 && state.world_baseline && !state.spawn_pending) {
     return {(player_position.x + static_cast<double>(state.entity_x)) * 0.5,
             (player_position.y + static_cast<double>(state.entity_y)) * 0.5};
   }

@@ -285,20 +285,28 @@ void WorldInstance::launch_petal(PetalAction& action) {
 }
 
 void WorldInstance::corrupt_summoned_beetles(core::LifeId life) {
+  sync_summoned_beetles(life);
+}
+
+void WorldInstance::sync_summoned_beetles(core::LifeId life) {
   // Follow only this flower's bounded Egg summon lists. The mutation keeps the
   // existing body, lifetime and exported Egg combat stats intact.
+  const InteractionRules interactions(*this);
+  const bool corrupted = interactions.corrupted(life);
+  const Mob desired = corrupted ? Mob::beetle_hel : Mob::beetle;
   for (const auto index : petal_indices(life)) {
     const auto& slot = petal_slots_[index];
     if (slot.kind != Petal::beetle_egg) continue;
     for (const auto entity : slot.summons) {
       auto* value = profile(entity);
-      if (!value || value->mob != Mob::beetle || value->owner_life != life || value->health <= 0) {
+      if (!value || (value->mob != Mob::beetle && value->mob != Mob::beetle_hel) ||
+          value->mob == desired || value->owner_life != life || value->health <= 0) {
         continue;
       }
-      value->mob = Mob::beetle_hel;
+      value->mob = desired;
       auto& brain = mob_brains_[entity];
-      brain.behavior = &behavior(Mob::beetle_hel);
-      brain.teleport_timer = elapsed_ + 2;
+      brain.behavior = &behavior(desired);
+      brain.teleport_timer = corrupted ? elapsed_ + 2 : 0;
     }
   }
 }
@@ -322,18 +330,36 @@ void WorldInstance::summon_from_petal(PetalAction& action) {
                                  : behavior_value.summon_kind;
     const bool continuous = slot.kind == Petal::stick || slot.kind == Petal::magic_stick;
     const bool magic = slot.kind == Petal::magic_stick;
-    // The native crown spawn payload explicitly names Mythic Mummy Beetles,
-    // including the Unique crown; its own tier does not select the summon tier.
-    const auto summon_rarity = slot.kind == Petal::pharaoh_crown ? Rarity::mythic : slot.rarity;
+    // Pharaoh Crown defaults to Ultra Mummy Beetles and supports live admin tuning.
+    auto summon_rarity =
+        slot.kind == Petal::pharaoh_crown
+            ? rarity_from_client(tick_tuning_.crown_summon_rarity).value_or(Rarity::ultra)
+            : slot.rarity;
+    if (slot.kind == Petal::pharaoh_crown &&
+        !mob_definition(summon_kind).rarities[summon_rarity]) {
+      summon_rarity = Rarity::ultra;
+    }
+    std::erase_if(slot.summons, [&](core::EntityId entity) {
+      const auto* mob = profile(entity);
+      return !mob || mob->health <= 0;
+    });
     if (continuous) {
       action.advance_orbit();
     }
+    if (slot.kind == Petal::square && !slot.summons.empty()) {
+      return;
+    }
+    if (slot.kind == Petal::pharaoh_crown) {
+      const auto max_alive =
+          static_cast<std::size_t>(std::max(1.0, behavior_value.param("maxAliveSummons", 6)));
+      if (slot.summons.size() >= max_alive) {
+        action.advance_orbit();
+        return;
+      }
+    }
     if (magic) {
-      const auto alive = std::ranges::count_if(slot.summons, [&](core::EntityId entity) {
-        const auto* mob = profile(entity);
-        return mob && mob->health > 0;
-      });
-      if (alive >= static_cast<long>(behavior_value.param("maxSummons", 20)) ||
+      if (slot.summons.size() >=
+              static_cast<std::size_t>(std::max(1.0, behavior_value.param("maxSummons", 20))) ||
           mana_[slot.owner_life] + 1e-9 < rarity_attribute(action.rules, "spawn_mana_cost", 0)) {
         return;
       }

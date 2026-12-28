@@ -94,7 +94,13 @@ struct Consumer {
         const auto tag = reader.varuint();
         if (tag == 11) message.arguments.push_back(reader.cstring());
         else if (tag == 3) message.arguments.push_back(std::to_string(reader.varuint() / 2));
-        else throw std::runtime_error("Unexpected social localization argument");
+        else if (tag == 7) message.arguments.push_back(std::to_string(reader.varuint()));
+        else if (tag == 10) message.arguments.push_back(std::to_string(reader.f64()));
+        else if (tag == 12 || tag == 15) {
+          const auto t = reader.varuint();
+          const auto r = reader.u8();
+          message.arguments.push_back(std::to_string(t) + ":" + std::to_string(r));
+        } else throw std::runtime_error("Unexpected social localization argument");
       }
       for (auto& component : message.color) component = reader.u8();
       if (apply) messages.push_back(std::move(message));
@@ -128,6 +134,13 @@ struct Consumer {
       (void)reader.take(reader.varuint());
     } else if (id == server_command::warp_start || id == server_command::warp_end) {
       // Cross-map ownership changes also terminate the original warp overlay.
+    } else if (id == server_command::hit_flash) {
+      (void)reader.u32();
+      (void)reader.u8();
+    } else if (id == server_command::combat_number) {
+      (void)reader.u32();
+      (void)reader.u8();
+      (void)reader.f32();
     } else {
       throw std::runtime_error("Unknown social test command " + std::to_string(id));
     }
@@ -1580,7 +1593,8 @@ void termite_mound_squad(const std::filesystem::path& path) {
   const core::Vec2 entrance{2500, 2500};
   jungle.bodies().find(jungle.players().find_account(entering)->body)->position = entrance;
   jungle.spawn_mob_from_catalog(world::Mob::termite_mound, world::Rarity::legendary, entrance);
-  router.step(0.001);
+  router.step(0.05);
+  router.step(1.0);
   auto* interior = router.world_for(entering);
   require(interior != &jungle && router.world_for(outside) == &jungle,
           "Only Bobby should enter the mound");
@@ -2431,6 +2445,13 @@ void dead_join_and_merge_squads(const std::filesystem::path& path) {
     clear({alice.get(), bob.get(), carol.get(), dana.get(), fifth.get()});
     // Carol (solo) requests to join Alice+Bob's 2-person squad.
     carol->control(client_command::squad_invite, wire::Writer{}.cstring("ReqBobby").bytes);
+    drain({alice.get(), bob.get(), carol.get()});
+    require(!bob->consumer.localized("UI/Squad/Invited2", {"ReqCarol"}) &&
+                !carol->consumer.localized("Chat/Squad/InviteSent", {"ReqBobby"}) &&
+                bob->consumer.has("ReqCarol requested to join your squad.") &&
+                carol->consumer.has("You requested to join ReqBobby's squad."),
+            "Solo join request must notify as a join request, not as being invited");
+    clear({alice.get(), bob.get(), carol.get()});
     bob->control(client_command::squad_accept);
     drain({alice.get(), bob.get(), carol.get()});
     require(sessions.reward_squad(carol->session.account()).size() == 3 &&
@@ -2461,7 +2482,8 @@ void dead_join_and_merge_squads(const std::filesystem::path& path) {
     drain({alice.get(), bob.get(), carol.get(), dana.get()});
   }
 
-  // 3. Merging two squads (2+2 succeeds; 3+2 rejected without dissolving either squad).
+  // 3. Merging two squads (2+2 succeeds with merge-request notices; 2+3 & 3+2 report clear reason;
+  //    accept-time 2+2->2+3 growth also reports clear reason and clears the pending invite).
   {
     auto a1 = named(sessions, guests, "MergeA1");
     auto a2 = named(sessions, guests, "MergeA2");
@@ -2475,8 +2497,15 @@ void dead_join_and_merge_squads(const std::filesystem::path& path) {
     b2->control(client_command::squad_accept);
     drain({a1.get(), a2.get(), b1.get(), b2.get(), c1.get()});
     clear({a1.get(), a2.get(), b1.get(), b2.get(), c1.get()});
-    // Merge 2+2 -> 4.
+    // Merge 2+2 -> 4 (must say merge request, never "Invited by").
     a1->control(client_command::squad_invite, wire::Writer{}.cstring("MergeB1").bytes);
+    drain({a1.get(), a2.get(), b1.get(), b2.get()});
+    require(!b1->consumer.localized("UI/Squad/Invited2", {"MergeA1"}) &&
+                !a1->consumer.localized("Chat/Squad/InviteSent", {"MergeB1"}) &&
+                a1->consumer.has("You requested to merge squads with MergeB1 (2+2).") &&
+                b1->consumer.has("MergeA1 requested to merge squads (2+2)."),
+            "Squad merge request must notify as a merge request, not as a normal invite");
+    clear({a1.get(), a2.get(), b1.get(), b2.get()});
     b1->control(client_command::squad_accept);
     drain({a1.get(), a2.get(), b1.get(), b2.get()});
     require(sessions.reward_squad(a1->session.account()).size() == 4 &&
@@ -2487,18 +2516,45 @@ void dead_join_and_merge_squads(const std::filesystem::path& path) {
     require(a1->consumer.has("merged-squad-hello") && a2->consumer.has("merged-squad-hello") &&
                 b1->consumer.has("merged-squad-hello") && !c1->consumer.has("merged-squad-hello"),
             "Squad chat must deliver across all members of a merged squad");
-    // Leave B2 to make squad A size 3, then form {B2, C1} size 2: merging 3+2 must be rejected.
+    // Leave B2 to make squad A size 3, then form {B2, C1} size 2: merging 3+2 or 2+3 must explain why.
     b2->control(client_command::squad_leave);
     b2->control(client_command::squad_invite, wire::Writer{}.cstring("MergeC1").bytes);
     c1->control(client_command::squad_accept);
     drain({a1.get(), a2.get(), b1.get(), b2.get(), c1.get()});
     clear({a1.get(), a2.get(), b1.get(), b2.get(), c1.get()});
     a1->control(client_command::squad_invite, wire::Writer{}.cstring("MergeB2").bytes);
+    b2->control(client_command::squad_invite, wire::Writer{}.cstring("MergeA1").bytes);
     drain({a1.get(), b2.get()});
-    require(a1->consumer.localized("Chat/CommandError/SquadFull") &&
+    require(a1->consumer.has("Cannot merge squads: combined size (3+2=5) exceeds the maximum of 4.") &&
+                b2->consumer.has("Cannot merge squads: combined size (2+3=5) exceeds the maximum of 4.") &&
                 sessions.reward_squad(a1->session.account()).size() == 3 &&
                 sessions.reward_squad(b2->session.account()).size() == 2,
-            "Merging squads exceeding four total members must be rejected cleanly");
+            "Merging 3+2 or 2+3 squads must report the combined-size limit clearly");
+    // Verify localized Chinese merge-overflow and join/merge request notices.
+    require(sessions.set_session_language(b2->identity, "zh_CN"), "Set zh_CN language");
+    clear({a1.get(), b2.get()});
+    b2->control(client_command::squad_invite, wire::Writer{}.cstring("MergeA1").bytes);
+    drain({a1.get(), b2.get()});
+    require(b2->consumer.has("无法合并小队：合并后总人数（2+3=5）超过上限 4 人。"),
+            "zh_CN player must receive localized Chinese merge-overflow reason");
+    // Verify accept-time race: two 2-person squads request merge, one grows to 3 before accept.
+    b1->control(client_command::squad_leave);
+    drain({a1.get(), a2.get(), b1.get(), b2.get(), c1.get()});
+    clear({a1.get(), a2.get(), b1.get(), b2.get(), c1.get()});
+    a1->control(client_command::squad_invite, wire::Writer{}.cstring("MergeB2").bytes);
+    drain({a1.get(), b2.get()});
+    require(b2->consumer.has("MergeA1申请合并小队（2+2）。"),
+            "zh_CN recipient must receive localized Chinese merge request notice");
+    b1->control(client_command::squad_invite, wire::Writer{}.cstring("MergeA1").bytes);
+    a1->control(client_command::squad_accept);
+    drain({a1.get(), a2.get(), b1.get(), b2.get(), c1.get()});
+    clear({b2.get()});
+    b2->control(client_command::squad_accept);
+    drain({b2.get()});
+    require(b2->consumer.has("无法合并小队：合并后总人数（2+3=5）超过上限 4 人。") &&
+                sessions.reward_squad(a1->session.account()).size() == 3 &&
+                sessions.reward_squad(b2->session.account()).size() == 2,
+            "Accepting a merge after one squad grows to 3 must report the clear merge-overflow reason");
   }
 }
 
@@ -2624,6 +2680,100 @@ void guild_officers_and_paging(const std::filesystem::path& path) {
   require(cmd_res.ok && cmd_res.state.officer_names.size() == 1,
           "execute_guild_command must run slash officer commands on the live session");
 }
+
+void multilingual_loot_status_and_revive_buttons(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  const auto catalog = std::make_shared<const world::WorldCatalog>(world::WorldCatalog::load(
+      std::filesystem::path(WORLD_SOURCE_ROOT) / "data/catalog/catalog.json"));
+  world::WorldInstance garden(core::WorldInstanceId(1), map("garden"), 1, catalog);
+  garden.enqueue_fixture("empty");
+  app::Sessions sessions(guests, &garden);
+  auto alice = named(sessions, guests, "Alice");
+  auto bob = named(sessions, guests, "Bobby");
+  alice->control(client_command::ready, {1});
+  bob->control(client_command::ready, {1});
+  garden.step(0.05);
+  drain({alice.get(), bob.get()});
+  // Form a 2-player squad and set Bobby's client language to Simplified Chinese.
+  alice->control(client_command::squad_invite, wire::Writer{}.cstring("Bobby").bytes);
+  bob->control(client_command::squad_accept);
+  sessions.set_session_language(bob->identity, "zh_CN");
+  drain({alice.get(), bob.get()});
+
+  // 1. Defeat a Super mob with unequal damage from Alice and Bobby; verify localized
+  // loot status + descending squad damage breakdown (1. Alice: ... / 2. Bobby: ...).
+  const auto* alice_rec = garden.players().find_account(alice->session.account());
+  const auto* bob_rec = garden.players().find_account(bob->session.account());
+  require(alice_rec && bob_rec, "Squad players must be alive in garden");
+  const auto pos = garden.bodies().find(alice_rec->body)->position;
+  garden.bodies().find(bob_rec->body)->position = pos + core::Vec2{40, 0};
+  const auto boss =
+      garden.spawn_mob_from_catalog(world::Mob::spider, world::Rarity::super, pos + core::Vec2{500, 0});
+  const double boss_hp = garden.profile(boss)->max_health;
+  garden.profile(boss)->damage = 0;
+  clear({alice.get(), bob.get()});
+  // Alice deals 70%, Bobby deals 30% + kill blow via projectiles.
+  const auto p1 = garden.spawn_entity(world::EntityKind::projectile, "a-hit",
+                                      pos + core::Vec2{500, 0}, 5, 1000,
+                                      alice_rec->account, alice_rec->life);
+  garden.profile(p1)->damage = boss_hp * 0.70;
+  garden.profile(p1)->lifetime = 1;
+  garden.step(0.05);
+  const auto p2 = garden.spawn_entity(world::EntityKind::projectile, "b-hit",
+                                      pos + core::Vec2{500, 0}, 5, 1000,
+                                      bob_rec->account, bob_rec->life);
+  garden.profile(p2)->damage = boss_hp * 0.50;
+  garden.profile(p2)->lifetime = 1;
+  garden.step(0.05);
+  drain({alice.get(), bob.get()});
+  require(alice->consumer.has("Loot Received") &&
+              alice->consumer.has("1. Alice:") && alice->consumer.has("2. Bobby:"),
+          "English client must receive English loot status and ranked squad damage breakdown");
+  require(bob->consumer.has("\xE5\xB7\xB2\xE8\x8E\xB7\xE5\xBE\x97\xE6\x8E\x89\xE8\x90\xBD") &&
+              bob->consumer.has("1. Alice:") && bob->consumer.has("2. Bobby:"),
+          "zh_CN client must receive Simplified Chinese loot status and ranked squad damage breakdown");
+
+  // 2. Invert Attack / Invert Defend held buttons must survive death + Yggdrasil revival
+  // even if a stale death-screen buttons=0 input arrives before the revive ACK.
+  const auto send_input = [](Client& client, std::uint8_t buttons, float dist = 0.0f) {
+    wire::Writer payload;
+    payload.varuint(buttons).f32(0.0f).f32(dist).u8(255).f32(1.0f);
+    client.control(client_command::input, payload.bytes);
+  };
+  alice->receipt();
+  send_input(*alice, 1);  // Invert Attack held ON
+  garden.step(0.05);
+  drain({alice.get()});
+  // Kill Alice and have Bobby rescue her via enqueue_rescue.
+  const auto dead_life = garden.players().find_account(alice->session.account())->life;
+  garden.enqueue_kill(dead_life);
+  garden.step(0.05);
+  drain({alice.get()});
+  garden.enqueue_rescue(bob_rec->controller, bob_rec->life, dead_life);
+  garden.step(0.05);
+  // Poll Alice WITHOUT sending receipt yet so receipt_floor is raised and pending_input is queued.
+  alice->poll(false);
+  // Before Alice sends receipt (simulating in-flight death-screen frame), send buttons=0!
+  send_input(*alice, 0, 10.0f);
+  // Now Alice acknowledges the revive snapshot and polls so prepare_world_input flushes pending_input.
+  alice->receipt();
+  alice->poll();
+  garden.step(0.05);
+  const auto* revived_alice = garden.players().find_account(alice->session.account());
+  require(revived_alice && revived_alice->phase == florr::sim::PlayerPhase::alive,
+          "Alice must be alive after Yggdrasil revival");
+  bool extended = false;
+  for (const auto& st : garden.petal_states()) {
+    if (st.owner_life == revived_alice->life && st.entity.valid()) {
+      const auto* prof = garden.profile(st.entity);
+      if (prof && std::abs(prof->orbit_radius - garden.combat_rules().attack_radius) < 1e-6) {
+        extended = true;
+      }
+    }
+  }
+  require(extended,
+          "Held Invert Attack button must survive death and Yggdrasil revival despite pre-ACK death input");
+}
 }  // namespace
 int main() {
   try {
@@ -2652,6 +2802,7 @@ int main() {
     admin_chat_commands(temporary.path / "admin-chat-commands.sqlite");
     dead_join_and_merge_squads(temporary.path / "dead-join-merge.sqlite");
     guild_officers_and_paging(temporary.path / "guild-officers-paging.sqlite");
+    multilingual_loot_status_and_revive_buttons(temporary.path / "loot-revive.sqlite");
     std::cout << "Social channels, membership, validation, duplicate requests and pooled replay passed\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

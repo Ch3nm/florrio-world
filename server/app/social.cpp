@@ -33,6 +33,96 @@ namespace {
 // level/range thresholds.
 constexpr double nearby_radius = 2500;
 constexpr auto invitation_lifetime = std::chrono::seconds(60);
+constexpr std::array<std::uint8_t, 3> squad_notice_color{255, 148, 201};
+constexpr std::array<std::uint8_t, 3> squad_error_color{255, 210, 120};
+
+std::string squad_join_request_sent_text(std::string_view language, std::string_view target) {
+  if (language == "zh_CN") return "你申请加入" + std::string(target) + "的小队。";
+  if (language == "zh_TW") return "你申請加入" + std::string(target) + "的小隊。";
+  if (language == "ja_JP") return std::string(target) + "のスクワッドに参加申請しました。";
+  if (language == "pt_BR") return "Você pediu para entrar no time de " + std::string(target) + ".";
+  if (language == "ru_RU") {
+    return "Вы отправили запрос на вступление в команду игрока " + std::string(target) + ".";
+  }
+  if (language == "vi_VN") return "Bạn đã xin vào đội của " + std::string(target) + ".";
+  return "You requested to join " + std::string(target) + "'s squad.";
+}
+
+std::string squad_join_request_received_text(std::string_view language, std::string_view sender) {
+  if (language == "zh_CN") return std::string(sender) + "申请加入你的小队。";
+  if (language == "zh_TW") return std::string(sender) + "申請加入你的小隊。";
+  if (language == "ja_JP") return std::string(sender) + "がスクワッドへの参加を申請しています。";
+  if (language == "pt_BR") return std::string(sender) + " pediu para entrar no seu time.";
+  if (language == "ru_RU") return std::string(sender) + " просит принять в вашу команду.";
+  if (language == "vi_VN") return std::string(sender) + " xin vào đội của bạn.";
+  return std::string(sender) + " requested to join your squad.";
+}
+
+std::string squad_merge_request_sent_text(std::string_view language, std::string_view target,
+                                          std::size_t sender_size, std::size_t target_size) {
+  const auto sizes = std::to_string(sender_size) + "+" + std::to_string(target_size);
+  if (language == "zh_CN") return "你申请与" + std::string(target) + "的小队合并（" + sizes + "）。";
+  if (language == "zh_TW") return "你申請與" + std::string(target) + "的小隊合併（" + sizes + "）。";
+  if (language == "ja_JP") {
+    return std::string(target) + "のスクワッドに統合を申請しました（" + sizes + "）。";
+  }
+  if (language == "pt_BR") {
+    return "Você pediu para mesclar times com " + std::string(target) + " (" + sizes + ").";
+  }
+  if (language == "ru_RU") {
+    return "Вы отправили запрос на объединение команд с " + std::string(target) + " (" + sizes + ").";
+  }
+  if (language == "vi_VN") {
+    return "Bạn đã xin gộp đội với " + std::string(target) + " (" + sizes + ").";
+  }
+  return "You requested to merge squads with " + std::string(target) + " (" + sizes + ").";
+}
+
+std::string squad_merge_request_received_text(std::string_view language, std::string_view sender,
+                                              std::size_t sender_size, std::size_t target_size) {
+  const auto sizes = std::to_string(sender_size) + "+" + std::to_string(target_size);
+  if (language == "zh_CN") return std::string(sender) + "申请合并小队（" + sizes + "）。";
+  if (language == "zh_TW") return std::string(sender) + "申請合併小隊（" + sizes + "）。";
+  if (language == "ja_JP") {
+    return std::string(sender) + "がスクワッドの統合を申請しています（" + sizes + "）。";
+  }
+  if (language == "pt_BR") {
+    return std::string(sender) + " pediu para mesclar os times (" + sizes + ").";
+  }
+  if (language == "ru_RU") {
+    return std::string(sender) + " предлагает объединить команды (" + sizes + ").";
+  }
+  if (language == "vi_VN") {
+    return std::string(sender) + " xin gộp đội (" + sizes + ").";
+  }
+  return std::string(sender) + " requested to merge squads (" + sizes + ").";
+}
+
+std::string squad_merge_overflow_text(std::string_view language, std::size_t first_size,
+                                      std::size_t second_size, std::size_t capacity) {
+  const auto sum = std::to_string(first_size) + "+" + std::to_string(second_size) + "=" +
+                   std::to_string(first_size + second_size);
+  const auto cap = std::to_string(capacity);
+  if (language == "zh_CN") {
+    return "无法合并小队：合并后总人数（" + sum + "）超过上限 " + cap + " 人。";
+  }
+  if (language == "zh_TW") {
+    return "無法合併小隊：合併後總人數（" + sum + "）超過上限 " + cap + " 人。";
+  }
+  if (language == "ja_JP") {
+    return "スクワッドを統合できません：合計人数（" + sum + "）が上限の" + cap + "人を超えます。";
+  }
+  if (language == "pt_BR") {
+    return "Não é possível mesclar os times: o total (" + sum + ") excede o limite de " + cap + ".";
+  }
+  if (language == "ru_RU") {
+    return "Невозможно объединить команды: всего участников (" + sum + ") больше лимита " + cap + ".";
+  }
+  if (language == "vi_VN") {
+    return "Không thể gộp đội: tổng số thành viên (" + sum + ") vượt quá giới hạn " + cap + ".";
+  }
+  return "Cannot merge squads: combined size (" + sum + ") exceeds the maximum of " + cap + ".";
+}
 
 std::string_view trim(std::string_view value) {
   const auto first = value.find_first_not_of(" \t\r\n");
@@ -964,26 +1054,39 @@ bool Sessions::invite_squad(LogicalSession& state, const std::string& target) {
   }
   const auto membership = squad_members_.find(state.identity);
   const auto target_membership = squad_members_.find(target);
-  if (membership != squad_members_.end() && target_membership != squad_members_.end()) {
+  const bool sender_in_squad = membership != squad_members_.end();
+  const bool target_in_squad = target_membership != squad_members_.end();
+  std::size_t sender_size = 1;
+  std::size_t target_size = 1;
+  if (sender_in_squad && target_in_squad) {
     if (membership->second == target_membership->second) {
       queue_social(state, localized_notice("Chat/Squad/Error/AlreadyHasSquad"));
       return false;
     }
-    const auto sender_size = squads_.at(membership->second).members.size();
-    const auto target_size = squads_.at(target_membership->second).members.size();
+    sender_size = squads_.at(membership->second).members.size();
+    target_size = squads_.at(target_membership->second).members.size();
     if (sender_size + target_size > wire::limits::squad_capacity) {
-      queue_social(state, localized_notice(target_size >= wire::limits::squad_capacity
-                                               ? "Chat/CommandError/OtherPlayerSquadFull"
-                                               : "Chat/CommandError/SquadFull"));
+      if (sender_size >= wire::limits::squad_capacity) {
+        queue_social(state, localized_notice("Chat/CommandError/SquadFull"));
+      } else if (target_size >= wire::limits::squad_capacity) {
+        queue_social(state, localized_notice("Chat/CommandError/OtherPlayerSquadFull"));
+      } else {
+        queue_social(state, wire::notice_command(
+                                squad_merge_overflow_text(state.language, sender_size, target_size,
+                                                          wire::limits::squad_capacity),
+                                squad_error_color));
+      }
       return false;
     }
-  } else if (membership != squad_members_.end()) {
-    if (squads_.at(membership->second).members.size() >= wire::limits::squad_capacity) {
+  } else if (sender_in_squad) {
+    sender_size = squads_.at(membership->second).members.size();
+    if (sender_size >= wire::limits::squad_capacity) {
       queue_social(state, localized_notice("Chat/CommandError/SquadFull"));
       return false;
     }
-  } else if (target_membership != squad_members_.end()) {
-    if (squads_.at(target_membership->second).members.size() >= wire::limits::squad_capacity) {
+  } else if (target_in_squad) {
+    target_size = squads_.at(target_membership->second).members.size();
+    if (target_size >= wire::limits::squad_capacity) {
       queue_social(state, localized_notice("Chat/CommandError/OtherPlayerSquadFull"));
       return false;
     }
@@ -993,11 +1096,29 @@ bool Sessions::invite_squad(LogicalSession& state, const std::string& target) {
     queue_social(state, localized_notice("Chat/Squad/Error/PendingInvite"));
     return false;
   }
-  const auto squad_id = membership == squad_members_.end() ? 0 : membership->second;
+  const auto squad_id = sender_in_squad ? membership->second : std::uint64_t{0};
   squad_invites_[target] = {squad_id, state.identity, squad_scope(social_world(state)),
                            std::chrono::steady_clock::now() + invitation_lifetime};
-  queue_social(state, localized_notice("Chat/Squad/InviteSent", {display_name(*recipient)}));
-  queue_social(*recipient, localized_notice("UI/Squad/Invited2", {display_name(state)}));
+  if (sender_in_squad && target_in_squad) {
+    queue_social(state, wire::notice_command(
+                            squad_merge_request_sent_text(state.language, display_name(*recipient),
+                                                          sender_size, target_size),
+                            squad_notice_color));
+    queue_social(*recipient, wire::notice_command(
+                                 squad_merge_request_received_text(
+                                     recipient->language, display_name(state), sender_size, target_size),
+                                 squad_notice_color));
+  } else if (!sender_in_squad && target_in_squad) {
+    queue_social(state, wire::notice_command(
+                            squad_join_request_sent_text(state.language, display_name(*recipient)),
+                            squad_notice_color));
+    queue_social(*recipient, wire::notice_command(
+                                 squad_join_request_received_text(recipient->language, display_name(state)),
+                                 squad_notice_color));
+  } else {
+    queue_social(state, localized_notice("Chat/Squad/InviteSent", {display_name(*recipient)}));
+    queue_social(*recipient, localized_notice("UI/Squad/Invited2", {display_name(state)}));
+  }
   return true;
 }
 void Sessions::join_squad(Squad& squad, LogicalSession& state) {
@@ -1064,19 +1185,31 @@ void Sessions::accept_squad(LogicalSession& state) {
     return;
   }
   if (inviter_squad_id && recipient_squad_id) {
-    if (squads_.at(inviter_squad_id).members.size() +
-            squads_.at(recipient_squad_id).members.size() >
-        wire::limits::squad_capacity) {
-      queue_social(state, localized_notice("Chat/Squad/Error/Full"));
+    const auto inviter_size = squads_.at(inviter_squad_id).members.size();
+    const auto recipient_size = squads_.at(recipient_squad_id).members.size();
+    if (inviter_size + recipient_size > wire::limits::squad_capacity) {
+      squad_invites_.erase(invite);
+      if (inviter_size < wire::limits::squad_capacity &&
+          recipient_size < wire::limits::squad_capacity) {
+        queue_social(state, wire::notice_command(
+                                squad_merge_overflow_text(state.language, recipient_size,
+                                                          inviter_size,
+                                                          wire::limits::squad_capacity),
+                                squad_error_color));
+      } else {
+        queue_social(state, localized_notice("Chat/Squad/Error/Full"));
+      }
       return;
     }
   } else if (inviter_squad_id) {
     if (squads_.at(inviter_squad_id).members.size() >= wire::limits::squad_capacity) {
+      squad_invites_.erase(invite);
       queue_social(state, localized_notice("Chat/Squad/Error/Full"));
       return;
     }
   } else if (recipient_squad_id) {
     if (squads_.at(recipient_squad_id).members.size() >= wire::limits::squad_capacity) {
+      squad_invites_.erase(invite);
       queue_social(state, localized_notice("Chat/Squad/Error/Full"));
       return;
     }

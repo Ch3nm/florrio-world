@@ -260,6 +260,7 @@ void recorded_glass_attraction_motion() {
       "/tests/recording/fixtures/glass-attraction-motion.json");
   for (const auto& test : fixture.at("cases").items()) {
     auto world = make_world();
+    world->set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
     auto rules = world->combat_rules();
     rules.attack_radius = 280;
     rules.orbit_speed = test.at("angularSpeed").as_number();

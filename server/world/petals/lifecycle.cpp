@@ -405,8 +405,10 @@ void WorldInstance::break_petal(core::EntityId entity, PetalBreakCause cause) {
     if (summoned.valid()) slot.summons.push_back(summoned);
     const auto* player = players_.find_life(slot.owner_life);
     const double reload = player ? player_stats(player->life).reload_multiplier : 1;
-    const bool coral_pieces = slot.kind == Petal::coral && !slot.summons.empty();
-    slot.start_reload(summoned.valid() || coral_pieces ? 0 : slot.reload_seconds * reload);
+    const bool holds_summon =
+        summoned.valid() ||
+        ((slot.kind == Petal::coral || slot.kind == Petal::square) && !slot.summons.empty());
+    slot.start_reload(holds_summon ? 0 : slot.reload_seconds * reload);
   }
   erase_entity(entity);
   if (ankh_teleport) {

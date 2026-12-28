@@ -461,6 +461,7 @@ void WorldInstance::update_statuses(double dt, const TickTasks& tasks) {
     std::vector<DamageEvent> damage;
     std::vector<std::pair<core::EntityId, Notice>> notifications;
     std::vector<core::LifeId> expired_undead;
+    std::vector<core::LifeId> expired_corruption;
   };
   auto blocks = tasks.collect<Effects>(profiles_.slot_count(), 1024, [&](std::size_t slot,
                                                                        Effects& effects) {
@@ -472,7 +473,10 @@ void WorldInstance::update_statuses(double dt, const TickTasks& tasks) {
       return;
     }
     if (value.kind == EntityKind::player && value.status.undead_until > 0 &&
-        value.status.undead_until <= elapsed_ + 1e-9) {
+        (value.status.undead_until <= elapsed_ + 1e-9 ||
+         (tick_tuning_.unique_corruption_cancels_bandage &&
+          value.status.corrupted_until > elapsed_))) {
+      value.status.undead_until = elapsed_;
       value.health = 0;
       effects.expired_undead.push_back(body->life);
       return;
@@ -571,7 +575,12 @@ void WorldInstance::update_statuses(double dt, const TickTasks& tasks) {
       event.cause = DamageCause::poison;
       effects.damage.push_back(event);
     }
+    const bool was_aura_corrupted =
+        value.kind == EntityKind::player && value.status.corrupted_until > 0;
     value.status.expire(elapsed_);
+    if (was_aura_corrupted && value.status.corrupted_until == 0) {
+      effects.expired_corruption.push_back(body->life);
+    }
     if (value.kind == EntityKind::player && value.status.shield > 0) {
       // LOCAL-CHOICE: Shell establishes proportional shield decay, but the
       // recording/wiki do not identify its constant. Use a 0.1/s decay rate.
@@ -618,6 +627,7 @@ void WorldInstance::update_statuses(double dt, const TickTasks& tasks) {
     }
   }
   for (const auto& block : blocks) {
+    for (const auto life : block.expired_corruption) sync_summoned_beetles(life);
     for (const auto life : block.expired_undead) apply_death(life);
   }
 }

@@ -226,7 +226,8 @@ void WorldInstance::prepare_petals(PetalPass& pass, double dt, const TickTasks& 
       }
       if (((behavior_value.ability == PetalAbility::summon &&
             behavior_value.activation == PetalActivation::on_break) ||
-           slot.kind == Petal::coral) && !slot.summons.empty()) {
+           slot.kind == Petal::square || slot.kind == Petal::coral) &&
+          !slot.summons.empty()) {
         continue;
       }
       // A placed (ground) petal keeps the slot occupied without recharging.

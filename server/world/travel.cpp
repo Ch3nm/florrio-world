@@ -101,32 +101,51 @@ void WorldInstance::update_checkpoints() {
 }
 
 std::optional<TransferPlayer> WorldInstance::transfer_snapshot(core::AccountId account) const {
-  return transfer_snapshot_impl(account, {}, false);
+  return transfer_snapshot_impl(account, {}, TransferSnapshotMode::alive);
 }
 
 std::optional<TransferPlayer> WorldInstance::mark_transfer_snapshot(
     core::AccountId account, core::LifeId expected_life) const {
-  return transfer_snapshot_impl(account, expected_life, true);
+  return transfer_snapshot_impl(account, expected_life, TransferSnapshotMode::marked);
+}
+
+std::optional<TransferPlayer> WorldInstance::dead_transfer_snapshot(
+    core::AccountId account, core::LifeId expected_life) const {
+  return transfer_snapshot_impl(account, expected_life, TransferSnapshotMode::dead);
 }
 
 std::optional<TransferPlayer> WorldInstance::transfer_snapshot_impl(
-    core::AccountId account, core::LifeId expected_life, bool marked) const {
+    core::AccountId account, core::LifeId expected_life, TransferSnapshotMode mode) const {
   const auto* player = players_.find_account(account);
   const auto* body = player ? store_.find(player->body) : nullptr;
   const auto* value = body ? profile(body->id) : nullptr;
-  if (!player || !player->controller.valid() || !body || !value ||
-      (marked ? player->life != expected_life || player->phase != sim::PlayerPhase::dead ||
-                    !marked_lives_.contains(expected_life) || catalog_->rift_mode() ||
-                    map_->map_id() == "rift"
-              : player->phase != sim::PlayerPhase::alive || !body->alive || !(value->health > 0))) {
+  if (!player || !player->controller.valid() || !body || !value) {
     return {};
+  }
+  if (mode == TransferSnapshotMode::marked) {
+    if (player->life != expected_life || player->phase != sim::PlayerPhase::dead ||
+        !marked_lives_.contains(expected_life) || catalog_->rift_mode() ||
+        map_->map_id() == "rift") {
+      return {};
+    }
+  } else if (mode == TransferSnapshotMode::dead) {
+    if (player->life != expected_life || player->phase != sim::PlayerPhase::dead) {
+      return {};
+    }
+  } else {
+    if (player->phase != sim::PlayerPhase::alive || !body->alive || !(value->health > 0)) {
+      return {};
+    }
   }
   TransferPlayer result;
   result.account = account;
   result.connection = player->controller;
   result.life = player->life;
   result.position = body->position;
-  result.health = marked ? value->max_health : value->health;
+  result.dead = mode == TransferSnapshotMode::dead;
+  result.health = mode == TransferSnapshotMode::marked ? value->max_health
+                  : result.dead                        ? 0.0
+                                                       : value->health;
   result.max_health = value->max_health;
   result.name = value->name;
   result.loadout = initial_loadout(account);
@@ -135,7 +154,7 @@ std::optional<TransferPlayer> WorldInstance::transfer_snapshot_impl(
   result.rift_slots = talent_stats(account).slots;
   // A completed Mark starts a fresh life. Do not transport poison, Undead,
   // unrevivable timers, mana or Second Chance state from the corpse.
-  if (marked) {
+  if (mode == TransferSnapshotMode::marked) {
     return result;
   }
   result.hel_score_instance = id_;
@@ -146,10 +165,15 @@ std::optional<TransferPlayer> WorldInstance::transfer_snapshot_impl(
   if (const auto ready = second_chance_ready_.find(account); ready != second_chance_ready_.end()) {
     result.second_chance_remaining = std::max(0.0, ready->second - elapsed_);
   }
-  result.undead_remaining = std::max(0.0, value->status.undead_until - elapsed_);
+  result.undead_remaining = result.dead ? 0.0 : std::max(0.0, value->status.undead_until - elapsed_);
   result.undead_duration = value->status.undead_duration;
   result.undead_unrevivable = value->status.undead_unrevivable;
   result.undead_slot = value->status.undead_slot;
+  if (result.dead) {
+    result.death_appearance_flags = value->death_appearance_flags;
+    result.killer_mob = value->killer_mob;
+    result.poison_death = value->poison_death;
+  }
   if (const auto until = unrevivable_until_.find(account); until != unrevivable_until_.end()) {
     result.unrevivable_remaining = std::max(0.0, until->second - elapsed_);
   }
@@ -163,9 +187,13 @@ std::optional<TransferPlayer> WorldInstance::transfer_snapshot_impl(
   return result;
 }
 
-bool WorldInstance::can_receive_transfer(core::AccountId account, core::Vec2 position) const {
+bool WorldInstance::can_receive_transfer(core::AccountId account, core::Vec2 position,
+                                         bool allow_overlap) const {
   const auto* blockers = entity_query_index_ready_ ? &entity_query_index_ : nullptr;
-  if (!account.valid() || !position_available(position, player_radius, {}, blockers) ||
+  const bool space_ok = allow_overlap
+                            ? (position.finite() && !map_->blocked(position, player_radius))
+                            : position_available(position, player_radius, {}, blockers);
+  if (!account.valid() || !space_ok ||
       store_.size() + active_loadout_slots + 1 >= maximum_entities) {
     return false;
   }
@@ -177,11 +205,18 @@ bool WorldInstance::can_receive_transfer(core::AccountId account, core::Vec2 pos
 }
 
 std::optional<core::Vec2> WorldInstance::available_transfer_point(core::AccountId account,
-                                                                 core::Vec2 position) {
+                                                                 core::Vec2 position,
+                                                                 bool allow_overlap) {
+  if (allow_overlap) {
+    if (can_receive_transfer(account, position, true)) return position;
+    const core::QuadTree terrain_only(map_->bounds());
+    const auto point = free_near(position, player_radius, {}, &terrain_only);
+    return point && can_receive_transfer(account, *point, true) ? point : std::nullopt;
+  }
   // All landing rings run on the router thread before requests can resume.
   // Rebuild once if needed instead of scanning the entire world at each probe.
   const auto point = free_near(position, player_radius, {}, &live_index());
-  return point && can_receive_transfer(account, *point) ? point : std::nullopt;
+  return point && can_receive_transfer(account, *point, false) ? point : std::nullopt;
 }
 
 std::optional<core::Vec2> WorldInstance::available_mark_spawn(core::AccountId account) {
@@ -224,21 +259,35 @@ std::optional<core::Vec2> WorldInstance::available_mark_spawn(core::AccountId ac
 }
 
 bool WorldInstance::detach_transfer(core::AccountId account, core::LifeId expected_life) {
-  return detach_transfer_impl(account, expected_life, false);
+  return detach_transfer_impl(account, expected_life, TransferSnapshotMode::alive);
 }
 
 bool WorldInstance::detach_mark_transfer(core::AccountId account, core::LifeId expected_life) {
-  return detach_transfer_impl(account, expected_life, true);
+  return detach_transfer_impl(account, expected_life, TransferSnapshotMode::marked);
+}
+
+bool WorldInstance::detach_dead_transfer(core::AccountId account, core::LifeId expected_life) {
+  return detach_transfer_impl(account, expected_life, TransferSnapshotMode::dead);
 }
 
 bool WorldInstance::detach_transfer_impl(core::AccountId account, core::LifeId expected_life,
-                                        bool marked) {
+                                        TransferSnapshotMode mode) {
   const auto* player = players_.find_account(account);
-  if (!player || player->life != expected_life ||
-      (marked ? player->phase != sim::PlayerPhase::dead || !marked_lives_.contains(expected_life)
-              : player->phase != sim::PlayerPhase::alive) ||
-      !player->controller.valid()) {
+  if (!player || player->life != expected_life || !player->controller.valid()) {
     return false;
+  }
+  if (mode == TransferSnapshotMode::marked) {
+    if (player->phase != sim::PlayerPhase::dead || !marked_lives_.contains(expected_life)) {
+      return false;
+    }
+  } else if (mode == TransferSnapshotMode::dead) {
+    if (player->phase != sim::PlayerPhase::dead) {
+      return false;
+    }
+  } else {
+    if (player->phase != sim::PlayerPhase::alive) {
+      return false;
+    }
   }
   const auto connection = player->controller;
   input_queue_.erase(connection);
@@ -257,24 +306,29 @@ bool WorldInstance::detach_transfer_impl(core::AccountId account, core::LifeId e
   remove_orphans();
   unrevivable_until_.erase(account);
   unrevivable_duration_.erase(account);
+  marked_lives_.erase(expected_life);
   record(event::TransferDetached{}, {}, expected_life, map_->spawn_point());
   interest_index_state_ = InterestIndex::unavailable;
   return true;
 }
 
-bool WorldInstance::accept_transfer(const TransferPlayer& incoming, core::Vec2 position) {
+bool WorldInstance::accept_transfer(const TransferPlayer& incoming, core::Vec2 position,
+                                    bool allow_overlap) {
   const auto valid_timer = [](double remaining, double duration) {
     return std::isfinite(remaining) && std::isfinite(duration) && remaining >= 0 &&
            duration >= remaining;
   };
-  if (!incoming.connection.valid() || !incoming.life.valid() || !(incoming.health > 0) ||
+  const bool valid_health = incoming.dead
+                                ? (incoming.health == 0 && incoming.max_health > 0)
+                                : (incoming.health > 0);
+  if (!incoming.connection.valid() || !incoming.life.valid() || !valid_health ||
       !std::isfinite(incoming.health) || !std::isfinite(incoming.max_health) ||
       !std::isfinite(incoming.mana) || incoming.mana < 0 ||
       !valid_timer(incoming.undead_remaining, incoming.undead_duration) ||
       !valid_timer(incoming.unrevivable_remaining, incoming.unrevivable_duration) ||
       !std::isfinite(incoming.undead_unrevivable) || incoming.undead_unrevivable < 0 ||
       (incoming.undead_slot && *incoming.undead_slot >= active_loadout_slots) ||
-      !can_receive_transfer(incoming.account, position)) {
+      !can_receive_transfer(incoming.account, position, allow_overlap)) {
     return false;
   }
   if (const auto* controlled = players_.find_connection(incoming.connection);
@@ -310,7 +364,7 @@ bool WorldInstance::accept_transfer(const TransferPlayer& incoming, core::Vec2 p
   value.kind = EntityKind::player;
   value.name = incoming.name;
   value.radius = player_radius;
-  value.health = incoming.health;
+  value.health = incoming.dead ? 0.0 : incoming.health;
   value.max_health = std::max(incoming.health, incoming.max_health);
   value.damage =
       level_base_stats(player_level(incoming.account)).body_damage *
@@ -319,8 +373,14 @@ bool WorldInstance::accept_transfer(const TransferPlayer& incoming, core::Vec2 p
   value.owner_life = result.life;
   value.hel_score = incoming.hel_score_instance == id_ || catalog_->rift_mode()
                         ? incoming.hel_score : 0;
-  value.status.invulnerable_until = elapsed_ + combat_rules_.respawn_protection;
-  if (incoming.undead_remaining > 0) {
+  value.status.invulnerable_until =
+      incoming.dead ? 0.0 : (elapsed_ + combat_rules_.respawn_protection);
+  if (incoming.dead) {
+    value.death_appearance_flags = incoming.death_appearance_flags;
+    value.killer_mob = incoming.killer_mob;
+    value.poison_death = incoming.poison_death;
+    value.status.undead_duration = incoming.undead_duration;
+  } else if (incoming.undead_remaining > 0) {
     value.status.undead_until = elapsed_ + incoming.undead_remaining;
     value.status.undead_duration = incoming.undead_duration;
     value.status.undead_unrevivable = incoming.undead_unrevivable;
@@ -334,12 +394,21 @@ bool WorldInstance::accept_transfer(const TransferPlayer& incoming, core::Vec2 p
     unrevivable_duration_.erase(incoming.account);
   }
   profiles_[result.body] = std::move(value);
-  refresh_entity_query(result.body);
-  mana_[result.life] = incoming.mana;
-  equip_initial_petals(result.life);
-  recompute_player_stats(result.life);
-  recharge_petals(result.life);
-  mana_[result.life] = std::clamp(mana_[result.life], 0.0, player_stats(result.life).max_mana);
+  if (incoming.dead) {
+    if (!players_.kill(result.life).ok) {
+      return false;
+    }
+    refresh_entity_query(result.body);
+    mana_[result.life] = 0;
+    recompute_player_stats(result.life);
+  } else {
+    refresh_entity_query(result.body);
+    mana_[result.life] = incoming.mana;
+    equip_initial_petals(result.life);
+    recompute_player_stats(result.life);
+    recharge_petals(result.life);
+    mana_[result.life] = std::clamp(mana_[result.life], 0.0, player_stats(result.life).max_mana);
+  }
   input_queue_.erase(incoming.connection);
   record(event::TransferAccepted{map_->map_id()}, result.body, result.life, position);
   interest_index_state_ = InterestIndex::unavailable;

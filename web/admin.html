@@ -280,7 +280,12 @@
                       <div class="level-row">
                         <label for="level">等级</label>
                         <input id="level" type="number" min="1" max="200" step="1" required />
-                        <button id="set-max-level" class="chip-btn" type="button" title="设为最高等级">满级</button>
+                        <div class="quick-chips" aria-label="快捷调级">
+                          <button type="button" class="chip-btn" data-user-level-op="set:100" title="设为 100 级">设100</button>
+                          <button type="button" class="chip-btn" data-user-level-op="half" title="当前等级减半">减半</button>
+                          <button type="button" class="chip-btn" data-user-level-op="delta:-50" title="降低 50 级">-50</button>
+                          <button id="set-max-level" class="chip-btn" type="button" title="设为最高等级">满级</button>
+                        </div>
                         <span id="experience" class="muted"></span>
                       </div>
                       <div class="level-row">
@@ -484,6 +489,88 @@
             </aside>
           </div>
           <p id="broadcast-status" class="message" role="status" hidden></p>
+
+          <div class="broadcast-layout broadcast-level-layout">
+            <form id="broadcast-level-form" class="card broadcast-card">
+              <fieldset id="broadcast-level-fields">
+                <div class="section-heading">
+                  <div>
+                    <h3>批量等级调整（全体 / 在线 / 指定玩家降级与设级）</h3>
+                    <p class="muted">支持给全部玩家、在线玩家或指定玩家降级、封顶、统一设级或按比例减半（配合「全局设置」中的天赋点倍率使用，例如全服封顶 100 级 + 天赋点 ×2）。</p>
+                  </div>
+                </div>
+
+                <div class="quick-chips broadcast-level-presets" aria-label="快捷调级方案">
+                  <span class="muted">快捷方案：</span>
+                  <button type="button" class="chip-btn accent" data-level-preset="all:cap:100">全服封顶 100 级（推荐）</button>
+                  <button type="button" class="chip-btn" data-level-preset="all:set:100">全服统一 100 级</button>
+                  <button type="button" class="chip-btn" data-level-preset="all:scale:0.5">全服等级减半 (×0.5)</button>
+                  <button type="button" class="chip-btn" data-level-preset="users:set:100">指定玩家设 100 级</button>
+                </div>
+
+                <div class="broadcast-section">
+                  <div class="level-row">
+                    <label for="blvl-scope">调整范围</label>
+                    <select id="blvl-scope">
+                      <option value="all">全部玩家</option>
+                      <option value="online">仅当前在线玩家</option>
+                      <option value="users">指定玩家（按昵称或公开 ID）</option>
+                    </select>
+                    <label for="blvl-mode">调整方式</label>
+                    <select id="blvl-mode">
+                      <option value="cap">封顶降级（仅高于目标等级者降至目标）</option>
+                      <option value="set">统一设为指定等级</option>
+                      <option value="delta">增减等级（填负数如 -100 表示降级）</option>
+                      <option value="scale">按比例缩放（如 0.5 表示减半）</option>
+                    </select>
+                    <label for="blvl-value">目标值</label>
+                    <input id="blvl-value" type="number" step="any" value="100" required />
+                  </div>
+                  <div id="blvl-users-wrap" class="blvl-users-wrap" hidden>
+                    <label for="blvl-users">
+                      指定玩家列表（每行一个，或用逗号 / 空格分隔，支持玩家昵称或公开 ID）
+                      <textarea id="blvl-users" rows="3" placeholder="例如：Crystal_awa, Player2&#10;或公开 ID"></textarea>
+                    </label>
+                  </div>
+                  <div class="level-row">
+                    <label class="checkbox"><input id="blvl-exclude-banned" type="checkbox" />排除封禁账号</label>
+                    <label class="checkbox" title="不勾选时，仅当降级后已点天赋超出新天赋点预算才自动重置；勾选则无论是否超预算均重置天赋"><input id="blvl-reset-talents" type="checkbox" />强制重置被调级玩家的天赋（不勾选则仅超预算时重置）</label>
+                  </div>
+                  <label class="broadcast-note-label" for="blvl-note">
+                    调级备注（可选，记入操作记录）
+                    <input id="blvl-note" type="text" maxlength="120" placeholder="例如：配合 2 倍天赋点将全服等级调整至 100 级" />
+                  </label>
+                </div>
+
+                <p id="blvl-summary" class="bulk-summary"></p>
+                <div class="save-row">
+                  <button id="blvl-submit" class="primary" type="submit">执行批量调级</button>
+                </div>
+              </fieldset>
+            </form>
+
+            <aside class="broadcast-side">
+              <div class="card">
+                <h3>降级与天赋点说明</h3>
+                <ul class="info-list">
+                  <li><strong>建议顺序</strong>：先在「全局设置」把<strong>天赋点倍率</strong>设为 <code>×2</code> 并保存，再在此处执行<strong>全服封顶 100 级</strong>或<strong>统一 100 级</strong>，这样 100 级 ≈ 原 200 级天赋点（398 vs 399），绝大多数玩家已点天赋可直接保留。</li>
+                  <li><strong>超预算保护</strong>：若个别玩家降级后已花费天赋点超出新预算，系统会自动重置该玩家天赋并整理装备栏。</li>
+                  <li><strong>一键撤销</strong>：调级记录每位玩家原经验与原天赋，可在下方或「操作记录」页一键完整回滚。</li>
+                </ul>
+              </div>
+              <div id="blvl-last-card" class="card broadcast-last-card" hidden>
+                <div class="section-heading">
+                  <h3>最近一次批量调级</h3>
+                  <span id="blvl-last-id" class="count-pill"></span>
+                </div>
+                <p id="blvl-last-text" class="muted"></p>
+                <div class="save-row compact-save">
+                  <button id="undo-last-blvl" class="danger" type="button">撤销本次调级</button>
+                </div>
+              </div>
+            </aside>
+          </div>
+          <p id="blvl-status" class="message" role="status" hidden></p>
         </section>
 
         <!-- ==================== NOTICES VIEW ==================== -->
@@ -619,10 +706,97 @@
                       required
                     />
                   </div>
+                  <div class="level-row">
+                    <label for="level-cap">等级上限</label>
+                    <input id="level-cap" type="number" min="1" max="320" step="1" value="200" required />
+                    <div class="quick-chips" aria-label="快捷等级上限">
+                      <button type="button" class="chip-btn" data-level-cap="200">200</button>
+                      <button type="button" class="chip-btn" data-level-cap="320">320</button>
+                    </div>
+                  </div>
+                  <div class="level-row">
+                    <label for="tp-multiplier">天赋点倍率</label>
+                    <input id="tp-multiplier" type="number" min="1" max="1000" step="1" value="1" required />
+                    <div class="quick-chips" aria-label="快捷天赋点倍率">
+                      <button type="button" class="chip-btn" data-tp-mult="1">&times;1</button>
+                      <button type="button" class="chip-btn" data-tp-mult="2">&times;2</button>
+                      <button type="button" class="chip-btn" data-tp-mult="3">&times;3</button>
+                    </div>
+                  </div>
+                  <p id="progression-preview" class="muted"></p>
+                  <p class="muted">保存后服务端立即生效并持久化；已在线玩家刷新游戏页后客户端显示新上限与天赋点倍率。<button id="open-batch-level" class="chip-btn" type="button">去批量调整/降低玩家等级 →</button></p>
                   <label class="checkbox guest-setting">
                     <input id="cancel-mark-confinement" type="checkbox" aria-describedby="mark-confinement-description" />是否取消 Mark 禁足
                   </label>
                   <p id="mark-confinement-description" class="muted">勾选后立即解除现有 Mark 禁足，后续 Mark 也不再禁足；取消勾选后，全稀有度新 Mark 统一禁足 300 秒（5 分钟）。</p>
+                </div>
+
+                <div class="card settings-card settings-card-wide">
+                  <div class="section-heading">
+                    <h3>实时玩法与物理参数 <span class="muted">保存后全图即时热更，无需重启</span></h3>
+                    <button id="reset-gameplay-tuning" class="chip-btn" type="button">恢复推荐默认</button>
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-crown-rarity">Pharaoh Crown 召唤稀有度</label>
+                    <select id="gt-crown-rarity">
+                      <option value="0">Common</option>
+                      <option value="1">Unusual</option>
+                      <option value="2">Rare</option>
+                      <option value="3">Epic</option>
+                      <option value="4">Legendary</option>
+                      <option value="5">Mythic</option>
+                      <option value="6" selected>Ultra（默认）</option>
+                      <option value="7">Super</option>
+                      <option value="8">Eternal</option>
+                      <option value="9">Unique</option>
+                    </select>
+                    <span class="muted">控制法老王冠召唤木乃伊甲虫的稀有度与属性。</span>
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-player-restitution">玩家碰撞弹性系数</label>
+                    <input id="gt-player-restitution" type="number" min="0" max="1.5" step="0.05" value="0.2" required />
+                    <label for="gt-player-base-kick">撞怪基础弹开</label>
+                    <input id="gt-player-base-kick" type="number" min="0" max="1000" step="10" value="60" required />
+                    <label for="gt-player-player-kick">玩家互撞弹开</label>
+                    <input id="gt-player-player-kick" type="number" min="0" max="1000" step="10" value="0" required />
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-petal-attraction-scale">花瓣轨道吸附倍率</label>
+                    <input id="gt-petal-attraction-scale" type="number" min="0.2" max="10" step="0.1" value="1.8" required />
+                    <label for="gt-petal-max-factor">花瓣远距拉回上限</label>
+                    <input id="gt-petal-max-factor" type="number" min="1" max="200" step="1" value="18" required />
+                    <span class="muted">越高跑路时花瓣越紧跟花朵，不易甩飞。</span>
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-petal-mass">花瓣质量倍率</label>
+                    <input id="gt-petal-mass" type="number" min="0.1" max="50" step="0.5" value="3.0" required />
+                    <label for="gt-moon-mass">Moon 质量倍率</label>
+                    <input id="gt-moon-mass" type="number" min="0.5" max="200" step="1" value="16" required />
+                    <label for="gt-heavy-mass">Heavy 质量倍率</label>
+                    <input id="gt-heavy-mass" type="number" min="0.5" max="200" step="1" value="12" required />
+                    <label for="gt-mob-mass">Mob 质量倍率</label>
+                    <input id="gt-mob-mass" type="number" min="0.1" max="50" step="0.1" value="1.5" required />
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-mound-charge">白蚁巢进入蓄力（秒）</label>
+                    <input id="gt-mound-charge" type="number" min="0" max="10" step="0.1" value="1.0" required />
+                    <label for="gt-spawn-exclusion">防刷脸安全半径</label>
+                    <input id="gt-spawn-exclusion" type="number" min="0" max="3000" step="50" value="500" required />
+                    <span class="muted">白蚁巢蓄力 0 表示触碰即入；默认 1 秒与传送门一致。</span>
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-loot-recipient-scale">掉落名额倍率</label>
+                    <input id="gt-loot-recipient-scale" type="number" min="0.25" max="20" step="0.25" value="1.0" required />
+                    <label for="gt-loot-threshold-scale">掉落伤害门槛倍率</label>
+                    <input id="gt-loot-threshold-scale" type="number" min="0" max="10" step="0.1" value="1.0" required />
+                    <span class="muted">门槛倍率 0 表示造成任意伤害均可参与掉落。</span>
+                  </div>
+                  <label class="checkbox guest-setting">
+                    <input id="gt-qcorr-locks-slot" type="checkbox" checked />Unique Corruption 装备后存活期间锁定不可卸下
+                  </label>
+                  <label class="checkbox guest-setting">
+                    <input id="gt-qcorr-cancels-bandage" type="checkbox" checked />被腐化（装备腐化或受 Unique Corruption 光环影响）立即取消 Bandage 假死直接死亡
+                  </label>
                 </div>
 
                 <div class="card settings-card settings-card-wide">
@@ -660,6 +834,7 @@
                     <label for="area-per-mob">每只怪物的默认面积基准</label>
                     <input id="area-per-mob" type="number" min="1" max="4294967295" step="1" value="1000000" required aria-describedby="area-per-mob-description" />
                     <span id="area-per-mob-description" class="muted">数值越小，怪物越密集。保存后立即调整目标数量，现存怪物继续保留。</span>
+                    <button id="open-spawn-zones" class="chip-btn" type="button">按单个刷怪区域精细调整（如 Ant Hell 分区） →</button>
                     <details class="spawn-area-details">
                       <summary>按地图设置面积基准 <span id="area-overrides-badge" class="count-pill"></span></summary>
                       <div class="override-tools">
@@ -767,6 +942,9 @@
               <div class="map-toolbar">
                 <label class="sr-only" for="spawn-map">地图</label>
                 <select id="spawn-map" aria-label="地图" disabled></select>
+                <label class="checkbox map-zone-toggle" title="在地图上叠加显示所有刷怪区域多边形，点击地图即可定位所在区域">
+                  <input id="map-show-zones" type="checkbox" checked />显示刷怪区域
+                </label>
                 <div class="map-zoom">
                   <button id="map-zoom-out" class="icon" type="button" title="缩小" aria-label="缩小">&#8722;</button>
                   <output id="map-scale" aria-label="缩放比例">100%</output>
@@ -833,6 +1011,62 @@
               </section>
             </aside>
           </div>
+
+          <section id="spawn-zones-card" class="card spawn-zones-card">
+            <div class="section-heading">
+              <div>
+                <h3>区域刷怪调控 <span id="spawn-zones-summary" class="count-pill">0 区域</span></h3>
+                <p class="muted">按单个刷怪区域调整密度倍率、固定上限、额外刷新延迟与难度偏移（解决如 Ant Hell 部分区域过密、部分过稀的问题）。点击上方地图可直接定位对应区域。</p>
+              </div>
+              <div class="spawn-zones-head-actions">
+                <button id="refresh-spawn-zones" class="chip-btn" type="button">刷新区域状态</button>
+                <button id="trim-map-spawn-zones" class="chip-btn" type="button">裁剪超额野生怪</button>
+                <button id="reset-map-spawn-zones" class="chip-btn danger" type="button">重置本图全部覆写</button>
+              </div>
+            </div>
+
+            <div class="spawn-zones-filters">
+              <input id="zone-search" type="search" placeholder="筛选区域 ID 或怪物名（如 fire_ant、termite、queen、egg）…" aria-label="筛选刷怪区域" />
+              <label class="zone-inline-field">难度 ≥<input id="zone-diff-min" type="number" step="1" placeholder="不限" /></label>
+              <label class="zone-inline-field">≤<input id="zone-diff-max" type="number" step="1" placeholder="不限" /></label>
+              <label class="checkbox"><input id="zone-only-overridden" type="checkbox" />仅看已覆写</label>
+              <span id="zone-filter-count" class="muted"></span>
+            </div>
+            <div id="spawn-zone-chips" class="quick-chips spawn-zone-chips" aria-label="快捷区域分组筛选"></div>
+
+            <div class="spawn-zones-batch">
+              <span class="batch-title">批量设置当前筛选区域：</span>
+              <label class="zone-inline-field">密度倍率<input id="zone-batch-density" type="number" min="0" max="50" step="0.1" placeholder="留空不改" /></label>
+              <label class="zone-inline-field">固定上限<input id="zone-batch-capacity" type="number" min="0" max="2000" step="1" placeholder="留空不改" /></label>
+              <label class="zone-inline-field">延迟(秒)<input id="zone-batch-delay" type="number" min="0" max="3600" step="1" placeholder="留空不改" /></label>
+              <label class="zone-inline-field">难度偏移<input id="zone-batch-diff" type="number" min="-100" max="100" step="1" placeholder="留空不改" /></label>
+              <label class="checkbox"><input id="zone-batch-trim" type="checkbox" checked />同时裁剪超额野生怪</label>
+              <button id="zone-batch-apply" class="primary" type="button" disabled>应用到筛选区域</button>
+              <button id="zone-batch-reset" class="chip-btn" type="button" disabled>重置筛选区域</button>
+            </div>
+
+            <p id="spawn-zones-status" class="message" role="status" hidden></p>
+
+            <div class="table-scroll spawn-zones-table-wrap">
+              <table class="spawn-zones-table">
+                <thead>
+                  <tr>
+                    <th>区域 ID</th>
+                    <th>难度</th>
+                    <th>怪物池</th>
+                    <th>存活 / 上限（默认）</th>
+                    <th>密度倍率</th>
+                    <th>固定上限</th>
+                    <th>延迟(秒)</th>
+                    <th>难度偏移</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="spawn-zones-list"></tbody>
+              </table>
+              <p id="spawn-zones-empty" class="empty" hidden>暂无匹配的刷怪区域</p>
+            </div>
+          </section>
         </section>
 
         <!-- ==================== AUDIT LOG VIEW ==================== -->
@@ -851,6 +1085,7 @@
                 <option value="">全部操作类型</option>
                 <option value="spawn">刷怪</option>
                 <option value="broadcast_grant">全服发放</option>
+                <option value="broadcast_level">批量调级</option>
                 <option value="bulk_grant">单人批量发放</option>
                 <option value="user_edit">单人存档修改</option>
                 <option value="ban">账号封禁</option>

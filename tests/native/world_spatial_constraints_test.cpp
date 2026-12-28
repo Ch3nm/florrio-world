@@ -101,6 +101,10 @@ void administrative_spawning() {
   const auto points = instance->spawn_mobs_at(w::Mob::ant_soldier, w::Rarity::rare, {400, 300}, 8);
   check(points.size() == 8, "administrative spawn must create the requested mob count");
   check(points.front() == core::Vec2{400, 300}, "first administrative mob must use the chosen point");
+  for (const auto p : points) {
+    check((p - core::Vec2{400, 300}).length() <= 25.0,
+          "administrative multi-spawn must cluster tightly at the chosen point before bursting outward");
+  }
   check(instance->visible_entities().size() == before + 8, "spawn must enter the live entity store");
   for (const auto& entity : instance->visible_entities()) {
     if (entity.kind != w::EntityKind::mob) continue;
@@ -108,8 +112,22 @@ void administrative_spawning() {
           "administrative spawn must preserve the requested kind and rarity");
     check(entity.health == catalog()->mob(w::Mob::ant_soldier).rarities[w::Rarity::rare]->health,
           "administrative mob must use catalog health");
+    instance->profile(entity.id)->status.shock_until = instance->elapsed() + 100;
   }
-  check_geometry(*instance);
+  check_geometry(*instance, false);
+  for (int tick = 0; tick < 30; ++tick) {
+    instance->step(0.05);
+    check_geometry(*instance, false);
+  }
+  check_geometry(*instance, true);
+  // Spawning right next to a wall must stay strictly on the chosen side of the wall.
+  const auto near_wall =
+      instance->spawn_mobs_at(w::Mob::ant_soldier, w::Rarity::common, {665, 500}, 6);
+  check(near_wall.size() == 6, "near-wall administrative spawn must create all requested mobs");
+  for (const auto p : near_wall) {
+    check(p.x < 700.0 && instance->map().has_line_of_sight({665, 500}, p),
+          "near-wall administrative spawn must never jump across a wall");
+  }
   const auto populated = instance->visible_entities().size();
   for (const auto point : {core::Vec2{710, 500}, core::Vec2{800, 500}, core::Vec2{-50, 100}}) {
     bool rejected = false;
@@ -248,9 +266,10 @@ void body_contact_response() {
   const auto fixed = instance->spawn_mob(w::Mob::rock, {140, 100}, 25, 1000000);
   instance->profile(fixed)->damage = 0;
   instance->step(0.05);
+  const double expected_kick = instance->gameplay_tuning().player_base_kick;
   check(instance->bodies().find(owner->body)->position == core::Vec2{90, 100} &&
-            instance->profile(owner->body)->knockback == core::Vec2{-200, 0},
-        "flower does not receive legacy's fixed 0.2 units/ms normal impulse");
+            instance->profile(owner->body)->knockback == core::Vec2{-expected_kick, 0},
+        "flower does not receive configured player_base_kick normal impulse");
   const auto at_contact = instance->bodies().find(owner->body)->position;
   instance->step(0.05);
   check(instance->bodies().find(owner->body)->position.x < at_contact.x &&
@@ -423,6 +442,7 @@ void summon_body_contacts() {
 
 void petal_contact_units() {
   const auto launch = [](w::WorldInstance& instance) {
+    instance.set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
     const auto* owner = instance.players().find_account(core::AccountId(1));
     instance.enqueue_loadout(owner->account, {});
     instance.step(0.05);
@@ -524,6 +544,7 @@ void small_mobs_keep_their_wall_clearance() {
 void steering_uses_retained_contact_velocity() {
   for (const double dt : {.015, .03, .05, .06}) {
     auto instance = world();
+    instance->set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
     const auto* owner = instance->players().find_account(core::AccountId(1));
     instance->enqueue_loadout(owner->account, {});
     instance->step(.001);

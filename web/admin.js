@@ -48,6 +48,8 @@ const errors = {
   'invalid-notice': '通知须为 1 至 512 字节的有效文本，不能只含空白或包含控制字符。',
   'invalid-color': '请填写 #RRGGBB 格式的颜色。',
   'invalid-drop-multiplier': '掉落基础倍率须为至少 1 的整数。',
+  'invalid-progression': '等级上限须为 1 至 320 的整数，天赋点倍率须为 1 至 1000 的整数。',
+  'invalid-gameplay-tuning': '实时玩法与物理参数超出允许范围，请检查数值后重试。',
   'invalid-super-spawn-cooldown': 'Super 自然生成冷却须为 0 至 4294967295 之间的整数。',
   'invalid-area-per-mob': '怪物面积基准须为 1 至 4294967295 之间的整数，请检查各地图设置。',
   'invalid-reward-pool': '奖励花瓣集合包含重复项或无效花瓣。',
@@ -57,6 +59,8 @@ const errors = {
   'unknown-map': '该地图不可用，请刷新地图列表。',
   'invalid-spawn': '请选择有效的怪物、稀有度和数量。',
   'invalid-spawn-point': '该位置无法容纳所选怪物，请重新选点。',
+  'invalid-spawn-zone': '区域刷怪参数超出允许范围（密度倍率 0~50，固定上限 0~2000，延迟 0~3600 秒，难度偏移 -100~100）。',
+  'unknown-spawn-zone': '目标刷怪区域不存在于当前地图，请刷新区域列表。',
   'map-changed': '地图已经重建，请重新载入地图并选点。',
   'spawn-capacity': '当前地图的怪物数量已达上限。',
   'no-recipients': '当前范围内没有可发放的目标玩家。',
@@ -430,6 +434,79 @@ function samePairs(a, b, keyName, valName) {
   return left.length === right.length && left.every((value, i) => value === right[i]);
 }
 
+const defaultGameplayTuning = Object.freeze({
+  crownSummonRarity: 6,
+  playerRestitution: 0.2,
+  playerBaseKick: 60,
+  playerPlayerKick: 0,
+  petalAttractionScale: 1.8,
+  petalMaxAttractionFactor: 18,
+  petalMassMultiplier: 3.0,
+  moonMassMultiplier: 16.0,
+  heavyMassMultiplier: 12.0,
+  mobMassMultiplier: 1.5,
+  moundChargeSeconds: 1.0,
+  lootRecipientScale: 1.0,
+  lootDamageThresholdScale: 1.0,
+  uniqueCorruptionLocksSlot: true,
+  uniqueCorruptionCancelsBandage: true,
+  spawnExclusionRadius: 500,
+});
+
+const gameplayTuningFields = [
+  ['gt-crown-rarity', 'crownSummonRarity', 'int'],
+  ['gt-player-restitution', 'playerRestitution', 'num'],
+  ['gt-player-base-kick', 'playerBaseKick', 'num'],
+  ['gt-player-player-kick', 'playerPlayerKick', 'num'],
+  ['gt-petal-attraction-scale', 'petalAttractionScale', 'num'],
+  ['gt-petal-max-factor', 'petalMaxAttractionFactor', 'num'],
+  ['gt-petal-mass', 'petalMassMultiplier', 'num'],
+  ['gt-moon-mass', 'moonMassMultiplier', 'num'],
+  ['gt-heavy-mass', 'heavyMassMultiplier', 'num'],
+  ['gt-mob-mass', 'mobMassMultiplier', 'num'],
+  ['gt-mound-charge', 'moundChargeSeconds', 'num'],
+  ['gt-loot-recipient-scale', 'lootRecipientScale', 'num'],
+  ['gt-loot-threshold-scale', 'lootDamageThresholdScale', 'num'],
+  ['gt-spawn-exclusion', 'spawnExclusionRadius', 'num'],
+  ['gt-qcorr-locks-slot', 'uniqueCorruptionLocksSlot', 'bool'],
+  ['gt-qcorr-cancels-bandage', 'uniqueCorruptionCancelsBandage', 'bool'],
+];
+
+function applyGameplayTuningToForm(tuning) {
+  const source = { ...defaultGameplayTuning, ...(tuning || {}) };
+  for (const [id, key, type] of gameplayTuningFields) {
+    const el = $(id);
+    if (!el) continue;
+    if (type === 'bool') el.checked = Boolean(source[key]);
+    else el.value = String(source[key]);
+  }
+}
+
+function readGameplayTuningFromForm() {
+  const out = {};
+  for (const [id, key, type] of gameplayTuningFields) {
+    const el = $(id);
+    if (!el) continue;
+    if (type === 'bool') out[key] = Boolean(el.checked);
+    else if (type === 'int') out[key] = Number.parseInt(el.value, 10);
+    else out[key] = Number(el.value);
+  }
+  return out;
+}
+
+function sameGameplayTuning(left, right) {
+  const a = { ...defaultGameplayTuning, ...(left || {}) };
+  const b = { ...defaultGameplayTuning, ...(right || {}) };
+  for (const [, key, type] of gameplayTuningFields) {
+    if (type === 'bool') {
+      if (Boolean(a[key]) !== Boolean(b[key])) return false;
+    } else if (Math.abs(Number(a[key]) - Number(b[key])) > 1e-6) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function hasDirtyChanges(kind) {
   if (kind === 'user') {
     if (!state.user) return false;
@@ -468,6 +545,7 @@ function hasDirtyChanges(kind) {
       Number($('squad-level-limit').value) !== s.squadLevelLimit ||
       $('forge-min-seconds').valueAsNumber !== s.forgeMinSeconds ||
       $('forge-max-seconds').valueAsNumber !== s.forgeMaxSeconds ||
+      !sameGameplayTuning(readGameplayTuningFromForm(), s.gameplayTuning) ||
       !samePairs(areaOverrides, s.areaPerMobOverrides, 'map', 'areaPerMob') ||
       !samePairs(superOverrides, s.superSpawnCooldowns, 'type', 'seconds') ||
       !samePairs(uniqueOverrides, s.uniqueFixedCooldowns, 'type', 'seconds') ||
@@ -617,11 +695,15 @@ for (const [id, ev] of [
 const spawnEditor = createSpawnEditor({
   api,
   message: (text, error = false) => message('spawn-status', text, error),
+  zoneMessage: (text, error = false) => message('spawn-zones-status', text, error),
   toast,
   getMobs: () => state.mobs,
   choose: () => openItemPicker('spawn'),
   onAuditChanged: () => {
     if (state.view === 'audit') loadAudit();
+  },
+  onSettingsChanged: () => {
+    if (state.settings) loadSettings();
   },
 });
 
@@ -1348,6 +1430,19 @@ $('set-max-level')?.addEventListener('click', () => {
   $('level').value = String(state.maxLevel);
   dirty('user');
 });
+for (const btn of document.querySelectorAll('[data-user-level-op]')) {
+  btn.addEventListener('click', () => {
+    const op = btn.dataset.userLevelOp || '';
+    const cur = Math.max(1, Number($('level').value) || 1);
+    let next = cur;
+    if (op.startsWith('set:')) next = Number(op.slice(4));
+    else if (op === 'half') next = Math.max(1, Math.round(cur / 2));
+    else if (op.startsWith('delta:')) next = cur + Number(op.slice(6));
+    next = Math.max(1, Math.min(state.maxLevel, Math.round(next)));
+    $('level').value = String(next);
+    dirty('user');
+  });
+}
 $('add-stars-10k')?.addEventListener('click', () => {
   const cur = Number($('stars').value) || 0;
   $('stars').value = String(Math.min(4294967295, cur + 10000));
@@ -1544,6 +1639,30 @@ function updateShopCountTotal() {
   $(shopCountIds[0]).setCustomValidity(valid ? '' : errors['invalid-shop-settings']);
 }
 
+function baseTalentPoints(level) {
+  const lv = Math.max(1, Math.floor(Number(level) || 1));
+  return lv - 1 + Math.floor(lv / 5) + 8 * Math.floor(lv / 10);
+}
+
+function updateProgressionPreview() {
+  const el = $('progression-preview');
+  if (!el) return;
+  const cap = Math.max(1, Math.min(320, Math.floor(Number($('level-cap')?.value) || 200)));
+  const mult = Math.max(1, Math.min(1000, Math.floor(Number($('tp-multiplier')?.value) || 1)));
+  const tp100 = baseTalentPoints(Math.min(100, cap)) * mult;
+  const tpCap = baseTalentPoints(cap) * mult;
+  el.textContent = `天赋点预览：100 级 = ${tp100.toLocaleString('zh-CN')} TP · 上限 ${cap} 级 = ${tpCap.toLocaleString('zh-CN')} TP（原版 200 级 ×1 为 399 TP）`;
+}
+
+function applyMaxLevelBounds(cap) {
+  if (!Number.isInteger(cap) || cap < 1) return;
+  state.maxLevel = cap;
+  if ($('level')) $('level').max = String(cap);
+  if ($('bulk-level')) $('bulk-level').max = String(cap);
+  if ($('initial-level')) $('initial-level').max = String(cap);
+  if ($('squad-level-limit')) $('squad-level-limit').max = String(Math.max(0, cap - 1));
+}
+
 async function loadSettings() {
   $('settings-fields').disabled = true;
   try {
@@ -1551,6 +1670,14 @@ async function loadSettings() {
     $('allow-guests').checked = state.settings.allowGuests;
     $('cancel-mark-confinement').checked = state.settings.cancelMarkConfinement;
     $('base-drop-multiplier').value = state.settings.baseDropMultiplier;
+    if (Number.isInteger(state.settings.levelCap)) {
+      applyMaxLevelBounds(state.settings.levelCap);
+      if ($('level-cap')) $('level-cap').value = String(state.settings.levelCap);
+    }
+    if (Number.isInteger(state.settings.tpMultiplier) && $('tp-multiplier')) {
+      $('tp-multiplier').value = String(state.settings.tpMultiplier);
+    }
+    updateProgressionPreview();
     renderSuperCooldowns(state.settings);
     renderSpawnAreas(state.settings);
     $('initial-level').value = state.settings.initialLevel;
@@ -1561,6 +1688,7 @@ async function loadSettings() {
     $('squad-level-limit').value = state.settings.squadLevelLimit;
     $('forge-min-seconds').value = state.settings.forgeMinSeconds;
     $('forge-max-seconds').value = state.settings.forgeMaxSeconds;
+    applyGameplayTuningToForm(state.settings.gameplayTuning);
     renderUniqueCooldowns(state.settings);
     renderInventory('settings', state.settings.bugRewardPool);
     $('settings-dirty').textContent = '';
@@ -1586,6 +1714,7 @@ async function refreshUsers() {
     renderUsers();
     state.syncedAt.users = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
     updateBroadcastSummary();
+    updateBatchLevelSummary();
     message('global-status', '');
   } catch (error) {
     message('global-status', error.message, true);
@@ -1970,11 +2099,14 @@ $('settings-form').addEventListener('submit', async (event) => {
           .map((field) => ({ type: Number(field.dataset.type), seconds: field.valueAsNumber })),
         initialLevel: Number($('initial-level').value),
         squadLevelLimit: Number($('squad-level-limit').value),
+        levelCap: Number($('level-cap')?.value || state.maxLevel),
+        tpMultiplier: Number($('tp-multiplier')?.value || 1),
         forgeMinSeconds: $('forge-min-seconds').valueAsNumber,
         forgeMaxSeconds: $('forge-max-seconds').valueAsNumber,
         uniqueFixedCooldowns: [...$('unique-fixed-cooldowns').querySelectorAll('input')]
           .filter((field) => field.value !== '')
           .map((field) => ({ type: Number(field.dataset.type), seconds: field.valueAsNumber })),
+        gameplayTuning: readGameplayTuningFromForm(),
         bugRewardPool: inventoryInput('settings'),
       }),
     });
@@ -2007,6 +2139,45 @@ shopCountIds.forEach((id) => $(id).addEventListener('input', () => {
   dirty('settings');
 }));
 $('shop-refresh-seconds').addEventListener('input', () => dirty('settings'));
+for (const [id, , type] of gameplayTuningFields) {
+  $(id)?.addEventListener(type === 'bool' || id === 'gt-crown-rarity' ? 'change' : 'input', () => dirty('settings'));
+}
+$('reset-gameplay-tuning')?.addEventListener('click', () => {
+  applyGameplayTuningToForm(defaultGameplayTuning);
+  dirty('settings');
+  toast('已填入推荐默认玩法参数，点击底部「保存全局设置」生效。');
+});
+$('level-cap')?.addEventListener('input', () => {
+  updateProgressionPreview();
+  const cap = Number($('level-cap').value);
+  if (Number.isInteger(cap) && cap >= 1 && cap <= 320) applyMaxLevelBounds(cap);
+  dirty('settings');
+});
+$('tp-multiplier')?.addEventListener('input', () => {
+  updateProgressionPreview();
+  dirty('settings');
+});
+for (const btn of document.querySelectorAll('[data-level-cap]')) {
+  btn.addEventListener('click', () => {
+    if (!$('level-cap')) return;
+    $('level-cap').value = btn.dataset.levelCap;
+    applyMaxLevelBounds(Number(btn.dataset.levelCap));
+    updateProgressionPreview();
+    dirty('settings');
+  });
+}
+for (const btn of document.querySelectorAll('[data-tp-mult]')) {
+  btn.addEventListener('click', () => {
+    if (!$('tp-multiplier')) return;
+    $('tp-multiplier').value = btn.dataset.tpMult;
+    updateProgressionPreview();
+    dirty('settings');
+  });
+}
+$('open-batch-level')?.addEventListener('click', () => {
+  setView('broadcast');
+  setTimeout(() => $('broadcast-level-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+});
 
 /* ==================== NOTICES ==================== */
 function updateNotice() {
@@ -2261,10 +2432,148 @@ $('undo-last-broadcast')?.addEventListener('click', async () => {
   }
 });
 
+/* ==================== BATCH LEVEL ADJUST ==================== */
+function parseTargetUserQueries() {
+  const raw = ($('blvl-users')?.value || '').trim();
+  if (!raw) return [];
+  return [...new Set(raw.split(/[\r\n,，;；\s]+/).map((s) => s.trim()).filter(Boolean))];
+}
+
+function updateBatchLevelSummary() {
+  if (!$('blvl-summary')) return;
+  const scope = $('blvl-scope')?.value || 'all';
+  const mode = $('blvl-mode')?.value || 'cap';
+  const rawVal = Number($('blvl-value')?.value);
+  const excludeBanned = Boolean($('blvl-exclude-banned')?.checked);
+  const resetTalents = Boolean($('blvl-reset-talents')?.checked);
+  if ($('blvl-users-wrap')) $('blvl-users-wrap').hidden = scope !== 'users';
+
+  let validVal = Number.isFinite(rawVal);
+  let desc = '';
+  if (mode === 'set') {
+    validVal = Number.isInteger(rawVal) && rawVal >= 1 && rawVal <= state.maxLevel;
+    desc = `统一设为 ${rawVal} 级`;
+  } else if (mode === 'cap') {
+    validVal = Number.isInteger(rawVal) && rawVal >= 1 && rawVal <= state.maxLevel;
+    desc = `将高于 ${rawVal} 级的玩家降至 ${rawVal} 级（低于或等于者保持不变）`;
+  } else if (mode === 'delta') {
+    validVal = Number.isInteger(rawVal) && rawVal !== 0 && rawVal >= -320 && rawVal <= 320;
+    desc = rawVal >= 0 ? `等级 +${rawVal}（最高 ${state.maxLevel}）` : `等级 ${rawVal}（最低 1）`;
+  } else if (mode === 'scale') {
+    validVal = Number.isFinite(rawVal) && rawVal >= 0.05 && rawVal <= 10;
+    desc = `按 ×${rawVal} 缩放等级（四舍五入，范围 1~${state.maxLevel}）`;
+  }
+
+  let scopeText = '全部玩家';
+  let ready = validVal;
+  if (scope === 'online') {
+    const onlineCnt = state.users.filter((u) => u.online && (!excludeBanned || !activeBan(u))).length;
+    scopeText = `当前在线玩家（约 ${onlineCnt} 人）`;
+  } else if (scope === 'users') {
+    const queries = parseTargetUserQueries();
+    scopeText = `指定玩家（已填 ${queries.length} 项）`;
+    if (queries.length === 0) ready = false;
+  } else {
+    const totalCnt = state.users.filter((u) => !excludeBanned || !activeBan(u)).length;
+    scopeText = `全部玩家（约 ${totalCnt} 人）`;
+  }
+
+  if (!validVal) {
+    $('blvl-summary').textContent = mode === 'scale'
+      ? '请填写有效倍率（0.05 ~ 10，例如 0.5 表示减半）。'
+      : mode === 'delta'
+        ? '请填写非零整数等级差（例如 -100 表示降低 100 级）。'
+        : `请填写有效目标等级（1 ~ ${state.maxLevel}）。`;
+  } else if (scope === 'users' && !parseTargetUserQueries().length) {
+    $('blvl-summary').textContent = '请在上方填写至少一位目标玩家的昵称或公开 ID。';
+  } else {
+    $('blvl-summary').textContent =
+      `将对「${scopeText}${excludeBanned ? ' · 不含封禁' : ''}」执行：${desc}${resetTalents ? '，并强制重置天赋' : '（不超预算则保留原天赋）'}。`;
+  }
+  if ($('blvl-submit')) $('blvl-submit').disabled = Boolean(state.blvlSending) || !ready;
+}
+
+for (const id of ['blvl-scope', 'blvl-mode', 'blvl-exclude-banned', 'blvl-reset-talents']) {
+  $(id)?.addEventListener('change', updateBatchLevelSummary);
+}
+for (const id of ['blvl-value', 'blvl-users']) {
+  $(id)?.addEventListener('input', updateBatchLevelSummary);
+}
+for (const btn of document.querySelectorAll('[data-level-preset]')) {
+  btn.addEventListener('click', () => {
+    const [scope, mode, val] = (btn.dataset.levelPreset || '').split(':');
+    if (scope && $('blvl-scope')) $('blvl-scope').value = scope;
+    if (mode && $('blvl-mode')) $('blvl-mode').value = mode;
+    if (val && $('blvl-value')) $('blvl-value').value = val;
+    updateBatchLevelSummary();
+    if (scope === 'users') $('blvl-users')?.focus();
+  });
+}
+
+$('broadcast-level-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (state.blvlSending) return;
+  const scope = $('blvl-scope').value;
+  const mode = $('blvl-mode').value;
+  const value = Number($('blvl-value').value);
+  const excludeBanned = Boolean($('blvl-exclude-banned')?.checked);
+  const resetTalents = Boolean($('blvl-reset-talents')?.checked);
+  const note = ($('blvl-note')?.value || '').trim();
+  const userIds = scope === 'users' ? parseTargetUserQueries() : undefined;
+  const summaryText = $('blvl-summary').textContent;
+  if (!window.confirm(`${summaryText}\n\n确认立即执行吗？（完成后可一键撤销）`)) return;
+  state.blvlSending = true;
+  $('broadcast-level-fields').disabled = true;
+  updateBatchLevelSummary();
+  message('blvl-status', '');
+  try {
+    const body = { scope, mode, value, excludeBanned, resetTalents };
+    if (userIds) body.userIds = userIds;
+    if (note) body.note = note;
+    const result = await api('broadcast-level', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    const text = `批量调级完成：共调整 ${result.affectedAccounts} 位玩家${result.talentsReset ? `（自动重置超预算天赋 ${result.talentsReset} 人）` : ''}，在线玩家已即时同步。`;
+    message('blvl-status', text);
+    toast(text);
+    state.lastBatchLevel = {
+      auditId: Number(result.auditId) || 0,
+      text: `${result.summary || summaryText} · 实际影响 ${result.affectedAccounts} 人`,
+    };
+    if ($('blvl-last-card') && state.lastBatchLevel.auditId) {
+      $('blvl-last-id').textContent = `#${state.lastBatchLevel.auditId}`;
+      $('blvl-last-text').textContent = state.lastBatchLevel.text;
+      $('blvl-last-card').hidden = false;
+      $('undo-last-blvl').disabled = false;
+    }
+    if (state.user) loadUser(state.user.id);
+    if (state.view === 'audit') loadAudit();
+    await refreshUsers();
+  } catch (error) {
+    message('blvl-status', error.message, true);
+  } finally {
+    state.blvlSending = false;
+    $('broadcast-level-fields').disabled = false;
+    updateBatchLevelSummary();
+  }
+});
+
+$('undo-last-blvl')?.addEventListener('click', async () => {
+  if (!state.lastBatchLevel?.auditId) return;
+  const ok = await undoAuditEntry(state.lastBatchLevel.auditId);
+  if (ok) {
+    state.lastBatchLevel = null;
+    if ($('blvl-last-card')) $('blvl-last-card').hidden = true;
+  }
+});
+updateBatchLevelSummary();
+
 /* ==================== AUDIT LOG & UNDO ==================== */
 const auditActionLabels = {
   spawn: '刷怪',
   broadcast_grant: '全服发放',
+  broadcast_level: '批量调级',
   bulk_grant: '单人批量发放',
   user_edit: '存档修改',
   ban: '账号封禁',
@@ -2422,6 +2731,10 @@ async function undoAuditEntry(id) {
       state.lastBroadcast = null;
       if ($('broadcast-last-card')) $('broadcast-last-card').hidden = true;
     }
+    if (state.lastBatchLevel?.auditId === id) {
+      state.lastBatchLevel = null;
+      if ($('blvl-last-card')) $('blvl-last-card').hidden = true;
+    }
     if (state.user) loadUser(state.user.id);
     if (result.action === 'starter_grant' && state.starter) loadStarter();
     await Promise.all([loadAudit(), refreshUsers()]);
@@ -2458,6 +2771,12 @@ function formatUptime(totalSeconds) {
   return `${rem} 秒`;
 }
 
+function opsMapLabel(mapId) {
+  if (mapId === 'all') return '所有地图';
+  if (mapId === 'mounds') return '全部白蚁丘';
+  return mapName(mapId);
+}
+
 function renderOpsStatus() {
   const st = state.opsStatus;
   if (!st) return;
@@ -2479,13 +2798,55 @@ function renderOpsStatus() {
     banner.hidden = true;
   }
 
-  const mapIds = st.maps.map((m) => m.id).filter((id) => !id.startsWith('mound-'));
+  const mounds = st.maps.filter((m) => m.id.startsWith('mound-'));
+  const regularMaps = st.maps.filter((m) => !m.id.startsWith('mound-'));
+  const mapIds = regularMaps.map((m) => m.id).filter((id) => !id.startsWith('crystal_room:'));
   if (mapIds.length) populateUserTeleportMaps(mapIds);
 
   const tbody = $('ops-maps-list');
   tbody.replaceChildren();
-  for (const map of st.maps) {
+
+  const appendMapActions = (row, targetId, label, enabled, extraBtns = []) => {
+    const actionsCell = cell(row, '', 'ops-map-actions-cell');
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'ops-map-actions';
+    const makeBtn = (btnLabel, handler, cls = '') => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = cls ? `chip-btn ${cls}` : 'chip-btn';
+      btn.textContent = btnLabel;
+      btn.disabled = !enabled;
+      btn.addEventListener('click', handler);
+      return btn;
+    };
+    actionsWrap.append(
+      makeBtn('清普通怪', () => runMapOp(targetId, 'clear-mobs', { includeRare: false }, `确定清理 ${label} 的普通野生怪物吗？`)),
+      makeBtn('清全部怪', () => runMapOp(targetId, 'clear-mobs', { includeRare: true }, `确定清理 ${label} 包括 Super/Eternal 在内的全部野生怪物吗？`), 'danger'),
+      makeBtn('清掉落', () => runMapOp(targetId, 'clear-drops', {}, `确定清理 ${label} 的全部地面掉落物吗？`)),
+      makeBtn('全体满血', () => runMapOp(targetId, 'heal-all', {}, '')),
+    );
+    for (const extra of extraBtns) {
+      const btn = makeBtn(extra.label, extra.handler, extra.cls || '');
+      if (extra.disabled) btn.disabled = true;
+      actionsWrap.append(btn);
+    }
+    actionsCell.append(actionsWrap);
+  };
+
+  const sumStats = (list) => list.reduce((acc, m) => {
+    if (m.loaded) {
+      acc.loaded += 1;
+      acc.players += Number(m.players) || 0;
+      acc.mobs += Number(m.mobs) || 0;
+      acc.rareMobs += Number(m.rareMobs) || 0;
+      acc.drops += Number(m.drops) || 0;
+    }
+    return acc;
+  }, { loaded: 0, players: 0, mobs: 0, rareMobs: 0, drops: 0 });
+
+  const renderSingleMapRow = (map, rowClass = '') => {
     const row = document.createElement('tr');
+    if (rowClass) row.className = rowClass;
     const nameCell = cell(row, '');
     const title = document.createElement('div');
     title.textContent = mapName(map.id);
@@ -2505,35 +2866,93 @@ function renderOpsStatus() {
     cell(row, map.loaded ? `${map.mobs}${map.rareMobs ? ` (${map.rareMobs})` : ''}` : '—', 'number');
     cell(row, map.loaded ? String(map.drops) : '—', 'number');
 
-    const actionsCell = cell(row, '', 'ops-map-actions-cell');
-    const actionsWrap = document.createElement('div');
-    actionsWrap.className = 'ops-map-actions';
-    const makeBtn = (label, handler, cls = '') => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = cls ? `chip-btn ${cls}` : 'chip-btn';
-      btn.textContent = label;
-      btn.disabled = !map.loaded;
-      btn.addEventListener('click', handler);
-      return btn;
-    };
-    actionsWrap.append(
-      makeBtn('清普通怪', () => runMapOp(map.id, 'clear-mobs', { includeRare: false }, `确定清理 ${mapName(map.id)} 的普通野生怪物吗？`)),
-      makeBtn('清全部怪', () => runMapOp(map.id, 'clear-mobs', { includeRare: true }, `确定清理 ${mapName(map.id)} 包括 Super/Eternal 在内的全部野生怪物吗？`), 'danger'),
-      makeBtn('清掉落', () => runMapOp(map.id, 'clear-drops', {}, `确定清理 ${mapName(map.id)} 的全部地面掉落物吗？`)),
-      makeBtn('全体满血', () => runMapOp(map.id, 'heal-all', {}, '')),
-    );
-    if (map.id === 'pyramid') {
-      const shiftBtn = makeBtn(
-        '强制换图',
-        () => runMapOp('pyramid', 'shift', {}, '确定立即触发金字塔流沙换图吗？'),
-        'accent',
-      );
-      if (map.pyramidChanging) shiftBtn.disabled = true;
-      actionsWrap.append(shiftBtn);
-    }
-    actionsCell.append(actionsWrap);
+    const extra = map.id === 'pyramid' ? [{
+      label: '强制换图',
+      handler: () => runMapOp('pyramid', 'shift', {}, '确定立即触发金字塔流沙换图吗？'),
+      cls: 'accent',
+      disabled: Boolean(map.pyramidChanging),
+    }] : [];
+    appendMapActions(row, map.id, mapName(map.id), map.loaded, extra);
     tbody.append(row);
+  };
+
+  // 1. Pinned summary row at the very top: 所有地图
+  if (st.maps.length > 0) {
+    const allStats = sumStats(st.maps);
+    const allRow = document.createElement('tr');
+    allRow.className = 'ops-map-row-all';
+    const nameCell = cell(allRow, '');
+    const title = document.createElement('div');
+    title.className = 'ops-map-title-line';
+    title.textContent = '所有地图';
+    const idSub = document.createElement('span');
+    idSub.className = 'user-id';
+    idSub.textContent = mounds.length
+      ? `all · ${allStats.loaded} / ${st.maps.length} 运行中（含 ${mounds.length} 个白蚁丘）`
+      : `all · ${allStats.loaded} / ${st.maps.length} 运行中`;
+    nameCell.append(title, idSub);
+
+    const statusCell = cell(allRow, '');
+    const pill = document.createElement('span');
+    pill.className = 'ops-status-pill ' + (allStats.loaded > 0 ? 'loaded' : 'dormant');
+    pill.textContent = allStats.loaded > 0 ? `运行中 (${allStats.loaded})` : '休眠';
+    statusCell.append(pill);
+
+    cell(allRow, '—', 'number');
+    cell(allRow, String(allStats.players), 'number');
+    cell(allRow, `${allStats.mobs}${allStats.rareMobs ? ` (${allStats.rareMobs})` : ''}`, 'number');
+    cell(allRow, String(allStats.drops), 'number');
+    appendMapActions(allRow, 'all', '所有地图', allStats.loaded > 0);
+    tbody.append(allRow);
+  }
+
+  // 2. Merged Termite Mound group row (collapsed by default, expandable on demand)
+  if (mounds.length > 0) {
+    const moundStats = sumStats(mounds);
+    const groupRow = document.createElement('tr');
+    groupRow.className = 'ops-map-row-group';
+    const nameCell = cell(groupRow, '');
+    const titleLine = document.createElement('div');
+    titleLine.className = 'ops-map-title-line';
+    const titleText = document.createElement('span');
+    titleText.textContent = `白蚁丘（${mounds.length}）`;
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'ops-group-toggle';
+    toggleBtn.textContent = state.opsMoundsExpanded ? '收起明细 ▴' : '展开明细 ▾';
+    toggleBtn.addEventListener('click', () => {
+      state.opsMoundsExpanded = !state.opsMoundsExpanded;
+      renderOpsStatus();
+    });
+    titleLine.append(titleText, toggleBtn);
+    const idSub = document.createElement('span');
+    idSub.className = 'user-id';
+    idSub.textContent = `mounds · 已合并 ${mounds.length} 个白蚁丘副本`;
+    nameCell.append(titleLine, idSub);
+
+    const statusCell = cell(groupRow, '');
+    const pill = document.createElement('span');
+    pill.className = 'ops-status-pill ' + (moundStats.loaded > 0 ? 'loaded' : 'dormant');
+    pill.textContent = moundStats.loaded > 0 ? `运行中 (${moundStats.loaded})` : '休眠';
+    statusCell.append(pill);
+
+    cell(groupRow, '—', 'number');
+    cell(groupRow, String(moundStats.players), 'number');
+    cell(groupRow, `${moundStats.mobs}${moundStats.rareMobs ? ` (${moundStats.rareMobs})` : ''}`, 'number');
+    cell(groupRow, String(moundStats.drops), 'number');
+    appendMapActions(groupRow, 'mounds', `全部白蚁丘（${mounds.length} 个副本）`, moundStats.loaded > 0);
+    tbody.append(groupRow);
+
+    if (state.opsMoundsExpanded) {
+      for (const mound of mounds) {
+        renderSingleMapRow(mound, 'ops-map-row-child');
+      }
+    }
+  }
+
+  // 3. Regular maps cleanly listed underneath
+  for (const map of regularMaps) {
+    renderSingleMapRow(map);
   }
 }
 
@@ -2559,10 +2978,12 @@ async function runMapOp(mapId, op, body, confirmText) {
   message('ops-status', '');
   try {
     const result = await api(`maps/${mapId}/${op}`, { method: 'POST', body: JSON.stringify(body) });
+    const label = opsMapLabel(mapId);
+    const scopeSuffix = Number.isInteger(result.maps) ? `（覆盖 ${result.maps} 个实例）` : '';
     let text = '操作已完成';
-    if (op === 'clear-mobs') text = `已清理 ${mapName(mapId)} 共 ${result.cleared} 只怪物（#${result.auditId}）。`;
-    else if (op === 'clear-drops') text = `已清理 ${mapName(mapId)} 共 ${result.cleared} 项掉落物（#${result.auditId}）。`;
-    else if (op === 'heal-all') text = `已为 ${mapName(mapId)} 共 ${result.healed} 名玩家满血/复活（#${result.auditId}）。`;
+    if (op === 'clear-mobs') text = `已清理 ${label} 共 ${result.cleared} 只怪物${scopeSuffix}（#${result.auditId}）。`;
+    else if (op === 'clear-drops') text = `已清理 ${label} 共 ${result.cleared} 项掉落物${scopeSuffix}（#${result.auditId}）。`;
+    else if (op === 'heal-all') text = `已为 ${label} 共 ${result.healed} 名玩家满血/复活${scopeSuffix}（#${result.auditId}）。`;
     else if (op === 'shift') text = `已强制触发金字塔流沙换图（#${result.auditId}）。`;
     message('ops-status', text);
     toast(text);
@@ -2697,6 +3118,10 @@ $('cancel-mark-confinement').addEventListener('change', () => dirty('settings'))
 $('base-drop-multiplier').addEventListener('input', () => dirty('settings'));
 $('super-spawn-cooldown').addEventListener('input', () => dirty('settings'));
 $('area-per-mob').addEventListener('input', () => dirty('settings'));
+$('open-spawn-zones')?.addEventListener('click', () => {
+  switchTab('spawn');
+  setTimeout(() => $('spawn-zones-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
+});
 $('initial-level').addEventListener('input', () => dirty('settings'));
 $('daily-login-stars').addEventListener('input', () => dirty('settings'));
 $('squad-level-limit').addEventListener('input', () => dirty('settings'));

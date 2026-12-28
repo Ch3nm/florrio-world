@@ -91,9 +91,12 @@ struct Fixture {
   w::WorldInstance& enter(std::uint64_t account, core::EntityId entrance) {
     const auto point = outside.bodies().find(entrance)->position;
     outside.bodies().find(player(account, outside).body)->position = point;
-    router.step(.001);
+    router.step(.05);
+    check(router.world_for(core::AccountId(account)) == &outside,
+          "touching a mound starts portal-style charging before entering");
+    advance(1.0);
     auto* inside = router.world_for(core::AccountId(account));
-    check(inside != &outside, "crossing a mound must enter its native interior");
+    check(inside != &outside, "completing mound portal charge must enter its native interior");
     check(outside.players().live_count() + inside->players().live_count() >= 1,
           "entry must preserve a live player");
     router.confirm_projection(core::AccountId(account), *inside);
@@ -386,6 +389,35 @@ void allied_termite_summons_and_blocked_return_still_burst() {
           "fallback return settles the cleared mound reward");
   }
 }
+
+void dead_corpse_ejected_when_mound_bursts() {
+  Fixture fixture;
+  fixture.join(1);
+  fixture.join(2);
+  const auto mound = fixture.mound(w::Rarity::legendary, {3000, 3000});
+  const auto entrance = fixture.outside.bodies().find(mound)->position;
+  auto& inside = fixture.enter(1, mound);
+  (void)fixture.enter(2, mound);
+  // Kill player 2 inside the mound so they become a dead corpse awaiting Yggdrasil.
+  inside.enqueue_kill(fixture.player(2, inside).life);
+  fixture.router.step(.05);
+  check(fixture.player(2, inside).phase == sim::PlayerPhase::dead,
+        "player 2 must be dead inside the mound before it bursts");
+  // Clear all wild mobs so the mound bursts.
+  for (const auto& entity : inside.visible_entities()) {
+    if (entity.kind == w::EntityKind::mob) inside.erase_entity(entity.id);
+  }
+  fixture.router.step(.001);
+  check(fixture.router.world_for(core::AccountId(1)) == &fixture.outside &&
+            fixture.router.world_for(core::AccountId(2)) == &fixture.outside &&
+            !fixture.outside.profile(mound),
+        "bursting mound must eject both living and dead players back to the exterior");
+  const auto* corpse = fixture.outside.players().find_account(core::AccountId(2));
+  const auto* corpse_body = corpse ? fixture.outside.bodies().find(corpse->body) : nullptr;
+  check(corpse && corpse->phase == sim::PlayerPhase::dead && corpse_body &&
+            (corpse_body->position - entrance).length() < 500.0,
+        "dead player corpse must appear outside at the mound entrance for teammates to revive");
+}
 }  // namespace
 
 int main() {
@@ -398,6 +430,7 @@ int main() {
     every_rarity_has_room_for_its_population();
     blocked_evacuation_retains_survivors_until_space_is_available();
     allied_termite_summons_and_blocked_return_still_burst();
+    dead_corpse_ejected_when_mound_bursts();
     std::cout << "Termite Mound entry, finite population, clear and timeout passed\n";
     return 0;
   } catch (const std::exception& error) {

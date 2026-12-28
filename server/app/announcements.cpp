@@ -3,6 +3,12 @@
 #include "core/overload.hpp"
 #include "wire/localized_chat.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <set>
+#include <sstream>
+
 namespace florr::app {
 namespace {
 // Colors/<rarity> in 52618cae/embedded/i18n/base.txt, indexed by client rarity.
@@ -12,7 +18,104 @@ constexpr std::array<wire::ChatColor, world::rarity_count> rarity_colors{{
     {0xee, 0xee, 0xee}, {0x55, 0x55, 0x55},
 }};
 constexpr wire::ChatColor damage_color{0x66, 0x66, 0xff};
+constexpr std::array<std::uint8_t, 3> loot_received_color{0x4d, 0xff, 0x9e};
+constexpr std::array<std::uint8_t, 3> no_loot_color{0xb8, 0xb8, 0xb8};
+constexpr std::array<std::uint8_t, 3> squad_breakdown_color{0x99, 0xcc, 0xff};
 constexpr std::uint32_t spawn_notice_level = 75;
+
+std::string format_compact_damage(double damage) {
+  if (!std::isfinite(damage) || damage <= 0.0) return "0";
+  if (damage < 1.0) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << damage;
+    return out.str();
+  }
+  const auto format_scaled = [](double scaled, const char* suffix) {
+    std::ostringstream out;
+    if (scaled < 10.0) {
+      const double rounded = std::round(scaled * 10.0) / 10.0;
+      if (std::abs(rounded - std::round(rounded)) < 1e-6) {
+        out << static_cast<std::uint64_t>(std::round(rounded)) << suffix;
+      } else {
+        out << std::fixed << std::setprecision(1) << rounded << suffix;
+      }
+    } else {
+      out << static_cast<std::uint64_t>(std::llround(scaled)) << suffix;
+    }
+    return out.str();
+  };
+  if (damage < 1'000.0) {
+    return std::to_string(static_cast<std::uint64_t>(std::llround(damage)));
+  }
+  if (damage < 1'000'000.0) return format_scaled(damage / 1'000.0, "k");
+  if (damage < 1'000'000'000.0) return format_scaled(damage / 1'000'000.0, "m");
+  if (damage < 1'000'000'000'000.0) return format_scaled(damage / 1'000'000'000.0, "b");
+  return format_scaled(damage / 1'000'000'000'000.0, "t");
+}
+
+struct LootNoticeStrings {
+  const char* loot_received;
+  const char* no_loot;
+  const char* loot_received_squad;
+  const char* no_loot_squad;
+};
+
+LootNoticeStrings loot_notice_strings(std::string_view language) {
+  if (language == "zh_CN") {
+    return {
+        "[掉落] 已获得掉落",
+        "[掉落] 未获得掉落",
+        "[掉落] 已获得掉落 | 小队伤害：",
+        "[掉落] 未获得掉落 | 小队伤害：",
+    };
+  }
+  if (language == "zh_TW") {
+    return {
+        "[掉落] 已獲得掉落",
+        "[掉落] 未獲得掉落",
+        "[掉落] 已獲得掉落 | 小隊傷害：",
+        "[掉落] 未獲得掉落 | 小隊傷害：",
+    };
+  }
+  if (language == "ja_JP") {
+    return {
+        "[ドロップ] ドロップ獲得",
+        "[ドロップ] ドロップなし",
+        "[ドロップ] ドロップ獲得 | スクワッドダメージ：",
+        "[ドロップ] ドロップなし | スクワッドダメージ：",
+    };
+  }
+  if (language == "pt_BR") {
+    return {
+        "[Saque] Saque Recebido",
+        "[Saque] Sem Saque",
+        "[Saque] Saque Recebido | Dano do Esquadrão:",
+        "[Saque] Sem Saque | Dano do Esquadrão:",
+    };
+  }
+  if (language == "ru_RU") {
+    return {
+        "[Добыча] Добыча получена",
+        "[Добыча] Нет добычи",
+        "[Добыча] Добыча получена | Урон отряда:",
+        "[Добыча] Нет добычи | Урон отряда:",
+    };
+  }
+  if (language == "vi_VN") {
+    return {
+        "[Vật phẩm] Đã nhận vật phẩm",
+        "[Vật phẩm] Không có vật phẩm",
+        "[Vật phẩm] Đã nhận vật phẩm | Sát thương đội:",
+        "[Vật phẩm] Không có vật phẩm | Sát thương đội:",
+    };
+  }
+  return {
+      "[Loot] Loot Received",
+      "[Loot] No Loot",
+      "[Loot] Loot Received | Squad Damage:",
+      "[Loot] No Loot | Squad Damage:",
+  };
+}
 
 wire::ChatMob chat_mob(world::AnnouncedMob mob) {
   return {world::client_mob(mob.mob), world::client_rarity(mob.rarity)};
@@ -111,6 +214,83 @@ void Sessions::publish_announcements(world::WorldInstance& instance) {
       if (const auto recipient = player_for(event.contributor)) {
         const std::array<wire::ChatArgument, 2> arguments{event.damage, chat_mob(event.mob)};
         queue_social(*recipient, wire::localized_notice("Chat/DamageDone/Self", arguments, damage_color));
+      }
+    },
+    [&](const world::MobLootSummaryAnnouncement& event) {
+      std::set<core::AccountId> notified;
+      for (const auto& [account, amount] : event.damages) {
+        if (amount > 0) notified.insert(account);
+      }
+      for (const auto account : event.loot_recipients) {
+        notified.insert(account);
+      }
+      const auto scope = squad_scope(&instance);
+      const auto display_name = [&](const std::string& identity) {
+        const auto player = present(identity);
+        auto name = player ? player->name : guests_.name(identity);
+        return name.empty() ? std::string{"Guest"} : name;
+      };
+      for (const auto account : notified) {
+        const auto recipient = player_for(account);
+        if (!recipient) continue;
+        const bool looted = event.loot_recipients.contains(account);
+        const auto status_color = looted ? loot_received_color : no_loot_color;
+        const auto strings = loot_notice_strings(recipient->language);
+        const auto membership = squad_members_.find(recipient->identity);
+        const Squad* active_squad = nullptr;
+        if (membership != squad_members_.end()) {
+          if (const auto found = squads_.find(membership->second);
+              found != squads_.end() && found->second.scope == scope &&
+              found->second.members.size() >= 2) {
+            active_squad = &found->second;
+          }
+        }
+        if (!active_squad) {
+          queue_social(*recipient,
+                       wire::notice_command(looted ? strings.loot_received : strings.no_loot,
+                                            status_color));
+          continue;
+        }
+        queue_social(*recipient,
+                     wire::notice_command(
+                         looted ? strings.loot_received_squad : strings.no_loot_squad,
+                         status_color));
+        struct Entry {
+          std::string name;
+          double damage{};
+        };
+        std::vector<Entry> ranked_squad;
+        ranked_squad.reserve(active_squad->members.size());
+        for (const auto& member_identity : active_squad->members) {
+          double member_damage = 0.0;
+          const auto member_session = present(member_identity);
+          const auto member_account =
+              member_session ? member_session->account : core::AccountId{};
+          if (member_account.valid()) {
+            if (const auto found = event.damages.find(member_account);
+                found != event.damages.end()) {
+              member_damage = found->second;
+            }
+          } else {
+            for (const auto& [dmg_account, dmg_amount] : event.damages) {
+              const auto known = known_accounts_.find(dmg_account);
+              if (known != known_accounts_.end() && known->second == member_identity) {
+                member_damage = dmg_amount;
+                break;
+              }
+            }
+          }
+          ranked_squad.push_back({display_name(member_identity), member_damage});
+        }
+        std::ranges::sort(ranked_squad, [](const Entry& left, const Entry& right) {
+          if (left.damage != right.damage) return left.damage > right.damage;
+          return left.name < right.name;
+        });
+        for (std::size_t idx = 0; idx < ranked_squad.size(); ++idx) {
+          const auto line = std::to_string(idx + 1) + ". " + ranked_squad[idx].name + ": " +
+                            format_compact_damage(ranked_squad[idx].damage);
+          queue_social(*recipient, wire::notice_command(line, squad_breakdown_color));
+        }
       }
     },
     [&](const world::PlayerRevivedAnnouncement& event) {

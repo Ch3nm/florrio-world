@@ -3,6 +3,7 @@
 #include "app/world_router.hpp"
 #include "core/json.hpp"
 #include "net/account_routes.hpp"
+#include "net/admin_routes.hpp"
 #include "store/guests.hpp"
 #include "legacy_pickups.hpp"
 #include "store/password.hpp"
@@ -159,7 +160,7 @@ void token_migration(const std::filesystem::path& path) {
     florr::store::Guests guests(path);
     require(guests.account_for_token(original) == original &&
                 guests.account_token("MigratePetal", "old-password").token == original &&
-                scalar(path, "PRAGMA user_version") == 49,
+                scalar(path, "PRAGMA user_version") == 50,
             "Schema 45 upgrade must preserve existing credentials");
     replacement = guests.reset_password(original, "new-password").token;
   }
@@ -325,7 +326,7 @@ void migration(const std::filesystem::path& path) {
                 guests.register_account("NewAccount", "example-password").success &&
                 guests.world_settings().allow_guests &&
                 guests.world_settings().base_drop_multiplier == 1 &&
-                scalar(path, "PRAGMA user_version") == 49 &&
+                scalar(path, "PRAGMA user_version") == 50 &&
                 scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=15") == 1,
             "Schema 14 migration must preserve existing accounts without inventing passwords");
   }
@@ -397,7 +398,7 @@ void drop_settings_migration(const std::filesystem::path& path) {
     require(migrated.has_account(account) && migrated.is_admin(account) &&
                 migrated.world_settings().version == 1 && !migrated.world_settings().allow_guests &&
                 migrated.world_settings().base_drop_multiplier == 1 &&
-                scalar(path, "PRAGMA user_version") == 49 &&
+                scalar(path, "PRAGMA user_version") == 50 &&
                 scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=18") == 1,
             "Schema 17 upgrades must default to 1x and preserve policy, version and accounts");
     require(migrated.admin_update_settings(account, 1, false, 4294967295LL).committed &&
@@ -487,6 +488,31 @@ void spawn_area_settings_migration(const std::filesystem::path& path) {
               router.restore_map(florr::core::AccountId(1), "crystal_room") &&
               router.world_for(florr::core::AccountId(1))->spawn_area_status().front().capacity == 4,
           "live changes update loaded maps and carry into future shared and private worlds");
+  // Verify GameplayTuning & per-zone SpawnZoneOverride persistence + live multi-map reload.
+  auto tuning = reopened.world_settings(false).gameplay_tuning;
+  tuning.crown_summon_rarity = 7;
+  tuning.player_restitution = 0.15;
+  tuning.spawn_zone_overrides["rock-area"] = {std::nullopt, 9u, 12.0, 5.0};
+  require(reopened.admin_update_settings(
+              admin, reopened.world_settings(false).version, true, 3, std::nullopt, std::nullopt,
+              std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+              std::nullopt, std::nullopt, std::nullopt, std::nullopt, tuning)
+              .committed,
+          "GameplayTuning with spawn_zone_overrides must save");
+  sessions.reload_gameplay_tuning();
+  require(primary.spawn_area_status().front().capacity == 9 &&
+              jungle->spawn_area_status().front().capacity == 9 &&
+              router.admin_world("ocean")->spawn_area_status().front().capacity == 9,
+          "per-zone spawn overrides propagate live across all worlds on reload");
+  florr::store::Guests reloaded(path);
+  const auto loaded_gt = reloaded.world_settings(false).gameplay_tuning;
+  require(loaded_gt.crown_summon_rarity == 7 &&
+              std::abs(loaded_gt.player_restitution - 0.15) < 1e-9 &&
+              loaded_gt.spawn_zone_overrides.contains("rock-area") &&
+              loaded_gt.spawn_zone_overrides.at("rock-area").capacity_override == 9u &&
+              loaded_gt.spawn_zone_overrides.at("rock-area").extra_spawn_delay == 12.0 &&
+              loaded_gt.spawn_zone_overrides.at("rock-area").difficulty_offset == 5.0,
+          "GameplayTuning and per-zone spawn overrides must survive SQLite reopen");
 }
 
 void initial_level_settings(const std::filesystem::path& path) {
@@ -603,7 +629,7 @@ void squad_settings_migration(const std::filesystem::path& path) {
             migrated.world_settings().squad_level_limit == 20 &&
             migrated.world_settings().version == 3 && !migrated.world_settings().allow_guests &&
             migrated.world_settings().base_drop_multiplier == 5 &&
-            scalar(path, "PRAGMA user_version") == 49 &&
+            scalar(path, "PRAGMA user_version") == 50 &&
             scalar(path, "SELECT count(*) FROM schema_migrations WHERE version=26") == 1 &&
             migrated.admin_update_settings(account, 3, false, 5, std::nullopt, 319).committed,
         "Schema 25 migration must seed the old limit and preserve policy, version and accounts");
@@ -680,6 +706,84 @@ void routes(const std::filesystem::path& path) {
               florr::core::parse_json(reenabled.body).at("superCraft").as_bool() &&
               guests.social_settings(token).super_craft_chat,
           "Re-enabling Super Craft broadcast preference must persist");
+
+  // Admin Console live progression (levelCap + tpMultiplier), batch level adjustment + Undo,
+  // and aggregate All-Maps / Mounds map operations.
+  execute(path, ("UPDATE guests SET is_admin=1 WHERE token='" + token + "'").c_str());
+  require(guests.is_admin(token), "Promote HttpUser to admin for route checks");
+  const auto p2 = guests.identify("").token;
+  require(guests.set_name(p2, "PlayerTwo").committed, "Name second account");
+  const auto p3 = guests.identify("").token;
+  require(guests.set_name(p3, "PlayerThree").committed, "Name third account");
+  // Raise HttpUser & PlayerTwo to level 200, PlayerThree stays at level 50.
+  require(guests.admin_update_user(token, token, guests.profile_version(token), {}, 200).committed &&
+              guests.admin_update_user(token, p2, guests.profile_version(p2), {}, 200).committed &&
+              guests.admin_update_user(token, p3, guests.profile_version(p3), {}, 50).committed,
+          "Seed test player levels");
+  // Spend talents on PlayerTwo that fit within 100-level x2 TP (398 TP), e.g., slots + health.
+  require(guests.change_talents(p2, "p2-t7", 7, true).committed &&
+              guests.change_talents(p2, "p2-t12", 12, true).committed,
+          "Seed PlayerTwo talents");
+  const auto catalog = world.catalog();
+  const auto admin_req = [&](std::string_view method, std::string_view target,
+                             std::string_view body = "") {
+    return florr::net::handle_admin_request(method, target, bearer, "application/json", body,
+                                            guests, sessions, *catalog, {});
+  };
+  const auto s0 = florr::core::parse_json(admin_req("GET", "/world/admin/settings").body);
+  require(s0.at("levelCap").as_integer() == 200 && s0.at("tpMultiplier").as_integer() == 1,
+          "Admin settings must expose default levelCap and tpMultiplier");
+  const auto account_store = guests.open_account_store();
+  require(account_store && account_store->progression().tp_multiplier == 1,
+          "Sibling account store must start with initial tpMultiplier");
+  const auto upd = admin_req(
+      "PUT", "/world/admin/settings",
+      "{\"version\":\"" + s0.at("version").as_string() +
+          "\",\"allowGuests\":true,\"baseDropMultiplier\":1,\"levelCap\":200,\"tpMultiplier\":2}");
+  require(upd.status == 200 && guests.progression().level_cap == 200 &&
+              guests.progression().tp_multiplier == 2 &&
+              account_store->progression().level_cap == 200 &&
+              account_store->progression().tp_multiplier == 2,
+          "Admin settings PUT must update levelCap and tpMultiplier immediately across sibling stores");
+  // Cap all players above level 100 down to level 100 (PlayerThree stays at 50, PlayerTwo keeps talents!).
+  const auto capped = admin_req(
+      "POST", "/world/admin/broadcast-level",
+      R"({"scope":"all","mode":"cap","value":100,"resetTalents":false,"note":"halve cap test"})");
+  require(capped.status == 200, "Admin broadcast-level cap must succeed");
+  const auto capped_json = florr::core::parse_json(capped.body);
+  require(capped_json.at("affectedAccounts").as_integer() == 2 &&
+              capped_json.at("talentsReset").as_integer() == 0 &&
+              guests.progression().level(guests.experience(token)) == 100 &&
+              guests.progression().level(guests.experience(p2)) == 100 &&
+              guests.progression().level(guests.experience(p3)) == 50 &&
+              guests.talents(p2) == florr::core::TalentSet{7, 12},
+          "Cap-to-100 with 2x TP must lower level-200 players to 100, leave level-50 untouched, and keep talents");
+  // Undo must restore everyone back to level 200.
+  const auto undo_resp = admin_req(
+      "POST",
+      "/world/admin/audit/" + std::to_string(capped_json.at("auditId").as_integer()) + "/undo",
+      "{}");
+  require(undo_resp.status == 200 &&
+              guests.progression().level(guests.experience(token)) == 200 &&
+              guests.progression().level(guests.experience(p2)) == 200,
+          "Undoing broadcast-level must restore previous player levels");
+  // Targeted users by nickname with delta -50.
+  const auto targeted = admin_req(
+      "POST", "/world/admin/broadcast-level",
+      R"({"scope":"users","userIds":["PlayerTwo"],"mode":"delta","value":-50})");
+  require(targeted.status == 200 &&
+              guests.progression().level(guests.experience(p2)) == 150 &&
+              guests.progression().level(guests.experience(token)) == 200,
+          "Targeted broadcast-level by nickname must adjust only the specified player");
+  // Aggregate All-Maps and Mounds clear-mobs endpoints.
+  world.spawn_mob(florr::world::Mob::rock, {1000, 1000}, 20, 100);
+  const auto clear_all = admin_req("POST", "/world/admin/maps/all/clear-mobs", R"({"includeRare":false})");
+  const auto clear_mounds = admin_req("POST", "/world/admin/maps/mounds/clear-mobs", R"({"includeRare":false})");
+  require(clear_all.status == 200 &&
+              florr::core::parse_json(clear_all.body).at("cleared").as_integer() >= 1 &&
+              clear_mounds.status == 200 &&
+              florr::core::parse_json(clear_mounds.body).at("cleared").as_integer() == 0,
+          "Aggregate all-maps and mounds admin clear-mobs endpoints must succeed");
 }
 }  // namespace
 

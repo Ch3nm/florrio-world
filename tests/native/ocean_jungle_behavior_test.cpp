@@ -726,7 +726,10 @@ void bubble_and_rubber_keep_only_normal_contact_impulses() {
     world->profile(target)->mob = w::Mob::beetle;
     world->profile(target)->status.shock_until = 100;
     world->step(.03);
-    const double weight = radius * radius / (radius * radius + target_radius * target_radius);
+    const auto tuning = world->gameplay_tuning();
+    const double petal_mass = radius * radius * tuning.petal_mass_multiplier;
+    const double target_mass = target_radius * target_radius * tuning.mob_mass_multiplier;
+    const double weight = petal_mass / (petal_mass + target_mass);
     const auto impulse = world->profile(target)->knockback;
     check(has_event(*world, "collision", target) &&
               near(impulse.x, 2 * incoming * weight) && near(impulse.y, 0),

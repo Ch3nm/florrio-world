@@ -162,8 +162,9 @@ std::string preferences_json(const store::PlayerUiPreferences& prefs) {
 }
 
 std::string talent_presets_json(const app::Sessions::TalentPresetsState& state) {
+  constexpr std::uint32_t kMaxTalentPresetSlots = 20;
   std::string out = "{\"activeSlot\":" + std::to_string(state.active_slot) + ",\"slots\":[";
-  for (std::uint32_t slot = 0; slot < 5; ++slot) {
+  for (std::uint32_t slot = 0; slot < kMaxTalentPresetSlots; ++slot) {
     if (slot > 0) out += ',';
     const store::TalentPreset* found = nullptr;
     for (const auto& preset : state.presets) {
@@ -290,22 +291,37 @@ AccountResponse handle_preferences_request(std::string_view method, std::string_
   } catch (const core::JsonError&) {
     return error(400, "invalid-request");
   }
-  if (!input.is_object() || input.size() == 0 || input.size() > 2) {
+  if (!input.is_object() || input.size() == 0 || input.size() > 3) {
     return error(400, "invalid-request");
   }
   std::optional<bool> auto_switch;
   std::optional<bool> hide_drops;
+  std::optional<std::string> language;
   for (const auto& [key, val] : input.members()) {
-    if (!val.is_boolean()) return error(400, "invalid-request");
-    if (key == "autoSwitchTalents") auto_switch = val.as_bool();
-    else if (key == "hideLowRarityDrops") hide_drops = val.as_bool();
-    else return error(400, "invalid-request");
+    if (key == "autoSwitchTalents") {
+      if (!val.is_boolean()) return error(400, "invalid-request");
+      auto_switch = val.as_bool();
+    } else if (key == "hideLowRarityDrops") {
+      if (!val.is_boolean()) return error(400, "invalid-request");
+      hide_drops = val.as_bool();
+    } else if (key == "language") {
+      if (!val.is_string() || val.as_string().empty() || val.as_string().size() > 32) {
+        return error(400, "invalid-request");
+      }
+      language = val.as_string();
+    } else {
+      return error(400, "invalid-request");
+    }
   }
-  if (!auto_switch && !hide_drops) {
+  if (!auto_switch && !hide_drops && !language) {
     return error(400, "invalid-request");
   }
-  if (!sessions.set_ui_preferences(account, auto_switch, hide_drops)) {
+  if ((auto_switch || hide_drops) &&
+      !sessions.set_ui_preferences(account, auto_switch, hide_drops)) {
     return error(401, "invalid-token");
+  }
+  if (language) {
+    sessions.set_session_language(account, *language);
   }
   return {200, preferences_json(sessions.ui_preferences(account))};
 }
@@ -333,26 +349,31 @@ AccountResponse handle_talent_presets_request(std::string_view method,
   } catch (const core::JsonError&) {
     return error(400, "invalid-request");
   }
-  if (!input.is_object() || input.size() != 2) {
+  if (!input.is_object() || (input.size() != 1 && input.size() != 2)) {
     return error(400, "invalid-request");
   }
   const auto* action = input.find("action");
-  const auto* slot = input.find("slot");
-  if (!action || !action->is_string() || !slot || !slot->is_number()) {
+  if (!action || !action->is_string()) {
     return error(400, "invalid-request");
   }
   const auto& act = action->as_string();
-  if (act != "load" && act != "save" && act != "delete") {
+  if (act != "load" && act != "save" && act != "delete" && act != "save-current") {
     return error(400, "invalid-request");
   }
   std::int64_t slot_num{};
-  try {
-    slot_num = slot->as_integer();
-  } catch (const core::JsonError&) {
-    return error(400, "invalid-request");
-  }
-  if (slot_num < 0 || slot_num > 4) {
-    return error(400, "invalid-request");
+  if (act != "save-current") {
+    const auto* slot = input.find("slot");
+    if (!slot || !slot->is_number()) {
+      return error(400, "invalid-request");
+    }
+    try {
+      slot_num = slot->as_integer();
+    } catch (const core::JsonError&) {
+      return error(400, "invalid-request");
+    }
+    if (slot_num < 0 || slot_num >= 20) {
+      return error(400, "invalid-request");
+    }
   }
   const auto state =
       sessions.mutate_talent_preset(account, act, static_cast<std::uint32_t>(slot_num));

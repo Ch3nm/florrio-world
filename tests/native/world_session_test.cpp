@@ -1209,6 +1209,7 @@ void projection_arrivals(const std::filesystem::path& path) {
   world.enqueue_fixture("empty");
   world.step(0.05);
   app::Sessions sessions(guests, &world);
+  world.set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
   Client client(sessions);
   client.identify();
   client.receipt(client.tick);
@@ -2645,6 +2646,10 @@ void status_bar_effects_projection(const std::filesystem::path& path) {
     if (auto* current = world.profile(player.body)) {
       current->max_health = 100'000;
       current->health = 100'000;
+    }
+    if (auto* barrel_body = world.bodies().find(barrel)) {
+      barrel_body->position = world.bodies().find(player.body)->position + core::Vec2{110, 0};
+      if (auto* barrel_prof = world.profile(barrel)) barrel_prof->knockback = {};
     }
     advance(world, actor);
   }
@@ -5419,6 +5424,82 @@ void auto_switch_talents_and_hide_low_rarity_drops(const std::filesystem::path& 
               guests.equipment_slots(identity) == 6 &&
               guests.equipment(identity).size() == 6,
           "Switching to Loadout 0 must restore 6-slot Talent Preset 0 before equipping all 6 petals");
+
+  // Second-bank loadouts (K+5 = slot 14, K+0 = slot 19), auto-save on switch, trailing
+  // SaveSettings race protection, unrelated Settings toggles, and O (save-current).
+  require(guests.save_talent_preset(identity, 14, florr::core::TalentSet{32, 33}, false) &&
+              guests.save_talent_preset(identity, 19, florr::core::TalentSet{7, 12}, false),
+          "Seed K-bank talent presets (slots 14 and 19)");
+  // Switch to K+5 (slot 14) with auto_save enabled: must auto-save outgoing slot 0, then load 14.
+  client.send(requests({{4, client_command::select_loadout, selection(14, eq1)}}));
+  advance(world, client);
+  require(guests.talents(identity) == florr::core::TalentSet{32, 33} &&
+              guests.ui_preferences(identity).active_talent_preset == 14,
+          "Switching to K-bank Loadout 14 must auto-switch to Talent Preset 14");
+
+  // Simulate trailing Order-2 auto-save SaveSettings for outgoing slot 0 right after select_loadout(14):
+  // must NOT overwrite slot 0's saved talents ({7, 12, 13}) with slot 14's newly loaded talents ({32, 33})!
+  {
+    wire::SavedLoadout trailing0{0};
+    trailing0.equipment = eq0;
+    wire::PlayerSettings trailing{{trailing0}};
+    const auto cmd = wire::player_settings_command(trailing);
+    const Bytes payload(cmd.begin() + 1, cmd.end());
+    client.send(requests({{5, client_command::settings, payload}}));
+    advance(world, client);
+    const auto presets_after = guests.talent_presets(identity);
+    const auto p0 = std::ranges::find_if(presets_after, [](const auto& p) { return p.slot == 0; });
+    require(p0 != presets_after.end() && p0->talents == florr::core::TalentSet{7, 12, 13} &&
+                guests.ui_preferences(identity).active_talent_preset == 14,
+            "Trailing SaveSettings for outgoing loadout after select_loadout must not clobber old preset");
+  }
+
+  // Toggling an unrelated setting (hide_other_petals) with unchanged saved loadout 14 must not clobber preset 14.
+  {
+    florr::store::SavedLoadout seed14;
+    seed14.index = 14;
+    seed14.equipment = {{0, 5, 0}};
+    require(guests.save_settings(identity, "seed-loadout-14", {seed14},
+                                 std::nullopt, std::nullopt, {})
+                .committed,
+            "Persist loadout 14 before testing unrelated Settings toggle");
+    wire::SavedLoadout unchanged14{14};
+    unchanged14.equipment = eq1;
+    wire::PlayerSettings toggle{{unchanged14}};
+    toggle.hide_other_petals = true;
+    const auto cmd = wire::player_settings_command(toggle);
+    const Bytes payload(cmd.begin() + 1, cmd.end());
+    // Buy one extra talent without saving, then toggle hide_other_petals.
+    client.send(requests({{6, client_command::buy_talent, wire::Writer{}.varuint(7).bytes}}));
+    advance(world, client);
+    client.send(requests({{7, client_command::settings, payload}}));
+    advance(world, client);
+    const auto presets_after = guests.talent_presets(identity);
+    const auto p14 = std::ranges::find_if(presets_after, [](const auto& p) { return p.slot == 14; });
+    require(p14 != presets_after.end() && p14->talents == florr::core::TalentSet{32, 33},
+            "Unrelated Settings toggle must not overwrite the active loadout talent preset");
+  }
+
+  // Pressing O (save-current) while on K-bank slot 14 must persist the updated talents into slot 14.
+  {
+    const auto saved = sessions.mutate_talent_preset(identity, "save-current", 0);
+    require(saved.ok && saved.active_slot == 14, "save-current must target K-bank loadout 14");
+    const auto p14 = std::ranges::find_if(saved.presets, [](const auto& p) { return p.slot == 14; });
+    require(p14 != saved.presets.end() && p14->talents == florr::core::TalentSet{7, 32, 33},
+            "save-current must store current talents under active K-bank loadout 14");
+  }
+
+  // Switching to an unsaved loadout (slot 15) must clear active_talent_preset to -1 instead of
+  // leaving slot 14 active, and switching to slot 19 must apply slot 19's preset.
+  client.send(requests({{8, client_command::select_loadout, selection(15, eq1)}}));
+  advance(world, client);
+  require(guests.ui_preferences(identity).active_talent_preset == -1,
+          "Switching to an unsaved loadout must clear active_talent_preset");
+  client.send(requests({{9, client_command::select_loadout, selection(19, eq0)}}));
+  advance(world, client);
+  require(guests.talents(identity) == florr::core::TalentSet{7, 12} &&
+              guests.ui_preferences(identity).active_talent_preset == 19,
+          "Switching to K+0 (slot 19) must auto-switch to Talent Preset 19");
 }
 
 void soul_splitter_talent_preset(const std::filesystem::path& database) {

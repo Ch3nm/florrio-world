@@ -517,18 +517,23 @@ WorldSettings Guests::world_settings(bool include_lists) const {
       "SELECT version,allow_guests,base_drop_multiplier,squad_level_limit,"
       "initial_level,forge_min_seconds,forge_max_seconds,super_spawn_cooldown_seconds,area_per_mob,daily_login_stars,"
       "cancel_mark_confinement,shop_legendary_count,shop_mythic_count,"
-      "shop_ultra_count,shop_super_count,shop_refresh_seconds "
+      "shop_ultra_count,shop_super_count,shop_refresh_seconds,gameplay_tuning,"
+      "level_cap,tp_multiplier "
       "FROM world_settings WHERE id=1");
   if (query.step() != SQLITE_ROW) {
     throw std::runtime_error("Missing world settings");
   }
+  const std::uint32_t effective_level_cap =
+      sqlite3_column_type(query.value, 17) != SQLITE_NULL
+          ? static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 17))
+          : progression().level_cap;
   WorldSettings result{static_cast<std::uint64_t>(sqlite3_column_int64(query.value, 0)),
                        sqlite3_column_int(query.value, 1) != 0,
                        static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 2)),
                        {},
-                       std::min(progression_.level_cap - 1,
+                       std::min(effective_level_cap - 1,
                                 static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 3))),
-                       std::min(progression_.level_cap,
+                       std::min(effective_level_cap,
                                 static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 4))),
                        {sqlite3_column_int64(query.value, 5), sqlite3_column_int64(query.value, 6)},
                        static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 7)),
@@ -538,7 +543,16 @@ WorldSettings Guests::world_settings(bool include_lists) const {
                        static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 9)),
                        sqlite3_column_int(query.value, 10) != 0,
                        {},
-                       {}};
+                       {},
+                       core::GameplayTuning::parse_persisted_json(column_text(query.value, 16)),
+                       sqlite3_column_type(query.value, 17) != SQLITE_NULL
+                           ? std::optional<std::uint32_t>(
+                                 static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 17)))
+                           : std::nullopt,
+                       sqlite3_column_type(query.value, 18) != SQLITE_NULL
+                           ? std::optional<std::uint32_t>(
+                                 static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 18)))
+                           : std::nullopt};
   for (std::size_t i = 0; i < result.shop.rarity_counts.size(); ++i) {
     result.shop.rarity_counts[i] = sqlite3_column_int64(query.value, 11 + static_cast<int>(i));
   }
@@ -578,13 +592,25 @@ AdminResult Guests::admin_update_settings(
     const std::optional<std::map<std::string, std::uint32_t>>& area_per_mob_overrides,
     std::optional<std::int64_t> daily_login_stars, std::optional<bool> cancel_mark_confinement,
     const std::optional<std::map<std::uint32_t, std::uint32_t>>& fixed_cooldowns,
-    const std::optional<ShopSettings>& shop) {
+    const std::optional<ShopSettings>& shop,
+    const std::optional<core::GameplayTuning>& gameplay_tuning,
+    std::optional<std::uint32_t> level_cap, std::optional<std::uint32_t> tp_multiplier) {
   if (memory_) return {false, "unavailable-in-rift"};
   std::lock_guard lock(mutex_);
   Transaction transaction(db_);
   if (!administrator(db_, actor)) {
     return {false, "admin-required"};
   }
+  if (gameplay_tuning && !gameplay_tuning->valid()) {
+    return {false, "invalid-gameplay-tuning"};
+  }
+  if (level_cap && (*level_cap < 1 || *level_cap > core::Progression::max_level)) {
+    return {false, "invalid-progression"};
+  }
+  if (tp_multiplier && (*tp_multiplier < 1 || *tp_multiplier > 1000)) {
+    return {false, "invalid-progression"};
+  }
+  const std::uint32_t effective_level_cap = level_cap.value_or(progression().level_cap);
   if (shop) {
     std::int64_t total{};
     for (const auto count : shop->rarity_counts) {
@@ -607,10 +633,10 @@ AdminResult Guests::admin_update_settings(
     return {false, "invalid-daily-login-stars"};
   }
   if (squad_level_limit &&
-      (*squad_level_limit < 0 || *squad_level_limit >= progression_.level_cap)) {
+      (*squad_level_limit < 0 || *squad_level_limit >= effective_level_cap)) {
     return {false, "invalid-squad-level-limit"};
   }
-  if (initial_level && (*initial_level < 0 || *initial_level > progression_.level_cap)) {
+  if (initial_level && (*initial_level < 0 || *initial_level > effective_level_cap)) {
     return {false, "invalid-initial-level"};
   }
   if (forge_cooldown &&
@@ -679,6 +705,16 @@ AdminResult Guests::admin_update_settings(
         shop->rarity_counts[0], shop->rarity_counts[1], shop->rarity_counts[2],
         shop->rarity_counts[3], shop->refresh_seconds);
   }
+  if (gameplay_tuning) {
+    run(db_, "UPDATE world_settings SET gameplay_tuning=?1 WHERE id=1",
+        gameplay_tuning->to_json());
+  }
+  if (level_cap) {
+    run(db_, "UPDATE world_settings SET level_cap=?1 WHERE id=1", *level_cap);
+  }
+  if (tp_multiplier) {
+    run(db_, "UPDATE world_settings SET tp_multiplier=?1 WHERE id=1", *tp_multiplier);
+  }
   if (fixed_cooldowns) {
     std::string encoded = "[";
     for (const auto& [type, seconds] : *fixed_cooldowns) {
@@ -709,6 +745,10 @@ AdminResult Guests::admin_update_settings(
   }
   std::string summary = "更新全局设置（掉落倍率 ×" + std::to_string(base_drop_multiplier) +
                         "，游客=" + (allow_guests ? "允许" : "禁止");
+  if (level_cap || tp_multiplier) {
+    summary += "，等级上限=" + std::to_string(level_cap.value_or(progression().level_cap)) +
+               "，天赋点倍率=×" + std::to_string(tp_multiplier.value_or(progression().tp_multiplier));
+  }
   if (area_per_mob) summary += "，刷怪面积=" + std::to_string(*area_per_mob);
   if (shop) {
     summary += "，商店L/M/U/S=" + std::to_string(shop->rarity_counts[0]) + "/" +
@@ -720,12 +760,24 @@ AdminResult Guests::admin_update_settings(
   if (cancel_mark_confinement) {
     summary += *cancel_mark_confinement ? "，取消Mark禁足" : "，启用Mark禁足";
   }
+  if (gameplay_tuning) {
+    summary += "，实时玩法参数已更新";
+  }
   summary += "）";
   const auto audit_id = insert_audit_row(db_, actor, "settings", summary, "", "全局设置", false, "");
   transaction.commit();
   if (squad_level_limit) {
     squad_level_limit_.store(static_cast<std::uint32_t>(*squad_level_limit),
                              std::memory_order_relaxed);
+  }
+  if (level_cap) {
+    progression_->level_cap.store(*level_cap, std::memory_order_relaxed);
+    const auto clamped_squad =
+        std::min(*level_cap - 1, squad_level_limit_.load(std::memory_order_relaxed));
+    squad_level_limit_.store(clamped_squad, std::memory_order_relaxed);
+  }
+  if (tp_multiplier) {
+    progression_->tp_multiplier.store(*tp_multiplier, std::memory_order_relaxed);
   }
   return {true, {}, audit_id};
 }
@@ -823,7 +875,7 @@ AdminResult Guests::admin_update_user(const std::string& actor, const std::strin
                                       std::optional<std::uint32_t> stars) {
   if (memory_) return {false, "unavailable-in-rift"};
   if (!valid_admin_inventory(inventory) ||
-      (level && (*level < 1 || *level > progression_.level_cap))) {
+      (level && (*level < 1 || *level > progression().level_cap))) {
     return {false, "invalid-profile"};
   }
   std::lock_guard lock(mutex_);
@@ -844,7 +896,7 @@ AdminResult Guests::admin_update_user(const std::string& actor, const std::strin
   const auto previous_exp = sqlite3_column_int64(profile.value, 1);
   const auto previous_stars = static_cast<std::uint32_t>(sqlite3_column_int64(profile.value, 2));
   const auto target_name = column_text(profile.value, 3);
-  const auto previous_level = progression_.level(previous_exp);
+  const auto previous_level = progression().level(previous_exp);
   const auto before_talents = read_talents(db_, account);
   const auto old_slots = read_equipment_slots(db_, account);
   auto new_slots = core::talent_effects(before_talents).slots;
@@ -910,7 +962,7 @@ AdminResult Guests::admin_merge_user(const std::string& actor, const std::string
                                      std::optional<std::uint32_t> stars,
                                      std::optional<std::int64_t> stars_delta) {
   if (memory_) return {false, "unavailable-in-rift"};
-  if (level && (*level < 1 || *level > progression_.level_cap)) {
+  if (level && (*level < 1 || *level > progression().level_cap)) {
     return {false, "invalid-profile"};
   }
   constexpr auto max_u32 = static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max());
@@ -949,7 +1001,7 @@ AdminResult Guests::admin_merge_user(const std::string& actor, const std::string
   const auto previous_exp = sqlite3_column_int64(profile.value, 1);
   const auto previous_stars = static_cast<std::uint32_t>(sqlite3_column_int64(profile.value, 2));
   const auto target_name = column_text(profile.value, 3);
-  const auto previous_level = progression_.level(previous_exp);
+  const auto previous_level = progression().level(previous_exp);
   const auto before_talents = read_talents(db_, account);
   const auto old_slots = read_equipment_slots(db_, account);
   auto new_slots = core::talent_effects(before_talents).slots;
@@ -1051,7 +1103,7 @@ BulkGrantResult Guests::admin_bulk_grant_user(const std::string& actor, const st
                                               std::optional<std::uint32_t> stars) {
   if (memory_) return {false, "unavailable-in-rift", 0, 0, 0};
   if (!valid_admin_inventory(items) ||
-      (level && (*level < 1 || *level > progression_.level_cap))) {
+      (level && (*level < 1 || *level > progression().level_cap))) {
     return {false, "invalid-profile", 0, 0, 0};
   }
   if (items.empty() && !level && !stars) {
@@ -1076,7 +1128,7 @@ BulkGrantResult Guests::admin_bulk_grant_user(const std::string& actor, const st
   const auto previous_exp = sqlite3_column_int64(profile.value, 1);
   const auto previous_stars = static_cast<std::uint32_t>(sqlite3_column_int64(profile.value, 2));
   const auto target_name = column_text(profile.value, 3);
-  const auto previous_level = progression_.level(previous_exp);
+  const auto previous_level = progression().level(previous_exp);
   const auto before_talents = read_talents(db_, account);
   const auto old_slots = read_equipment_slots(db_, account);
   auto new_slots = core::talent_effects(before_talents).slots;
@@ -1375,6 +1427,174 @@ BroadcastGrantResult Guests::admin_broadcast_grant(
   return result;
 }
 
+BroadcastLevelResult Guests::admin_broadcast_level(
+    const std::string& actor, LevelAdjustMode mode, double value,
+    const std::optional<std::vector<std::string>>& target_accounts, const std::string& summary,
+    const std::string& scope_label, bool reset_talents, bool exclude_banned, double now) {
+  if (memory_) return {false, "unavailable-in-rift"};
+  if (!std::isfinite(value)) return {false, "invalid-level"};
+  if (mode == LevelAdjustMode::set || mode == LevelAdjustMode::cap) {
+    if (value < 1.0 || value > static_cast<double>(progression().level_cap) ||
+        std::floor(value) != value) {
+      return {false, "invalid-level"};
+    }
+  } else if (mode == LevelAdjustMode::delta) {
+    const double max_delta = static_cast<double>(core::Progression::max_level);
+    if (value == 0.0 || value < -max_delta || value > max_delta || std::floor(value) != value) {
+      return {false, "invalid-level"};
+    }
+  } else if (mode == LevelAdjustMode::scale) {
+    if (value < 0.05 || value > 10.0) {
+      return {false, "invalid-level"};
+    }
+  }
+  if (exclude_banned && (!std::isfinite(now) || now < 0 || now >= 1e12)) {
+    return {false, "invalid-request"};
+  }
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  if (!administrator(db_, actor)) {
+    return {false, "admin-required"};
+  }
+
+  struct ProfileRow {
+    std::uint64_t version{};
+    std::int64_t experience{};
+    std::int64_t ban_until{};
+  };
+  std::map<std::string, ProfileRow> profiles;
+  Statement prof_query(db_,
+                       "SELECT p.account,p.version,p.experience,COALESCE(b.ban_until,0) "
+                       "FROM profiles p "
+                       "LEFT JOIN account_bans b ON b.account=p.account "
+                       "ORDER BY p.account");
+  while (prof_query.step() == SQLITE_ROW) {
+    profiles.emplace(
+        column_text(prof_query.value, 0),
+        ProfileRow{static_cast<std::uint64_t>(sqlite3_column_int64(prof_query.value, 1)),
+                   sqlite3_column_int64(prof_query.value, 2),
+                   sqlite3_column_int64(prof_query.value, 3)});
+  }
+
+  auto eligible_profile = [&](const ProfileRow& row) {
+    return !exclude_banned || static_cast<double>(row.ban_until) <= now;
+  };
+
+  std::vector<std::string> targets;
+  if (target_accounts) {
+    std::set<std::string> seen;
+    for (const auto& token : *target_accounts) {
+      const auto it = profiles.find(token);
+      if (it != profiles.end() && eligible_profile(it->second) && seen.insert(token).second) {
+        targets.push_back(token);
+      }
+    }
+  } else {
+    targets.reserve(profiles.size());
+    for (const auto& [token, row] : profiles) {
+      if (eligible_profile(row)) {
+        targets.push_back(token);
+      }
+    }
+  }
+  if (targets.empty()) {
+    return {false, "no-recipients"};
+  }
+
+  constexpr auto max_ver = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  BroadcastLevelResult result;
+  struct UndoAccount {
+    std::string token;
+    std::int64_t prev_exp{};
+    bool restore_talents{};
+    core::TalentSet talents;
+  };
+  std::vector<UndoAccount> undo_accounts;
+
+  for (const auto& account : targets) {
+    const auto& prof = profiles.at(account);
+    if (prof.version >= max_ver) continue;
+    const auto prev_level = progression().level(prof.experience);
+    std::uint32_t next_level = prev_level;
+    if (mode == LevelAdjustMode::set) {
+      next_level = static_cast<std::uint32_t>(value);
+    } else if (mode == LevelAdjustMode::cap) {
+      next_level = std::min(prev_level, static_cast<std::uint32_t>(value));
+    } else if (mode == LevelAdjustMode::delta) {
+      const auto shifted = static_cast<std::int64_t>(prev_level) + static_cast<std::int64_t>(value);
+      next_level = static_cast<std::uint32_t>(
+          std::clamp<std::int64_t>(shifted, 1, progression().level_cap));
+    } else if (mode == LevelAdjustMode::scale) {
+      const auto scaled = std::llround(static_cast<double>(prev_level) * value);
+      next_level = static_cast<std::uint32_t>(
+          std::clamp<long long>(scaled, 1, static_cast<long long>(progression().level_cap)));
+    }
+    const auto before_talents = read_talents(db_, account);
+    const bool over_budget = !within_talent_budget(before_talents, next_level);
+    const bool wipe_talents = !before_talents.empty() && (reset_talents || over_budget);
+    const std::int64_t next_exp = core::level_experience_thresholds.at(next_level - 1);
+    const bool above_cap_xp =
+        mode == LevelAdjustMode::cap && next_level < core::Progression::max_level &&
+        prof.experience >= core::level_experience_thresholds.at(next_level);
+    const bool exp_changed = next_level != prev_level || above_cap_xp;
+    if (!exp_changed && !wipe_talents) continue;
+
+    if (wipe_talents) {
+      const auto old_slots = read_equipment_slots(db_, account);
+      run(db_, "DELETE FROM talents WHERE account=?1", account);
+      const auto new_slots = core::talent_effects({}).slots;
+      remap_equipment(db_, account, old_slots, new_slots, InventoryCheck::required);
+      ++result.talents_reset;
+    }
+    run(db_, "UPDATE profiles SET version=version+1,experience=?2 WHERE account=?1", account,
+        exp_changed ? next_exp : prof.experience);
+    result.affected_tokens.push_back(account);
+    undo_accounts.push_back({account, prof.experience, wipe_talents, before_talents});
+  }
+
+  result.affected_accounts = result.affected_tokens.size();
+  if (result.affected_accounts == 0) {
+    return {false, "empty-update"};
+  }
+
+  std::string payload = "{\"kind\":\"broadcast_level\",\"chunks\":[";
+  constexpr std::size_t chunk_size = 1024;
+  for (std::size_t i = 0; i < undo_accounts.size(); i += chunk_size) {
+    if (i > 0) payload += ',';
+    payload += '[';
+    const std::size_t end = std::min(undo_accounts.size(), i + chunk_size);
+    for (std::size_t j = i; j < end; ++j) {
+      if (j > i) payload += ',';
+      const auto& entry = undo_accounts[j];
+      payload += "{\"a\":" + core::quote_json(entry.token) +
+                 ",\"e\":" + std::to_string(entry.prev_exp) +
+                 ",\"r\":" + (entry.restore_talents ? "true" : "false") + ",\"t\":[";
+      bool first = true;
+      for (const auto tid : entry.talents) {
+        if (!first) payload += ',';
+        first = false;
+        payload += std::to_string(tid);
+      }
+      payload += "]}";
+    }
+    payload += ']';
+  }
+  payload += "]}";
+
+  std::string full_summary =
+      summary + "（影响 " + std::to_string(result.affected_accounts) + " 人";
+  if (result.talents_reset > 0) {
+    full_summary += "，重置天赋 " + std::to_string(result.talents_reset) + " 人";
+  }
+  full_summary += "）";
+
+  result.audit_id = insert_audit_row(db_, actor, "broadcast_level", full_summary, scope_label,
+                                     scope_label, true, payload);
+  transaction.commit();
+  result.committed = true;
+  return result;
+}
+
 AdminResult Guests::admin_record_audit(const std::string& actor, const std::string& action,
                                        const std::string& summary, const std::string& target_id,
                                        const std::string& target_name, bool undoable,
@@ -1544,6 +1764,41 @@ UndoResult Guests::admin_undo_audit(const std::string& actor, std::int64_t id, d
         rollback_account(partial.at("a").as_string(), deltas,
                          static_cast<std::uint32_t>(partial.at("s").as_integer()));
       }
+    } else if (kind == "broadcast_level") {
+      for (const auto& chunk : payload.at("chunks").items()) {
+        for (const auto& item : chunk.items()) {
+          const auto& account = item.at("a").as_string();
+          if (!has_profile(db_, account)) continue;
+          const auto target_exp = item.at("e").as_integer();
+          const auto target_level = progression().level(target_exp);
+          const auto old_slots = read_equipment_slots(db_, account);
+          auto target_talents = read_talents(db_, account);
+          if (item.at("r").as_bool()) {
+            core::TalentSet saved;
+            for (const auto& tid : item.at("t").items()) {
+              saved.insert(static_cast<std::uint32_t>(tid.as_integer()));
+            }
+            if (within_talent_budget(saved, target_level)) {
+              run(db_, "DELETE FROM talents WHERE account=?1", account);
+              for (const auto tid : saved) {
+                run(db_, "INSERT INTO talents(account,id) VALUES(?1,?2)", account, tid);
+              }
+              target_talents = std::move(saved);
+            }
+          } else if (!within_talent_budget(target_talents, target_level)) {
+            run(db_, "DELETE FROM talents WHERE account=?1", account);
+            target_talents.clear();
+          }
+          const auto new_slots = core::talent_effects(target_talents).slots;
+          remap_equipment(db_, account, old_slots, new_slots, InventoryCheck::required);
+          run(db_,
+              "UPDATE profiles SET version=CASE WHEN version<9223372036854775807 THEN version+1 "
+              "ELSE version END,experience=?2 WHERE account=?1",
+              account, target_exp);
+          result.affected_tokens.push_back(account);
+          ++result.restored_accounts;
+        }
+      }
     } else if (kind == "user_restore" || kind == "user_delta") {
       const auto& account = payload.at("account").as_string();
       Statement prof(db_, "SELECT experience,stars FROM profiles WHERE account=?1", account);
@@ -1576,7 +1831,7 @@ UndoResult Guests::admin_undo_audit(const std::string& actor, std::int64_t id, d
       }
 
       auto target_talents = read_talents(db_, account);
-      const auto target_level = progression_.level(target_exp);
+      const auto target_level = progression().level(target_exp);
       if (payload.at("restoreTalents").as_bool()) {
         core::TalentSet saved;
         for (const auto& tid : payload.at("talents").items()) {

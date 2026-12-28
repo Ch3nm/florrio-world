@@ -122,14 +122,50 @@ void WorldInstance::refresh_spawn_capacities() {
   const auto custom = spawn_area_settings_->overrides.find(map_->map_id());
   const double area_per_mob = custom == spawn_area_settings_->overrides.end()
                                   ? spawn_area_settings_->area_per_mob : custom->second;
+  const auto tuning = gameplay_tuning();
   // Preserve live populations and timers when changing the target. Body segments
   // do not consume independent natural-spawn slots; fixed encounters keep theirs.
   for (auto& slot : spawn_slots_) {
     const auto& area = *slot.area;
-    const double capacity =
+    const double base_capacity =
         std::min(std::max(1.0, std::ceil(area.area / area_per_mob * area.density)),
                  static_cast<double>(maximum_ecology_mobs));
-    slot.capacity = area.capacity_override.value_or(static_cast<std::size_t>(capacity));
+    slot.default_capacity = area.capacity_override.value_or(static_cast<std::size_t>(base_capacity));
+    slot.capacity = slot.default_capacity;
+    slot.effective_difficulty = area.difficulty;
+    slot.effective_extra_spawn_delay = area.extra_spawn_delay;
+    slot.has_override = false;
+    if (const auto found = tuning.spawn_zone_overrides.find(area.id);
+        found != tuning.spawn_zone_overrides.end() && !found->second.empty()) {
+      const auto& zone = found->second;
+      slot.has_override = true;
+      if (zone.capacity_override) {
+        slot.capacity = std::min<std::size_t>(*zone.capacity_override, maximum_ecology_mobs);
+      } else if (zone.density_scale) {
+        if (*zone.density_scale <= 0.0) {
+          slot.capacity = 0;
+        } else if (area.density <= 0.0 || area.capacity_override.has_value()) {
+          const double scaled =
+              std::ceil(static_cast<double>(slot.default_capacity) * (*zone.density_scale));
+          slot.capacity = static_cast<std::size_t>(
+              std::min(std::max(1.0, scaled), static_cast<double>(maximum_ecology_mobs)));
+        } else {
+          const double scaled =
+              std::ceil(area.area / area_per_mob * area.density * (*zone.density_scale));
+          slot.capacity = static_cast<std::size_t>(
+              std::min(std::max(1.0, scaled), static_cast<double>(maximum_ecology_mobs)));
+        }
+      }
+      if (zone.extra_spawn_delay) {
+        slot.effective_extra_spawn_delay = *zone.extra_spawn_delay;
+      }
+      if (zone.difficulty_offset) {
+        slot.effective_difficulty = area.difficulty + *zone.difficulty_offset;
+      }
+    }
+    if (slot.has_override && slot.next_spawn > elapsed_ + slot.effective_extra_spawn_delay) {
+      slot.next_spawn = elapsed_ + slot.effective_extra_spawn_delay;
+    }
   }
   balance_super_spawns();
 }
@@ -285,6 +321,7 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
       tick_ == std::numeric_limits<std::uint64_t>::max()) {
     throw std::invalid_argument("World step requires a bounded positive interval and tick");
   }
+  tick_tuning_ = gameplay_tuning();
   ++tick_;
   // Keep the normal history budget, but do not evict a burst before its
   // publication boundary. No work here on a quiet tick.

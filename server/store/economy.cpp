@@ -354,7 +354,7 @@ EconomyResult Guests::change_talents(const std::string& token, const std::string
       }
     }
     after.insert(*talent);
-    const auto level = progression_.level(sqlite3_column_int64(profile.value, 0));
+    const auto level = progression().level(sqlite3_column_int64(profile.value, 0));
     if (!within_talent_budget(after, level)) {
       return rejected("insufficient-talent-points");
     }
@@ -463,7 +463,9 @@ PlayerUiPreferences Guests::ui_preferences(const std::string& token) const {
 bool Guests::save_ui_preferences(const std::string& token,
                                  const PlayerUiPreferences& preferences) {
   if (memory_) return false;
-  if (preferences.active_talent_preset < -1 || preferences.active_talent_preset > 4) {
+  constexpr int kMaxTalentPresetSlots = 20;
+  if (preferences.active_talent_preset < -1 ||
+      preferences.active_talent_preset >= kMaxTalentPresetSlots) {
     return false;
   }
   std::lock_guard lock(mutex_);
@@ -485,13 +487,14 @@ bool Guests::save_ui_preferences(const std::string& token,
 std::vector<TalentPreset> Guests::talent_presets(const std::string& token) const {
   std::vector<TalentPreset> result;
   if (memory_) return result;
+  constexpr std::uint32_t kMaxTalentPresetSlots = 20;
   std::lock_guard lock(mutex_);
   Statement query(db_, "SELECT slot,talents FROM talent_presets WHERE account=?1 ORDER BY slot",
                   token);
   while (query.step() == SQLITE_ROW) {
     const auto slot = static_cast<std::uint32_t>(sqlite3_column_int(query.value, 0));
     const auto parsed = decode_talent_set(column_text(query.value, 1));
-    if (slot < 5 && parsed) {
+    if (slot < kMaxTalentPresetSlots && parsed) {
       result.push_back({slot, *parsed});
     }
   }
@@ -500,7 +503,8 @@ std::vector<TalentPreset> Guests::talent_presets(const std::string& token) const
 
 bool Guests::save_talent_preset(const std::string& token, std::uint32_t slot,
                                 std::optional<core::TalentSet> explicit_talents, bool set_active) {
-  if (memory_ || slot >= 5) return false;
+  constexpr std::uint32_t kMaxTalentPresetSlots = 20;
+  if (memory_ || slot >= kMaxTalentPresetSlots) return false;
   if (explicit_talents && !valid_talent_dependencies(*explicit_talents)) return false;
   std::lock_guard lock(mutex_);
   Transaction transaction(db_);
@@ -519,7 +523,8 @@ bool Guests::save_talent_preset(const std::string& token, std::uint32_t slot,
 }
 
 bool Guests::delete_talent_preset(const std::string& token, std::uint32_t slot) {
-  if (memory_ || slot >= 5) return false;
+  constexpr std::uint32_t kMaxTalentPresetSlots = 20;
+  if (memory_ || slot >= kMaxTalentPresetSlots) return false;
   std::lock_guard lock(mutex_);
   Transaction transaction(db_);
   if (!has_profile(db_, token)) return false;
@@ -534,8 +539,10 @@ bool Guests::delete_talent_preset(const std::string& token, std::uint32_t slot) 
 
 EconomyResult Guests::apply_talent_preset(const std::string& token, std::uint32_t slot,
                                           std::uint32_t minimum_slots) {
+  constexpr std::uint32_t kMaxTalentPresetSlots = 20;
   if (memory_) return TransientStore::rejected("unavailable-in-rift");
-  if (slot >= 5 || minimum_slots > limits::maximum_active_loadout_slots) {
+  if (slot >= kMaxTalentPresetSlots ||
+      minimum_slots > limits::maximum_active_loadout_slots) {
     return rejected("invalid-talent-preset");
   }
   std::lock_guard lock(mutex_);
@@ -544,7 +551,7 @@ EconomyResult Guests::apply_talent_preset(const std::string& token, std::uint32_
   if (profile.step() != SQLITE_ROW) {
     return rejected("unknown-account");
   }
-  const auto level = core::level_from_experience(sqlite3_column_int64(profile.value, 0));
+  const auto level = progression().level(sqlite3_column_int64(profile.value, 0));
   Statement query(db_, "SELECT talents FROM talent_presets WHERE account=?1 AND slot=?2", token,
                   slot);
   if (query.step() != SQLITE_ROW) {
@@ -588,10 +595,10 @@ EconomyResult Guests::change_equipment(const std::string& token, const std::stri
                                        std::uint32_t operation,
                                        const std::vector<EquipmentEntry>& items,
                                        std::optional<std::uint32_t> loadout_index,
-                                       std::optional<std::size_t> locked_slot) {
+                                       std::span<const std::size_t> locked_slots) {
   if (memory_) {
     std::lock_guard lock(mutex_);
-    return memory_->change_equipment(token, key, operation, items, loadout_index, locked_slot,
+    return memory_->change_equipment(token, key, operation, items, loadout_index, locked_slots,
                                      *operations_);
   }
   if (!bounded_text(key, limits::operation_key_bytes) || items.empty() ||
@@ -629,16 +636,18 @@ EconomyResult Guests::change_equipment(const std::string& token, const std::stri
   for (const auto& item : before) {
     after[item.slot] = item;
   }
-  std::optional<EquipmentEntry> locked;
-  if (locked_slot) {
-    if (*locked_slot >= slots || !after.contains(*locked_slot)) {
+  std::vector<EquipmentEntry> locked_items;
+  locked_items.reserve(locked_slots.size());
+  for (const auto locked_slot : locked_slots) {
+    if (locked_slot >= slots || !after.contains(static_cast<std::uint32_t>(locked_slot))) {
       return rejected("bandage-locked");
     }
-    locked = after.at(*locked_slot);
+    const auto& entry = after.at(static_cast<std::uint32_t>(locked_slot));
+    locked_items.push_back(entry);
     if (!loadout_index && std::ranges::any_of(items, [&](const auto& item) {
-          return item.slot == *locked_slot;
+          return item.slot == locked_slot;
         })) {
-      return rejected("bandage-locked");
+      return rejected(entry.type == 103 ? "bandage-locked" : "petal-locked");
     }
   }
   const auto matches = [&](const EquipmentEntry& expected) {
@@ -665,17 +674,27 @@ EconomyResult Guests::change_equipment(const std::string& token, const std::stri
     set({items[1].slot, items[0].type, items[0].rarity});
   } else if (operation == equipment_operation::select_loadout) {
     after.clear();
-    // Reserve the triggered copy before applying a preset that may move it.
-    std::int64_t spare = 0;
-    if (locked) {
-      set(*locked);
-      spare = usable_owned(db_, token, locked->type, locked->rarity) - 1;
+    // Reserve every locked copy (Bandage / Unique Corruption) before applying a preset.
+    std::map<std::pair<std::uint32_t, int>, std::int64_t> spare_by_item;
+    for (const auto& entry : locked_items) {
+      set(entry);
+      const auto key_pair = std::pair{entry.type, entry.rarity};
+      auto [it, inserted] = spare_by_item.emplace(key_pair, 0);
+      if (inserted) {
+        it->second = usable_owned(db_, token, entry.type, entry.rarity);
+      }
+      --it->second;
     }
     for (const auto& item : items) {
-      if (locked && item.slot == locked->slot) continue;
-      if (locked && item.type == locked->type && item.rarity == locked->rarity) {
-        if (spare <= 0) continue;
-        --spare;
+      if (std::ranges::any_of(locked_items, [&](const auto& entry) {
+            return entry.slot == item.slot;
+          })) {
+        continue;
+      }
+      if (const auto found = spare_by_item.find({item.type, item.rarity});
+          found != spare_by_item.end()) {
+        if (found->second <= 0) continue;
+        --found->second;
       }
       set(item);
     }

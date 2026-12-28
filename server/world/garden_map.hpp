@@ -63,6 +63,13 @@ struct MapSpawnArea {
   bool point_spawn{};
   // Procedural Pyramid difficulty bands are unions of equal-sized rooms.
   std::vector<core::Aabb> spawn_rectangles;
+  struct SampleTriangle {
+    core::Vec2 a, b, c;
+    double cumulative_weight{};
+  };
+  // Populated for skinny/winding polygons whose area is a small fraction of their
+  // bounding box so sampling lands uniformly inside the polygon instead of starving.
+  std::vector<SampleTriangle> sample_triangles;
   std::optional<std::size_t> capacity_override;
 
   [[nodiscard]] bool contains(core::Vec2 position) const;

@@ -403,6 +403,7 @@ void recorded_body_recoil() {
   };
   for (const auto& test : evidence.at("cases").items()) {
     auto world = make_world();
+    world->set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
     const auto flower = player(*world).body;
     if (test.at("rubberBonus").as_number() > 0) {
       w::Loadout loadout{};

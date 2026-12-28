@@ -706,14 +706,13 @@ bool WorldInstance::MobMotion::seek_cargo() {
         picked.projectile_source = entity;
         picked.projectile_offset = {radii, 0};
         picked.knockback = {};
-        const auto attached_position =
-            body->position + core::normalized_or(body->facing, {1, 0}, 1e-9) * radii;
         auto* picked_body = world.store_.find(best);
+        body->facing = core::normalized_or(picked_body->position - body->position, body->facing, 1e-9);
+        const auto prev_pos = picked_body->position;
+        world.constrain_carried_mob(entity, best, &candidates.targets);
         // Acquiring a parent changes the transform immediately. The snap is
         // placement, not physical travel that can launch a touching body.
-        picked.knockback_displacement += attached_position - picked_body->position;
-        picked_body->position = attached_position;
-        candidates.targets.refresh(best);
+        picked.knockback_displacement += picked_body->position - prev_pos;
         world.record(event::CarryAcquired{}, best, body->life, body->position);
       }
       return true;

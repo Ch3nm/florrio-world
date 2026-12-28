@@ -409,6 +409,104 @@ std::string map_json(std::string_view id, const world::WorldInstance& instance,
   return result + "],\"players\":" + map_players_json(instance, sessions) + "}";
 }
 
+std::string map_spawn_areas_json(std::string_view id, const world::WorldInstance& instance,
+                                 const store::WorldSettings& settings,
+                                 const world::WorldCatalog& catalog) {
+  const auto statuses = instance.spawn_area_status();
+  const auto& overrides = settings.gameplay_tuning.spawn_zone_overrides;
+  std::size_t total_cap = 0;
+  std::size_t total_default_cap = 0;
+  std::size_t total_pop = 0;
+  std::size_t override_count = 0;
+  std::string areas = "[";
+  areas.reserve(statuses.size() * 256);
+  for (std::size_t i = 0; i < statuses.size(); ++i) {
+    const auto& st = statuses[i];
+    const auto* area = instance.spawn_area_at(i);
+    if (!area) continue;
+    total_cap += st.capacity;
+    total_default_cap += st.default_capacity;
+    total_pop += st.population;
+    const auto ov = overrides.find(st.id);
+    const bool has_ov = ov != overrides.end() && !ov->second.empty();
+    if (has_ov) ++override_count;
+    if (areas.size() > 1) areas += ',';
+    const double cx = (area->bounds.min_x + area->bounds.max_x) * 0.5;
+    const double cy = (area->bounds.min_y + area->bounds.max_y) * 0.5;
+    areas += "{\"id\":" + core::quote_json(st.id) + ",\"difficulty\":";
+    append_coordinate(areas, area->difficulty);
+    areas += ",\"effectiveDifficulty\":";
+    append_coordinate(areas, st.effective_difficulty);
+    areas += ",\"density\":";
+    append_coordinate(areas, area->density);
+    areas += ",\"area\":";
+    append_coordinate(areas, area->area);
+    areas += ",\"extraSpawnDelay\":";
+    append_coordinate(areas, area->extra_spawn_delay);
+    areas += ",\"effectiveExtraSpawnDelay\":";
+    append_coordinate(areas, st.effective_extra_spawn_delay);
+    areas += ",\"defaultCapacity\":" + std::to_string(st.default_capacity) +
+             ",\"capacity\":" + std::to_string(st.capacity) +
+             ",\"population\":" + std::to_string(st.population) +
+             ",\"blockedAttempts\":" + std::to_string(st.blocked_attempts) +
+             ",\"pointSpawn\":" + (area->point_spawn ? "true" : "false") +
+             ",\"bounds\":{\"minX\":";
+    append_coordinate(areas, area->bounds.min_x);
+    areas += ",\"minY\":";
+    append_coordinate(areas, area->bounds.min_y);
+    areas += ",\"maxX\":";
+    append_coordinate(areas, area->bounds.max_x);
+    areas += ",\"maxY\":";
+    append_coordinate(areas, area->bounds.max_y);
+    areas += "},\"center\":[";
+    append_coordinate(areas, cx);
+    areas += ',';
+    append_coordinate(areas, cy);
+    areas += "],\"points\":[";
+    const std::size_t step = area->points.size() > 64 ? (area->points.size() + 63) / 64 : 1;
+    bool first_pt = true;
+    for (std::size_t p = 0; p < area->points.size(); p += step) {
+      if (!first_pt) areas += ',';
+      first_pt = false;
+      areas += '[';
+      append_coordinate(areas, area->points[p].x);
+      areas += ',';
+      append_coordinate(areas, area->points[p].y);
+      areas += ']';
+    }
+    areas += "],\"mobs\":[";
+    bool first_mob = true;
+    for (const auto& m : area->mobs) {
+      if (!first_mob) areas += ',';
+      first_mob = false;
+      std::string display_name = m.source_sid;
+      if (m.kind != world::Mob::none) {
+        if (const auto* def = catalog.find_mob(m.kind)) display_name = def->name;
+      } else if (m.map_object != world::MapObjectKind::none) {
+        display_name = std::string(world::map_object_definition(m.map_object).name);
+      }
+      areas += "{\"sid\":" + core::quote_json(m.source_sid) +
+               ",\"name\":" + core::quote_json(display_name) + ",\"weight\":";
+      append_coordinate(areas, m.weight);
+      areas += '}';
+    }
+    areas += "],\"override\":";
+    areas += has_ov ? core::GameplayTuning::zone_override_json(ov->second) : "null";
+    areas += '}';
+  }
+  areas += ']';
+  return "{\"map\":" + core::quote_json(id) +
+         ",\"revision\":" + core::quote_json(map_revision(instance)) +
+         ",\"settingsVersion\":" + core::quote_json(std::to_string(settings.version)) +
+         ",\"areaPerMob\":" + std::to_string(settings.area_per_mob) +
+         ",\"mapAreaPerMob\":" + std::to_string(instance.effective_area_per_mob()) +
+         ",\"totalCapacity\":" + std::to_string(total_cap) +
+         ",\"totalDefaultCapacity\":" + std::to_string(total_default_cap) +
+         ",\"totalPopulation\":" + std::to_string(total_pop) +
+         ",\"overrideCount\":" + std::to_string(override_count) +
+         ",\"areas\":" + areas + "}";
+}
+
 std::string server_status_json(const app::ServerRuntimeStatus& status) {
   const auto mode_name = [](app::ScheduledLifecycle::Mode mode) -> std::string_view {
     switch (mode) {
@@ -559,8 +657,11 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
     if (route.starts_with(map_prefix)) {
       auto tail = route.substr(map_prefix.size());
       constexpr std::string_view players_suffix = "/players";
+      constexpr std::string_view spawn_areas_suffix = "/spawn-areas";
       const bool players_only = tail.ends_with(players_suffix);
+      const bool spawn_areas_only = !players_only && tail.ends_with(spawn_areas_suffix);
       if (players_only) tail.remove_suffix(players_suffix.size());
+      else if (spawn_areas_only) tail.remove_suffix(spawn_areas_suffix.size());
       const std::string id(tail);
       auto* instance = admin_world(sessions, id);
       if (!instance) return error(404, "unknown-map");
@@ -568,6 +669,10 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
         return {200, "{\"map\":" + core::quote_json(id) + ",\"revision\":" +
                          core::quote_json(map_revision(*instance)) + ",\"players\":" +
                          map_players_json(*instance, sessions) + "}"};
+      }
+      if (spawn_areas_only) {
+        const auto settings = guests.world_settings(false);
+        return {200, map_spawn_areas_json(id, *instance, settings, catalog)};
       }
       return {200, map_json(id, *instance, sessions)};
     }
@@ -593,6 +698,10 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
                   ",\"forgeMinSeconds\":" + std::to_string(settings.forge_cooldown.min_seconds) +
                   ",\"forgeMaxSeconds\":" + std::to_string(settings.forge_cooldown.max_seconds) +
                   ",\"uniqueFixedCooldowns\":" + cooldowns_json(settings.unique_fixed_cooldowns) +
+                  ",\"levelCap\":" + std::to_string(guests.progression().level_cap) +
+                  ",\"tpMultiplier\":" + std::to_string(guests.progression().tp_multiplier) +
+                  ",\"maxLevelCap\":" + std::to_string(core::Progression::max_level) +
+                  ",\"gameplayTuning\":" + settings.gameplay_tuning.to_json() +
                   ",\"bugRewardPool\":" + inventory_json(settings.bug_reward_pool) + "}"};
     }
     if (route == "/world/admin/users") {
@@ -676,6 +785,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   const bool spawn = route == "/world/admin/spawn" && method == "POST";
   const bool refresh_shop = route == "/world/admin/shop/refresh" && method == "POST";
   const bool broadcast_grant = route == "/world/admin/broadcast-grant" && method == "POST";
+  const bool broadcast_level = route == "/world/admin/broadcast-level" && method == "POST";
   const bool server_restart = route == "/world/admin/server/restart" && method == "POST";
   const bool server_shutdown = route == "/world/admin/server/shutdown" && method == "POST";
   const bool server_cancel = route == "/world/admin/server/cancel-restart" && method == "POST";
@@ -684,6 +794,8 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   constexpr std::string_view clear_drops_suffix = "/clear-drops";
   constexpr std::string_view heal_all_suffix = "/heal-all";
   constexpr std::string_view shift_suffix = "/shift";
+  constexpr std::string_view spawn_areas_suffix = "/spawn-areas";
+  constexpr std::string_view trim_spawn_suffix = "/trim-spawn-areas";
   const bool map_clear_mobs =
       method == "POST" && route.starts_with(map_prefix) && route.ends_with(clear_mobs_suffix) &&
       route.size() > map_prefix.size() + clear_mobs_suffix.size();
@@ -696,6 +808,12 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   const bool map_shift =
       method == "POST" && route.starts_with(map_prefix) && route.ends_with(shift_suffix) &&
       route.size() > map_prefix.size() + shift_suffix.size();
+  const bool map_spawn_areas_put =
+      method == "PUT" && route.starts_with(map_prefix) && route.ends_with(spawn_areas_suffix) &&
+      route.size() > map_prefix.size() + spawn_areas_suffix.size();
+  const bool map_trim_spawn =
+      method == "POST" && route.starts_with(map_prefix) && route.ends_with(trim_spawn_suffix) &&
+      route.size() > map_prefix.size() + trim_spawn_suffix.size();
   constexpr std::string_view audit_prefix = "/world/admin/audit/";
   constexpr std::string_view undo_suffix = "/undo";
   const bool audit_undo =
@@ -732,9 +850,10 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       route.ends_with(reset_talents_suffix) &&
       route.size() > user_prefix.size() + reset_talents_suffix.size();
   if (method != "PATCH" && method != "PUT" && !notice && !spawn && !bulk_grant && !release_hel &&
-      !broadcast_grant && !audit_undo && !refresh_shop && !server_restart && !server_shutdown &&
-      !server_cancel && !map_clear_mobs && !map_clear_drops && !map_heal_all && !map_shift &&
-      !user_kick && !user_kill && !user_heal && !user_teleport && !user_reset_talents) {
+      !broadcast_grant && !broadcast_level && !audit_undo && !refresh_shop && !server_restart &&
+      !server_shutdown && !server_cancel && !map_clear_mobs && !map_clear_drops && !map_heal_all &&
+      !map_shift && !map_trim_spawn && !user_kick && !user_kill && !user_heal && !user_teleport &&
+      !user_reset_talents) {
     return error(405, "method-not-allowed");
   }
   if (audit_undo) {
@@ -864,15 +983,156 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
           actor, "server_cancel", "取消计划中的服务器重启/关闭", "server", "服务器", false, "");
       return {200, "{\"cancelled\":true,\"auditId\":" + std::to_string(audit.audit_id) + "}"};
     }
-    if (map_clear_mobs || map_clear_drops || map_heal_all || map_shift) {
+    if (map_clear_mobs || map_clear_drops || map_heal_all || map_shift || map_spawn_areas_put ||
+        map_trim_spawn) {
       auto map_tail = route.substr(map_prefix.size());
       if (map_clear_mobs) map_tail.remove_suffix(clear_mobs_suffix.size());
       else if (map_clear_drops) map_tail.remove_suffix(clear_drops_suffix.size());
       else if (map_heal_all) map_tail.remove_suffix(heal_all_suffix.size());
+      else if (map_spawn_areas_put) map_tail.remove_suffix(spawn_areas_suffix.size());
+      else if (map_trim_spawn) map_tail.remove_suffix(trim_spawn_suffix.size());
       else map_tail.remove_suffix(shift_suffix.size());
       const std::string map_id(map_tail);
+      if ((map_id == "all" || map_id == "mounds") &&
+          (map_clear_mobs || map_clear_drops || map_heal_all)) {
+        std::vector<world::WorldInstance*> targets;
+        if (auto* router = sessions.router()) {
+          for (const auto& [route_id, inst] : router->worlds()) {
+            if (!inst) continue;
+            if (map_id == "mounds" && !route_id.starts_with("mound-")) continue;
+            targets.push_back(inst);
+          }
+        } else if (auto* inst = sessions.world()) {
+          if (map_id == "all" || inst->map().map_id().starts_with("mound-")) {
+            targets.push_back(inst);
+          }
+        }
+        const std::string target_label = map_id == "all" ? "所有地图" : "全部白蚁丘";
+        if (map_clear_mobs) {
+          bool include_rare = false;
+          if (const auto* raw = input.find("includeRare")) include_rare = raw->as_bool();
+          std::size_t cleared = 0;
+          for (auto* inst : targets) cleared += inst->clear_wild_mobs(include_rare);
+          const std::string summary =
+              "清理 " + target_label + " " +
+              (include_rare ? "全部野生怪物（含稀有）" : "普通野生怪物") + "（共 " +
+              std::to_string(cleared) + " 只，覆盖 " + std::to_string(targets.size()) + " 个实例）";
+          const auto audit = guests.admin_record_audit(actor, "clear_mobs", summary, map_id,
+                                                       target_label, false, "");
+          return {200, "{\"cleared\":" + std::to_string(cleared) +
+                           ",\"maps\":" + std::to_string(targets.size()) +
+                           ",\"map\":" + core::quote_json(map_id) +
+                           ",\"includeRare\":" + (include_rare ? "true" : "false") +
+                           ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+        }
+        if (map_clear_drops) {
+          bool include_maps = false;
+          if (const auto* raw = input.find("includeMapPickups")) include_maps = raw->as_bool();
+          std::size_t cleared = 0;
+          for (auto* inst : targets) cleared += inst->clear_drops(include_maps);
+          const std::string summary =
+              "清理 " + target_label + " 地面掉落物（共 " + std::to_string(cleared) +
+              " 项，覆盖 " + std::to_string(targets.size()) + " 个实例）";
+          const auto audit = guests.admin_record_audit(actor, "clear_drops", summary, map_id,
+                                                       target_label, false, "");
+          return {200, "{\"cleared\":" + std::to_string(cleared) +
+                           ",\"maps\":" + std::to_string(targets.size()) +
+                           ",\"map\":" + core::quote_json(map_id) +
+                           ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+        }
+        std::size_t healed = 0;
+        for (auto* inst : targets) healed += inst->heal_all_players();
+        const std::string summary =
+            "对 " + target_label + " 全体玩家执行满血/复活（影响 " + std::to_string(healed) +
+            " 人，覆盖 " + std::to_string(targets.size()) + " 个实例）";
+        const auto audit = guests.admin_record_audit(actor, "heal_map", summary, map_id,
+                                                     target_label, false, "");
+        return {200, "{\"healed\":" + std::to_string(healed) +
+                         ",\"maps\":" + std::to_string(targets.size()) +
+                         ",\"map\":" + core::quote_json(map_id) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
       auto* instance = admin_world(sessions, map_id);
       if (!instance) return error(404, "unknown-map");
+      if (map_spawn_areas_put) {
+        const auto current = guests.world_settings(false);
+        const auto version =
+            input.find("version") ? version_of(input) : current.version;
+        std::set<std::string> valid_ids;
+        for (const auto& st : instance->spawn_area_status()) valid_ids.insert(st.id);
+        auto tuning = current.gameplay_tuning;
+        if (const auto* raw_clear_map = input.find("clearMap");
+            raw_clear_map && raw_clear_map->as_bool()) {
+          for (const auto& area_id : valid_ids) {
+            tuning.spawn_zone_overrides.erase(area_id);
+          }
+        }
+        if (const auto* raw_clear_ids = input.find("clearIds")) {
+          if (!raw_clear_ids->is_array()) return error(400, "invalid-spawn-zone");
+          for (const auto& item : raw_clear_ids->items()) {
+            const auto& area_id = item.as_string();
+            if (!valid_ids.contains(area_id)) return error(400, "unknown-spawn-zone");
+            tuning.spawn_zone_overrides.erase(area_id);
+          }
+        }
+        if (const auto* raw_updates = input.find("updates")) {
+          if (!raw_updates->is_array() || raw_updates->size() > 512) {
+            return error(400, "invalid-spawn-zone");
+          }
+          for (const auto& item : raw_updates->items()) {
+            if (!item.is_object()) return error(400, "invalid-spawn-zone");
+            const auto& area_id = item.at("id").as_string();
+            if (!valid_ids.contains(area_id)) return error(400, "unknown-spawn-zone");
+            const auto parsed = core::GameplayTuning::parse_zone_override(item);
+            if (!parsed) return error(400, "invalid-spawn-zone");
+            if (parsed->empty()) {
+              tuning.spawn_zone_overrides.erase(area_id);
+            } else {
+              tuning.spawn_zone_overrides[area_id] = *parsed;
+            }
+          }
+        }
+        if (!tuning.valid()) return error(400, "invalid-spawn-zone");
+        const auto result = guests.admin_update_settings(
+            actor, version, current.allow_guests, current.base_drop_multiplier,
+            std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            std::nullopt, std::nullopt, tuning);
+        if (!result.committed) return mutation_result(result);
+        sessions.reload_gameplay_tuning();
+        std::size_t trimmed = 0;
+        const bool trim_excess =
+            input.find("trimExcess") && input.at("trimExcess").as_bool();
+        const bool include_rare =
+            input.find("includeRare") && input.at("includeRare").as_bool();
+        if (trim_excess) {
+          trimmed = instance->trim_excess_spawn_mobs(std::nullopt, include_rare);
+        }
+        const auto refreshed = guests.world_settings(false);
+        return {200, "{\"saved\":true,\"map\":" + core::quote_json(map_id) +
+                         ",\"trimmed\":" + std::to_string(trimmed) +
+                         ",\"settingsVersion\":" +
+                         core::quote_json(std::to_string(refreshed.version)) +
+                         ",\"auditId\":" + std::to_string(result.audit_id) + "}"};
+      }
+      if (map_trim_spawn) {
+        std::optional<std::string> area_id;
+        if (const auto* raw = input.find("areaId"); raw && !raw->is_null()) {
+          area_id = raw->as_string();
+        }
+        bool include_rare = false;
+        if (const auto* raw = input.find("includeRare")) include_rare = raw->as_bool();
+        const auto trimmed = instance->trim_excess_spawn_mobs(
+            area_id ? std::optional<std::string_view>(*area_id) : std::nullopt, include_rare);
+        const std::string summary =
+            "裁剪 " + map_id + (area_id ? (" 区域 " + *area_id) : " 全部区域") +
+            " 超出上限的野生怪物（共 " + std::to_string(trimmed) + " 只）";
+        const auto audit = guests.admin_record_audit(actor, "clear_mobs", summary, map_id, map_id,
+                                                     false, "");
+        return {200, "{\"trimmed\":" + std::to_string(trimmed) +
+                         ",\"map\":" + core::quote_json(map_id) +
+                         ",\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+      }
       if (map_clear_mobs) {
         bool include_rare = false;
         if (const auto* raw = input.find("includeRare")) include_rare = raw->as_bool();
@@ -987,7 +1247,106 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       sessions.notify_admin_message(*account, "[ADMIN] 管理员已重置你的全部天赋点。");
       return {200, "{\"saved\":true,\"auditId\":" + std::to_string(result.audit_id) + "}"};
     }
-    if (broadcast_grant) {
+      if (broadcast_level) {
+        const auto& scope = input.at("scope").as_string();
+        if (scope != "all" && scope != "online" && scope != "users") {
+          return error(400, "invalid-request");
+        }
+        const auto& mode_name = input.at("mode").as_string();
+        store::LevelAdjustMode mode;
+        if (mode_name == "set") {
+          mode = store::LevelAdjustMode::set;
+        } else if (mode_name == "cap") {
+          mode = store::LevelAdjustMode::cap;
+        } else if (mode_name == "delta") {
+          mode = store::LevelAdjustMode::delta;
+        } else if (mode_name == "scale") {
+          mode = store::LevelAdjustMode::scale;
+        } else {
+          return error(400, "invalid-request");
+        }
+        const double value = input.at("value").as_number();
+        bool reset_talents = false;
+        if (const auto* raw = input.find("resetTalents")) reset_talents = raw->as_bool();
+        bool exclude_banned = false;
+        if (const auto* raw = input.find("excludeBanned")) exclude_banned = raw->as_bool();
+        std::string note;
+        if (const auto* raw_note = input.find("note")) {
+          note = raw_note->as_string();
+          if (!valid_audit_note(note)) return error(400, "invalid-request");
+        }
+        std::optional<std::vector<std::string>> targets;
+        if (scope == "online") {
+          targets = sessions.online_identities();
+        } else if (scope == "users") {
+          const auto* raw_users = input.find("userIds");
+          if (!raw_users || !raw_users->is_array() || raw_users->items().empty() ||
+              raw_users->size() > 1000) {
+            return error(400, "invalid-request");
+          }
+          std::vector<std::string> resolved;
+          std::set<std::string> seen;
+          std::optional<std::vector<store::AdminUser>> all_users_cache;
+          for (const auto& entry : raw_users->items()) {
+            const auto& query = entry.as_string();
+            if (query.empty() || query.size() > 128) continue;
+            if (const auto by_id = guests.account_by_public_id(query)) {
+              if (seen.insert(*by_id).second) resolved.push_back(*by_id);
+              continue;
+            }
+            if (!all_users_cache) all_users_cache = guests.admin_users();
+            for (const auto& u : *all_users_cache) {
+              if (u.name == query || store::public_account_id(u.account) == query) {
+                if (seen.insert(u.account).second) resolved.push_back(u.account);
+              }
+            }
+          }
+          if (resolved.empty()) return error(404, "unknown-user");
+          targets = std::move(resolved);
+        }
+        const std::string scope_label =
+            scope == "online" ? "在线玩家" : scope == "users" ? "指定玩家" : "全部玩家";
+        const auto fmt_num = [](double v) {
+          if (std::floor(v) == v) return std::to_string(static_cast<long long>(v));
+          std::string s = std::to_string(v);
+          while (s.size() > 2 && s.back() == '0') s.pop_back();
+          if (s.back() == '.') s.pop_back();
+          return s;
+        };
+        std::string action_desc;
+        if (mode == store::LevelAdjustMode::set) {
+          action_desc = "统一设为 " + fmt_num(value) + " 级";
+        } else if (mode == store::LevelAdjustMode::cap) {
+          action_desc = "封顶降至 " + fmt_num(value) + " 级";
+        } else if (mode == store::LevelAdjustMode::delta) {
+          action_desc = std::string(value >= 0 ? "增加 " : "降低 ") + fmt_num(std::abs(value)) + " 级";
+        } else {
+          action_desc = "按 ×" + fmt_num(value) + " 缩放等级";
+        }
+        std::string summary =
+            "批量调级（" + scope_label + (exclude_banned ? "·不含封禁" : "") + "）：" + action_desc;
+        if (reset_talents) summary += "（同时重置天赋）";
+        if (!note.empty()) summary += " · " + note;
+        const auto result = guests.admin_broadcast_level(
+            actor, mode, value, targets, summary, scope_label, reset_talents, exclude_banned,
+            sessions.unix_seconds());
+        if (!result.committed) {
+          if (result.error == "admin-required") return error(403, result.error);
+          if (result.error == "no-recipients" || result.error == "empty-update") {
+            return error(409, result.error);
+          }
+          return error(400, result.error);
+        }
+        for (const auto& token : result.affected_tokens) {
+          sessions.refresh_admin_profile(token);
+        }
+        return {200, "{\"saved\":true,\"affectedAccounts\":" +
+                         std::to_string(result.affected_accounts) +
+                         ",\"talentsReset\":" + std::to_string(result.talents_reset) +
+                         ",\"auditId\":" + std::to_string(result.audit_id) +
+                         ",\"summary\":" + core::quote_json(summary) + "}"};
+      }
+      if (broadcast_grant) {
       const auto& scope = input.at("scope").as_string();
       if (scope != "all" && scope != "online") {
         return error(400, "invalid-request");
@@ -1371,6 +1730,30 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       if (input.find("forgeMinSeconds") || input.find("forgeMaxSeconds")) {
         cooldown = {input.at("forgeMinSeconds").as_integer(), input.at("forgeMaxSeconds").as_integer()};
       }
+      std::optional<std::uint32_t> level_cap;
+      if (const auto* raw_cap = input.find("levelCap")) {
+        const auto parsed = raw_cap->as_integer();
+        if (parsed < 1 || parsed > static_cast<std::int64_t>(core::Progression::max_level)) {
+          return error(400, "invalid-progression");
+        }
+        level_cap = static_cast<std::uint32_t>(parsed);
+      }
+      std::optional<std::uint32_t> tp_multiplier;
+      if (const auto* raw_mult = input.find("tpMultiplier")) {
+        const auto parsed = raw_mult->as_integer();
+        if (parsed < 1 || parsed > 1000) {
+          return error(400, "invalid-progression");
+        }
+        tp_multiplier = static_cast<std::uint32_t>(parsed);
+      }
+      std::optional<core::GameplayTuning> gameplay_tuning;
+      if (const auto* raw_tuning = input.find("gameplayTuning")) {
+        const auto current_tuning = guests.world_settings(false).gameplay_tuning;
+        gameplay_tuning = core::GameplayTuning::from_json_object(*raw_tuning, current_tuning);
+        if (!gameplay_tuning) {
+          return error(400, "invalid-gameplay-tuning");
+        }
+      }
       const auto result = guests.admin_update_settings(
           actor, version, input.at("allowGuests").as_bool(),
           input.at("baseDropMultiplier").as_integer(),
@@ -1382,9 +1765,15 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
           daily_login_stars ? std::optional(daily_login_stars->as_integer()) : std::nullopt,
           cancel_mark_confinement ? std::optional(cancel_mark_confinement->as_bool())
                                   : std::nullopt,
-          fixed_cooldowns, shop);
+          fixed_cooldowns, shop, gameplay_tuning, level_cap, tp_multiplier);
       if (result.committed && (super_seconds || overrides)) sessions.reload_super_spawn_cooldowns();
       if (result.committed && (area_per_mob || area_overrides)) sessions.reload_spawn_area_settings();
+      if (result.committed && gameplay_tuning) sessions.reload_gameplay_tuning();
+      if (result.committed && (level_cap || tp_multiplier)) {
+        for (const auto& token : sessions.online_identities()) {
+          sessions.refresh_admin_profile(token);
+        }
+      }
       if (result.committed && cancel_mark_confinement) sessions.configure_marks();
       if (result.committed && shop) {
         sessions.invalidate_shop_projection();

@@ -1,7 +1,16 @@
 import { gameIcon, mapName, rarities } from './game-icons.js';
 import { createWorldMap, loadTerrain } from './world-map.js';
 
-export function createSpawnEditor({ api, message, toast, getMobs, choose, onAuditChanged }) {
+export function createSpawnEditor({
+  api,
+  message,
+  zoneMessage = () => {},
+  toast,
+  getMobs,
+  choose,
+  onAuditChanged,
+  onSettingsChanged,
+}) {
   const $ = (id) => document.getElementById(id);
   const canvas = $('spawn-canvas');
   const viewport = createWorldMap(canvas, { drawOverlay, onSelect: selectPoint });
@@ -14,11 +23,383 @@ export function createSpawnEditor({ api, message, toast, getMobs, choose, onAudi
   let sending = false;
   let undoing = false;
   let playersLoading = false;
+  let zonesLoading = false;
+  let zonesSaving = false;
   let request = 0;
   let lastSpawn = [];
   let lastSpawnAuditId = 0;
   let players = [];
+  let zoneData = null;
+  let selectedZoneId = '';
   const recent = [];
+
+  function pointInPolygon(px, py, pts) {
+    if (!Array.isArray(pts) || pts.length < 3) return false;
+    let insidePoly = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const xi = pts[i][0];
+      const yi = pts[i][1];
+      const xj = pts[j][0];
+      const yj = pts[j][1];
+      if (((yi > py) !== (yj > py)) && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) {
+        insidePoly = !insidePoly;
+      }
+    }
+    return insidePoly;
+  }
+
+  function findContainingZone(position) {
+    if (!position || !zoneData?.areas?.length) return null;
+    let best = null;
+    let bestArea = Infinity;
+    for (const area of zoneData.areas) {
+      const b = area.bounds;
+      if (area.pointSpawn) {
+        const dx = position.x - area.center[0];
+        const dy = position.y - area.center[1];
+        if (dx * dx + dy * dy <= 160 * 160 && 1 < bestArea) {
+          best = area;
+          bestArea = 1;
+        }
+        continue;
+      }
+      if (position.x < b.minX || position.x > b.maxX || position.y < b.minY || position.y > b.maxY) {
+        continue;
+      }
+      if (pointInPolygon(position.x, position.y, area.points)) {
+        const a = Math.max(1, area.area || (b.maxX - b.minX) * (b.maxY - b.minY));
+        if (a < bestArea) {
+          best = area;
+          bestArea = a;
+        }
+      }
+    }
+    return best;
+  }
+
+  function filteredZones() {
+    if (!zoneData?.areas) return [];
+    const query = ($('zone-search')?.value || '').trim().toLowerCase();
+    const minDiffRaw = $('zone-diff-min')?.value ?? '';
+    const maxDiffRaw = $('zone-diff-max')?.value ?? '';
+    const minDiff = minDiffRaw === '' ? null : Number(minDiffRaw);
+    const maxDiff = maxDiffRaw === '' ? null : Number(maxDiffRaw);
+    const onlyOverridden = Boolean($('zone-only-overridden')?.checked);
+    return zoneData.areas.filter((area) => {
+      if (onlyOverridden && !area.override) return false;
+      if (minDiff !== null && Number.isFinite(minDiff) && area.difficulty < minDiff) return false;
+      if (maxDiff !== null && Number.isFinite(maxDiff) && area.difficulty > maxDiff) return false;
+      if (query) {
+        const hay = [
+          area.id,
+          ...area.mobs.map((m) => `${m.sid} ${m.name}`),
+        ].join(' ').toLowerCase();
+        for (const term of query.split(/\s+/).filter(Boolean)) {
+          if (!hay.includes(term)) return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function renderZoneChips() {
+    const container = $('spawn-zone-chips');
+    if (!container) return;
+    if (!zoneData?.areas?.length) {
+      container.replaceChildren();
+      return;
+    }
+    const presets = [];
+    const mapId = zoneData.map;
+    if (mapId === 'ant_hell') {
+      presets.push(
+        { label: '全部', q: '' },
+        { label: '火蚁 (fire_ant)', q: 'fire_ant' },
+        { label: '白蚁 (termite)', q: 'termite' },
+        { label: '普通蚁 (ant_soldier)', q: 'ant_soldier' },
+        { label: '蚁后/主脑 (queen/overmind)', q: 'queen' },
+        { label: '白蚁主脑 (overmind)', q: 'overmind' },
+        { label: '蚁卵 (egg)', q: 'egg' },
+      );
+    } else {
+      const counts = new Map();
+      for (const area of zoneData.areas) {
+        for (const m of area.mobs) {
+          counts.set(m.sid, (counts.get(m.sid) || 0) + 1);
+        }
+      }
+      presets.push({ label: '全部', q: '' });
+      const top = [...counts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8);
+      for (const [sid] of top) {
+        presets.push({ label: sid, q: sid });
+      }
+    }
+    const labelNode = document.createElement('span');
+    labelNode.className = 'muted';
+    labelNode.textContent = '快捷筛选：';
+    container.replaceChildren(
+      labelNode,
+      ...presets.map((preset) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chip-btn';
+        btn.textContent = preset.label;
+        btn.addEventListener('click', () => {
+          if ($('zone-search')) $('zone-search').value = preset.q;
+          renderZones();
+          redraw();
+        });
+        return btn;
+      }),
+    );
+  }
+
+  function formatMobs(mobs) {
+    if (!Array.isArray(mobs) || !mobs.length) return '—';
+    const sorted = [...mobs].sort((a, b) => b.weight - a.weight);
+    const shown = sorted.slice(0, 4).map((m) => `${m.name || m.sid}`);
+    return sorted.length > 4 ? `${shown.join('、')} 等 ${sorted.length} 种` : shown.join('、');
+  }
+
+  function parseOptionalNumber(input) {
+    if (!input || input.value.trim() === '') return null;
+    const val = Number(input.value);
+    return Number.isFinite(val) ? val : NaN;
+  }
+
+  function renderZones() {
+    const summary = $('spawn-zones-summary');
+    const tbody = $('spawn-zones-list');
+    const empty = $('spawn-zones-empty');
+    const filterCount = $('zone-filter-count');
+    const batchApply = $('zone-batch-apply');
+    const batchReset = $('zone-batch-reset');
+    if (!tbody) return;
+    if (!zoneData) {
+      if (summary) summary.textContent = '0 区域';
+      if (filterCount) filterCount.textContent = '';
+      if (batchApply) batchApply.disabled = true;
+      if (batchReset) batchReset.disabled = true;
+      tbody.replaceChildren();
+      if (empty) empty.hidden = false;
+      return;
+    }
+    if (summary) {
+      summary.textContent =
+        `${zoneData.areas.length} 区域 · 存活 ${zoneData.totalPopulation} / 上限 ${zoneData.totalCapacity}` +
+        `（默认 ${zoneData.totalDefaultCapacity}）· 已覆写 ${zoneData.overrideCount}`;
+    }
+    const list = filteredZones();
+    if (filterCount) filterCount.textContent = `匹配 ${list.length} / ${zoneData.areas.length} 个区域`;
+    if (batchApply) {
+      batchApply.disabled = zonesSaving || zonesLoading || !list.length;
+      batchApply.textContent = `应用到筛选区域 (${list.length})`;
+    }
+    if (batchReset) {
+      batchReset.disabled = zonesSaving || zonesLoading || !list.some((a) => a.override);
+    }
+    const trimMapBtn = $('trim-map-spawn-zones');
+    if (trimMapBtn) trimMapBtn.disabled = zonesSaving || zonesLoading;
+    const resetMapBtn = $('reset-map-spawn-zones');
+    if (resetMapBtn) resetMapBtn.disabled = zonesSaving || zonesLoading || !zoneData.overrideCount;
+    if (empty) empty.hidden = list.length > 0;
+    tbody.replaceChildren(
+      ...list.map((area) => {
+        const tr = document.createElement('tr');
+        tr.dataset.zoneId = area.id;
+        if (area.id === selectedZoneId) tr.classList.add('selected');
+        if (area.override) tr.classList.add('overridden');
+
+        const idCell = document.createElement('td');
+        const idCode = document.createElement('code');
+        idCode.textContent = area.id;
+        idCell.append(idCode);
+        const meta = document.createElement('div');
+        meta.className = 'muted';
+        meta.textContent = `密度 ${area.density} · 面积 ${Math.round(area.area / 10000)}w`;
+        idCell.append(meta);
+
+        const diffCell = document.createElement('td');
+        diffCell.textContent = area.effectiveDifficulty === area.difficulty
+          ? String(area.difficulty)
+          : `${area.effectiveDifficulty} (${area.difficulty})`;
+
+        const mobsCell = document.createElement('td');
+        mobsCell.className = 'zone-mobs-cell';
+        mobsCell.textContent = formatMobs(area.mobs);
+        mobsCell.title = area.mobs.map((m) => `${m.sid}: ${m.weight}`).join(', ');
+
+        const popCell = document.createElement('td');
+        popCell.textContent = `${area.population} / ${area.capacity} (${area.defaultCapacity})`;
+        if (area.capacity === 0) {
+          const pill = document.createElement('span');
+          pill.className = 'zone-status-pill disabled';
+          pill.textContent = '禁用';
+          popCell.append(pill);
+        } else if (area.population > area.capacity) {
+          const pill = document.createElement('span');
+          pill.className = 'zone-status-pill over';
+          pill.textContent = `超额 +${area.population - area.capacity}`;
+          popCell.append(pill);
+        } else if (area.override) {
+          const pill = document.createElement('span');
+          pill.className = 'zone-status-pill custom';
+          pill.textContent = '已覆写';
+          popCell.append(pill);
+        }
+
+        const makeInput = (type, attrs, val) => {
+          const inp = document.createElement('input');
+          inp.type = type;
+          for (const [k, v] of Object.entries(attrs)) inp[k] = v;
+          if (val !== undefined && val !== null) inp.value = String(val);
+          return inp;
+        };
+
+        const ov = area.override || {};
+        const densInput = makeInput('number', { min: '0', max: '50', step: '0.1', placeholder: '1.0' }, ov.densityScale);
+        const capInput = makeInput('number', { min: '0', max: '2000', step: '1', placeholder: String(area.defaultCapacity) }, ov.capacityOverride);
+        const delayInput = makeInput('number', { min: '0', max: '3600', step: '1', placeholder: String(area.extraSpawnDelay) }, ov.extraSpawnDelay);
+        const diffInput = makeInput('number', { min: '-100', max: '100', step: '1', placeholder: '0' }, ov.difficultyOffset);
+
+        const densCell = document.createElement('td');
+        densCell.append(densInput);
+        const capCell = document.createElement('td');
+        capCell.append(capInput);
+        const delayCell = document.createElement('td');
+        delayCell.append(delayInput);
+        const diffOffCell = document.createElement('td');
+        diffOffCell.append(diffInput);
+
+        const actionsCell = document.createElement('td');
+        actionsCell.className = 'zone-actions-cell';
+        const locateBtn = document.createElement('button');
+        locateBtn.type = 'button';
+        locateBtn.className = 'chip-btn';
+        locateBtn.textContent = '定位';
+        locateBtn.addEventListener('click', () => {
+          selectedZoneId = area.id;
+          if (area.center) focus({ x: area.center[0], y: area.center[1] });
+          renderZones();
+          redraw();
+        });
+        const saveBtn = document.createElement('button');
+        saveBtn.type = 'button';
+        saveBtn.className = 'chip-btn';
+        saveBtn.textContent = '保存';
+        saveBtn.disabled = zonesSaving;
+        saveBtn.addEventListener('click', () => {
+          const densityScale = parseOptionalNumber(densInput);
+          const capacityOverride = parseOptionalNumber(capInput);
+          const extraSpawnDelay = parseOptionalNumber(delayInput);
+          const difficultyOffset = parseOptionalNumber(diffInput);
+          if ([densityScale, capacityOverride, extraSpawnDelay, difficultyOffset].some(Number.isNaN)) {
+            zoneMessage('请输入有效的数字。', true);
+            return;
+          }
+          const payload = { id: area.id };
+          if (densityScale !== null) payload.densityScale = densityScale;
+          if (capacityOverride !== null) payload.capacityOverride = Math.trunc(capacityOverride);
+          if (extraSpawnDelay !== null) payload.extraSpawnDelay = extraSpawnDelay;
+          if (difficultyOffset !== null) payload.difficultyOffset = difficultyOffset;
+          saveZoneChanges({
+            updates: [payload],
+            trimExcess: Boolean($('zone-batch-trim')?.checked),
+          }, `已保存区域 ${area.id} 设置。`);
+        });
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'chip-btn';
+        resetBtn.textContent = '重置';
+        resetBtn.disabled = zonesSaving || !area.override;
+        resetBtn.addEventListener('click', () => {
+          saveZoneChanges({
+            clearIds: [area.id],
+            trimExcess: Boolean($('zone-batch-trim')?.checked),
+          }, `已恢复区域 ${area.id} 为默认设置。`);
+        });
+        actionsCell.append(locateBtn, saveBtn, resetBtn);
+
+        tr.append(idCell, diffCell, mobsCell, popCell, densCell, capCell, delayCell, diffOffCell, actionsCell);
+        return tr;
+      }),
+    );
+  }
+
+  async function loadZones() {
+    if (!map || zonesLoading) return;
+    const mapId = map.id;
+    zonesLoading = true;
+    renderZones();
+    try {
+      const data = await api('maps/' + encodeURIComponent(mapId) + '/spawn-areas');
+      if (map?.id !== mapId) return;
+      zoneData = data;
+      renderZoneChips();
+      renderZones();
+      redraw();
+    } catch (error) {
+      if (map?.id === mapId) {
+        zoneMessage(error.message, true);
+      }
+    } finally {
+      zonesLoading = false;
+      renderZones();
+    }
+  }
+
+  async function saveZoneChanges(body, okText) {
+    if (!map || !zoneData || zonesSaving) return;
+    const mapId = map.id;
+    zonesSaving = true;
+    renderZones();
+    zoneMessage('');
+    try {
+      const result = await api('maps/' + encodeURIComponent(mapId) + '/spawn-areas', {
+        method: 'PUT',
+        body: JSON.stringify({ version: zoneData.settingsVersion, ...body }),
+      });
+      if (map?.id !== mapId) return;
+      await loadZones();
+      const suffix = result.trimmed ? `（已裁剪 ${result.trimmed} 只超额野生怪）` : '';
+      zoneMessage(okText + suffix);
+      toast?.(okText + suffix);
+      onAuditChanged?.();
+      onSettingsChanged?.();
+    } catch (error) {
+      zoneMessage(error.message, true);
+    } finally {
+      zonesSaving = false;
+      renderZones();
+    }
+  }
+
+  async function trimMapZones() {
+    if (!map || zonesSaving) return;
+    const mapId = map.id;
+    zonesSaving = true;
+    renderZones();
+    zoneMessage('');
+    try {
+      const result = await api('maps/' + encodeURIComponent(mapId) + '/trim-spawn-areas', {
+        method: 'POST',
+        body: JSON.stringify({ includeRare: false }),
+      });
+      if (map?.id !== mapId) return;
+      await loadZones();
+      const msg = `已裁剪 ${mapName(mapId)} 超额普通野生怪共 ${result.trimmed} 只。`;
+      zoneMessage(msg);
+      toast?.(msg);
+      onAuditChanged?.();
+    } catch (error) {
+      zoneMessage(error.message, true);
+    } finally {
+      zonesSaving = false;
+      renderZones();
+    }
+  }
 
   function updateSubmit() {
     $('spawn-submit').disabled = sending || busy || undoing || !map || !inside(point) || !item;
@@ -36,8 +417,16 @@ export function createSpawnEditor({ api, message, toast, getMobs, choose, onAudi
       $('spawn-x').value = position ? position.x.toFixed(1) : '';
       $('spawn-y').value = position ? position.y.toFixed(1) : '';
     }
+    const zone = findContainingZone(position);
+    if (zone) {
+      selectedZoneId = zone.id;
+      renderZones();
+    }
+    const zoneHint = zone
+      ? ` · 区域 ${zone.id}（难度 ${zone.effectiveDifficulty}，${zone.population}/${zone.capacity}）`
+      : '';
     $('map-position').textContent = position
-      ? `X ${position.x.toFixed(1)}  Y ${position.y.toFixed(1)}`
+      ? `X ${position.x.toFixed(1)}  Y ${position.y.toFixed(1)}${zoneHint}`
       : '尚未选择坐标';
     updateSubmit();
     redraw();
@@ -105,6 +494,73 @@ export function createSpawnEditor({ api, message, toast, getMobs, choose, onAudi
     renderRecent();
   }
   function drawOverlay(context, view) {
+    if ($('map-show-zones')?.checked && zoneData?.areas?.length) {
+      const visibleIds = new Set(filteredZones().map((a) => a.id));
+      for (const area of zoneData.areas) {
+        if (!visibleIds.has(area.id) && area.id !== selectedZoneId) continue;
+        const selected = area.id === selectedZoneId;
+        const disabled = area.capacity === 0;
+        const over = area.population > area.capacity;
+        const overridden = Boolean(area.override);
+        const fill = selected
+          ? 'rgba(14, 165, 233, 0.30)'
+          : disabled
+            ? 'rgba(107, 114, 128, 0.24)'
+            : over
+              ? 'rgba(239, 68, 68, 0.24)'
+              : overridden
+                ? 'rgba(245, 158, 11, 0.24)'
+                : 'rgba(16, 185, 129, 0.11)';
+        const stroke = selected
+          ? '#0284c7'
+          : disabled
+            ? '#6b7280'
+            : over
+              ? '#dc2626'
+              : overridden
+                ? '#d97706'
+                : 'rgba(16, 185, 129, 0.55)';
+        if (area.pointSpawn || !area.points || area.points.length < 3) {
+          const cx = area.center[0] * view.scale + view.x;
+          const cy = area.center[1] * view.scale + view.y;
+          context.beginPath();
+          context.arc(cx, cy, selected ? 9 : 6, 0, Math.PI * 2);
+          context.fillStyle = fill;
+          context.fill();
+          context.strokeStyle = stroke;
+          context.lineWidth = selected ? 2.5 : 1.5;
+          context.stroke();
+        } else {
+          context.beginPath();
+          for (let i = 0; i < area.points.length; ++i) {
+            const px = area.points[i][0] * view.scale + view.x;
+            const py = area.points[i][1] * view.scale + view.y;
+            if (i === 0) context.moveTo(px, py);
+            else context.lineTo(px, py);
+          }
+          context.closePath();
+          context.fillStyle = fill;
+          context.fill();
+          context.strokeStyle = stroke;
+          context.lineWidth = selected ? 2.5 : 1;
+          context.stroke();
+        }
+        const bw = (area.bounds.maxX - area.bounds.minX) * view.scale;
+        if (selected || overridden || bw >= 52) {
+          const cx = area.center[0] * view.scale + view.x;
+          const cy = area.center[1] * view.scale + view.y;
+          const tag = `${area.population}/${area.capacity}`;
+          context.font = selected ? '700 11px system-ui, sans-serif' : '600 10px system-ui, sans-serif';
+          const tw = context.measureText(tag).width;
+          context.fillStyle = selected ? 'rgba(2, 132, 199, 0.88)' : 'rgba(15, 24, 19, 0.65)';
+          context.fillRect(cx - tw / 2 - 3, cy - 7, tw + 6, 14);
+          context.fillStyle = '#ffffff';
+          context.textAlign = 'center';
+          context.textBaseline = 'middle';
+          context.fillText(tag, cx, cy);
+        }
+      }
+    }
     const marker = (position, color, radius) => {
       context.beginPath();
       context.arc(position.x * view.scale + view.x, position.y * view.scale + view.y, radius, 0, Math.PI * 2);
@@ -187,13 +643,80 @@ export function createSpawnEditor({ api, message, toast, getMobs, choose, onAudi
     }
   }
   $('refresh-spawn-players')?.addEventListener('click', refreshPlayers);
+  $('map-show-zones')?.addEventListener('change', redraw);
+  $('refresh-spawn-zones')?.addEventListener('click', loadZones);
+  $('trim-map-spawn-zones')?.addEventListener('click', trimMapZones);
+  $('reset-map-spawn-zones')?.addEventListener('click', () => {
+    if (!map || !zoneData?.overrideCount) return;
+    if (!window.confirm(`确定清空 ${mapName(map.id)} 的全部 ${zoneData.overrideCount} 个区域覆写吗？`)) return;
+    saveZoneChanges({
+      clearMap: true,
+      trimExcess: Boolean($('zone-batch-trim')?.checked),
+    }, `已重置 ${mapName(map.id)} 全部区域为默认刷怪设置。`);
+  });
+  for (const id of ['zone-search', 'zone-diff-min', 'zone-diff-max']) {
+    $(id)?.addEventListener('input', () => {
+      renderZones();
+      redraw();
+    });
+  }
+  $('zone-only-overridden')?.addEventListener('change', () => {
+    renderZones();
+    redraw();
+  });
+  $('zone-batch-apply')?.addEventListener('click', () => {
+    const list = filteredZones();
+    if (!list.length) return;
+    const densityScale = parseOptionalNumber($('zone-batch-density'));
+    const capacityOverride = parseOptionalNumber($('zone-batch-capacity'));
+    const extraSpawnDelay = parseOptionalNumber($('zone-batch-delay'));
+    const difficultyOffset = parseOptionalNumber($('zone-batch-diff'));
+    if ([densityScale, capacityOverride, extraSpawnDelay, difficultyOffset].some(Number.isNaN)) {
+      zoneMessage('批量参数包含无效数字，请检查。', true);
+      return;
+    }
+    if (densityScale === null && capacityOverride === null &&
+        extraSpawnDelay === null && difficultyOffset === null) {
+      zoneMessage('请至少填写一项要批量修改的参数（密度倍率、固定上限、延迟或难度偏移）。', true);
+      return;
+    }
+    const updates = list.map((area) => {
+      const ov = area.override || {};
+      const next = { id: area.id };
+      const d = densityScale !== null ? densityScale : (ov.densityScale ?? null);
+      const c = capacityOverride !== null ? Math.trunc(capacityOverride) : (ov.capacityOverride ?? null);
+      const dl = extraSpawnDelay !== null ? extraSpawnDelay : (ov.extraSpawnDelay ?? null);
+      const df = difficultyOffset !== null ? difficultyOffset : (ov.difficultyOffset ?? null);
+      if (d !== null) next.densityScale = d;
+      if (c !== null) next.capacityOverride = c;
+      if (dl !== null) next.extraSpawnDelay = dl;
+      if (df !== null) next.difficultyOffset = df;
+      return next;
+    });
+    saveZoneChanges({
+      updates,
+      trimExcess: Boolean($('zone-batch-trim')?.checked),
+    }, `已批量更新 ${updates.length} 个刷怪区域。`);
+  });
+  $('zone-batch-reset')?.addEventListener('click', () => {
+    const ids = filteredZones().filter((a) => a.override).map((a) => a.id);
+    if (!ids.length) return;
+    saveZoneChanges({
+      clearIds: ids,
+      trimExcess: Boolean($('zone-batch-trim')?.checked),
+    }, `已批量重置 ${ids.length} 个筛选区域为默认设置。`);
+  });
 
   async function loadMap() {
     const current = ++request;
     busy = true;
     map = null;
     players = [];
+    zoneData = null;
+    selectedZoneId = '';
     renderPlayers();
+    renderZoneChips();
+    renderZones();
     viewport.show(null);
     lastSpawn = [];
     selectPoint(null);
@@ -203,6 +726,7 @@ export function createSpawnEditor({ api, message, toast, getMobs, choose, onAudi
     $('spawn-map-name').textContent = '';
     $('map-dimensions').textContent = '';
     message('');
+    zoneMessage('');
     try {
       const result = await api('maps/' + encodeURIComponent($('spawn-map').value));
       if (current !== request) return;
@@ -224,6 +748,7 @@ export function createSpawnEditor({ api, message, toast, getMobs, choose, onAudi
       $('map-empty').hidden = true;
       $('spawn-fields').disabled = false;
       viewport.show(map, terrain);
+      void loadZones();
     } catch (error) {
       if (current === request) {
         $('map-empty').textContent = '地图加载失败';

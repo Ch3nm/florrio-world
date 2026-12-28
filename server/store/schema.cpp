@@ -517,6 +517,36 @@ constexpr const char* migrations[] = {
     "guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,"
     "FOREIGN KEY(guild_id,account) REFERENCES guild_members(guild_id,account) ON DELETE CASCADE);"
     "CREATE INDEX IF NOT EXISTS guild_officers_guild ON guild_officers(guild_id);",
+
+    // Version 50: live-tunable gameplay & physics parameters editable from Admin Console,
+    // optional persisted progression overrides (level_cap, tp_multiplier), and expand talent
+    // presets / active preset slot range to cover all 20 native loadouts (0..19).
+    "ALTER TABLE world_settings ADD COLUMN gameplay_tuning TEXT NOT NULL DEFAULT '{}';"
+    "ALTER TABLE world_settings ADD COLUMN level_cap INTEGER "
+    "CHECK(level_cap IS NULL OR (typeof(level_cap)='integer' AND level_cap BETWEEN 1 AND 320));"
+    "ALTER TABLE world_settings ADD COLUMN tp_multiplier INTEGER "
+    "CHECK(tp_multiplier IS NULL OR (typeof(tp_multiplier)='integer' AND tp_multiplier BETWEEN 1 AND 1000));"
+    "CREATE TABLE talent_presets_new("
+    "account TEXT NOT NULL REFERENCES profiles(account) ON DELETE CASCADE,"
+    "slot INTEGER NOT NULL CHECK(typeof(slot)='integer' AND slot BETWEEN 0 AND 19),"
+    "talents TEXT NOT NULL,"
+    "PRIMARY KEY(account,slot));"
+    "INSERT INTO talent_presets_new(account,slot,talents) "
+    "SELECT account,slot,talents FROM talent_presets;"
+    "DROP TABLE talent_presets;"
+    "ALTER TABLE talent_presets_new RENAME TO talent_presets;"
+    "CREATE TABLE player_ui_preferences_new("
+    "account TEXT PRIMARY KEY REFERENCES profiles(account) ON DELETE CASCADE,"
+    "auto_switch_talents INTEGER NOT NULL DEFAULT 0 CHECK(auto_switch_talents IN(0,1)),"
+    "hide_low_rarity_drops INTEGER NOT NULL DEFAULT 0 CHECK(hide_low_rarity_drops IN(0,1)),"
+    "active_talent_preset INTEGER NOT NULL DEFAULT -1 "
+    "CHECK(typeof(active_talent_preset)='integer' AND active_talent_preset BETWEEN -1 AND 19));"
+    "INSERT INTO player_ui_preferences_new("
+    "account,auto_switch_talents,hide_low_rarity_drops,active_talent_preset) "
+    "SELECT account,auto_switch_talents,hide_low_rarity_drops,active_talent_preset "
+    "FROM player_ui_preferences;"
+    "DROP TABLE player_ui_preferences;"
+    "ALTER TABLE player_ui_preferences_new RENAME TO player_ui_preferences;",
 };
 constexpr int latest_schema = static_cast<int>(std::size(migrations));
 
@@ -642,7 +672,9 @@ class Guests::WalCheckpointer {
   std::jthread worker_;
 };
 
-Guests::Guests(core::Progression progression) : progression_(progression) {
+Guests::Guests(core::Progression progression)
+    : progression_(std::make_shared<SharedProgression>(progression.level_cap,
+                                                       progression.tp_multiplier)) {
   if (!progression.level_cap || progression.level_cap > core::Progression::max_level ||
       !progression.tp_multiplier || progression.tp_multiplier > core::Progression::max_multiplier) {
     throw std::invalid_argument("Invalid progression limits");
@@ -667,7 +699,14 @@ Guests::Guests(const std::filesystem::path& path, bool transient, core::Progress
     check(sqlite3_busy_timeout(db_, 250), db_);
     migrate(db_);
     operations_ = operations_for(db_);
-    squad_level_limit_.store(world_settings().squad_level_limit, std::memory_order_relaxed);
+    const auto persisted = world_settings(false);
+    if (persisted.level_cap) {
+      progression_->level_cap.store(*persisted.level_cap, std::memory_order_relaxed);
+    }
+    if (persisted.tp_multiplier) {
+      progression_->tp_multiplier.store(*persisted.tp_multiplier, std::memory_order_relaxed);
+    }
+    squad_level_limit_.store(persisted.squad_level_limit, std::memory_order_relaxed);
     if (const auto* file = sqlite3_db_filename(db_, "main"); file && *file) {
       checkpointer_ = std::make_unique<WalCheckpointer>(db_);
     }
@@ -692,7 +731,8 @@ std::unique_ptr<Guests> Guests::open_reward_writer() {
   if (!checkpointer_) return {};
   // The owner already migrated this file and enabled WAL. Keep account
   // workers' mutex and 250 ms busy handler out of the world callback path.
-  auto store = std::unique_ptr<Guests>(new Guests(progression_));
+  auto store = std::unique_ptr<Guests>(new Guests(progression()));
+  store->progression_ = progression_;
   store->operations_ = operations_;
   const auto rc = sqlite3_open_v2(sqlite3_db_filename(db_, "main"), &store->db_,
                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr);

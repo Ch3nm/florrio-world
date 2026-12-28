@@ -401,7 +401,7 @@ void Session::refresh_equipment() {
 void Session::settle_equipment_slots() {
   if (!state_->deferred_equipment_resize ||
       (state_->playing && state_->world &&
-       state_->world->locked_bandage_slot(state_->account))) {
+       !state_->world->locked_equipment_slots(state_->account).empty())) {
     return;
   }
   sessions_.guests_.settle_equipment_slots(state_->identity);
@@ -442,6 +442,39 @@ bool Sessions::set_ui_preferences(const std::string& identity,
   return true;
 }
 
+std::string Sessions::normalize_client_language(std::string_view raw) {
+  std::string lower;
+  lower.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch == '-') lower.push_back('_');
+    else if (ch >= 'A' && ch <= 'Z') lower.push_back(static_cast<char>(ch - 'A' + 'a'));
+    else lower.push_back(static_cast<char>(ch));
+  }
+  if (lower.starts_with("zh_tw") || lower.starts_with("zh_hk") || lower.starts_with("zh_mo") ||
+      lower.starts_with("zh_hant")) {
+    return "zh_TW";
+  }
+  if (lower.starts_with("zh")) return "zh_CN";
+  if (lower.starts_with("ja")) return "ja_JP";
+  if (lower.starts_with("pt")) return "pt_BR";
+  if (lower.starts_with("ru")) return "ru_RU";
+  if (lower.starts_with("vi")) return "vi_VN";
+  return "en_US";
+}
+
+bool Sessions::set_session_language(const std::string& identity, std::string_view language) {
+  const auto normalized = normalize_client_language(language);
+  bool matched = false;
+  for (const auto& [token, state] : sessions_) {
+    (void)token;
+    if (state->identity == identity) {
+      state->language = normalized;
+      matched = true;
+    }
+  }
+  return matched || !identity.empty();
+}
+
 Sessions::TalentPresetsState Sessions::talent_presets_state(const std::string& identity) const {
   TalentPresetsState state;
   const auto prefs = guests_.ui_preferences(identity);
@@ -454,34 +487,51 @@ Sessions::TalentPresetsState Sessions::mutate_talent_preset(const std::string& i
                                                             std::string_view action,
                                                             std::uint32_t slot) {
   TalentPresetsState response;
-  if (slot >= 5) {
+  const auto found = by_identity_.find(identity);
+  const auto live = found == by_identity_.end() ? nullptr : found->second.lock();
+  constexpr std::uint32_t kMaxTalentPresetSlots = 20;
+  if (action == "save-current") {
+    const std::uint8_t current_loadout =
+        live ? (live->is_split() ? live->split_parts[0].selected_loadout : live->selected_loadout)
+             : static_cast<std::uint8_t>(guests_.settings(identity).selected_loadout.value_or(0));
+    if (current_loadout >= kMaxTalentPresetSlots) {
+      return talent_presets_state(identity);
+    }
+    slot = current_loadout;
+    action = "save";
+  }
+  if (slot >= kMaxTalentPresetSlots) {
     response.ok = false;
     response.error = "invalid-talent-preset";
     return response;
   }
-  const auto found = by_identity_.find(identity);
-  const auto live = found == by_identity_.end() ? nullptr : found->second.lock();
   if (action == "save") {
     if (!guests_.save_talent_preset(identity, slot, std::nullopt, true)) {
       response.ok = false;
       response.error = guests_.transient() ? "unavailable-in-rift" : "unknown-account";
       return response;
     }
-    if (live) live->ui_preferences.active_talent_preset = static_cast<int>(slot);
+    if (live) {
+      live->ui_preferences.active_talent_preset = static_cast<int>(slot);
+      live->last_auto_saved_loadout.reset();
+    }
   } else if (action == "delete") {
     if (!guests_.delete_talent_preset(identity, slot)) {
       response.ok = false;
       response.error = guests_.transient() ? "unavailable-in-rift" : "unknown-account";
       return response;
     }
-    if (live && live->ui_preferences.active_talent_preset == static_cast<int>(slot)) {
-      live->ui_preferences.active_talent_preset = -1;
+    if (live) {
+      if (live->ui_preferences.active_talent_preset == static_cast<int>(slot)) {
+        live->ui_preferences.active_talent_preset = -1;
+      }
+      live->last_auto_saved_loadout.reset();
     }
   } else if (action == "load") {
     const auto prefs = guests_.ui_preferences(identity);
     const auto existing = guests_.talent_presets(identity);
     if (guests_.settings(identity).auto_save && prefs.active_talent_preset >= 0 &&
-        prefs.active_talent_preset < 5 &&
+        prefs.active_talent_preset < static_cast<int>(kMaxTalentPresetSlots) &&
         static_cast<std::uint32_t>(prefs.active_talent_preset) != slot) {
       const bool active_saved = std::any_of(existing.begin(), existing.end(), [&](const auto& p) {
         return p.slot == static_cast<std::uint32_t>(prefs.active_talent_preset);
@@ -492,10 +542,10 @@ Sessions::TalentPresetsState Sessions::mutate_talent_preset(const std::string& i
       }
     }
     const auto locked = live && live->playing && live->world
-                            ? live->world->locked_bandage_slot(live->account)
-                            : std::nullopt;
-    const auto outcome = guests_.apply_talent_preset(
-        identity, slot, locked ? static_cast<std::uint32_t>(*locked + 1) : 0);
+                            ? live->world->locked_equipment_slots(live->account)
+                            : std::vector<std::size_t>{};
+    const auto min_slots = locked.empty() ? 0u : static_cast<std::uint32_t>(locked.back() + 1);
+    const auto outcome = guests_.apply_talent_preset(identity, slot, min_slots);
     if (!outcome.committed) {
       response.ok = false;
       response.error = outcome.error.empty() ? "talent-preset-failed" : outcome.error;
@@ -503,6 +553,7 @@ Sessions::TalentPresetsState Sessions::mutate_talent_preset(const std::string& i
     }
     if (live) {
       live->ui_preferences.active_talent_preset = static_cast<int>(slot);
+      live->last_auto_saved_loadout.reset();
       live->profile_version = std::max(live->profile_version, outcome.version);
       if (live->world) {
         enqueue_progression(*live, guests_);

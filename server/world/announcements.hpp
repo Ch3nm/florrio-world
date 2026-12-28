@@ -3,6 +3,8 @@
 #include "core/id.hpp"
 #include "world/catalog_types.hpp"
 
+#include <map>
+#include <set>
 #include <variant>
 
 namespace florr::world {
@@ -22,6 +24,11 @@ struct MobDamageAnnouncement {
   core::AccountId contributor;
   double damage;
 };
+struct MobLootSummaryAnnouncement {
+  AnnouncedMob mob;
+  std::map<core::AccountId, double> damages;
+  std::set<core::AccountId> loot_recipients;
+};
 struct PlayerRevivedAnnouncement {
   core::AccountId player;
   core::AccountId rescuer;
@@ -38,6 +45,7 @@ struct PetalFoundAnnouncement {
 };
 using ChatEvent = std::variant<MobSpawnAnnouncement, MobSacrificeAnnouncement,
                                MobDefeatAnnouncement, MobDamageAnnouncement,
+                               MobLootSummaryAnnouncement,
                                PlayerRevivedAnnouncement, PlayerMarkedAnnouncement,
                                PetalFoundAnnouncement>;
 

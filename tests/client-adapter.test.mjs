@@ -598,6 +598,39 @@ test('Super Craft chat toggle matches native checkbox behavior, filters live cha
   assert.ok(drawnTexts.some((entry) => entry.text === '超级合成' && entry.fillStyle === '#2bffa3'));
   const wrappedPill = window.__worldSuperCraftChatToggle.getRect();
   assert.ok(wrappedPill && wrappedPill.bottom < 520 && wrappedPill.left === 16);
+
+  // Squad popup card adapts title/subtitle/button for join requests and merge requests
+  // while leaving normal squad invites untouched (both direct text and cached sprite blits).
+  const pink = [255, 148, 201];
+  writeChatEntry(7, 'BetterGodPig requested to join your squad.', pink);
+  heapU8[5818032] = 8;
+  drawnTexts.length = 0;
+  mainCtx.fillText('Squad Invite', 170, 120);
+  mainCtx.fillText('Invited by: BetterGodPig', 170, 145);
+  mainCtx.fillText('Join', 135, 180);
+  assert.ok(drawnTexts.some((e) => e.text === 'Join Request'));
+  assert.ok(drawnTexts.some((e) => e.text === 'Applicant: BetterGodPig'));
+  assert.ok(drawnTexts.some((e) => e.text === 'Accept'));
+
+  writeChatEntry(8, 'MergeLead申请合并小队（2+2）。', pink);
+  heapU8[5818032] = 9;
+  drawnTexts.length = 0;
+  mainCtx.fillText('小队邀请', 170, 120);
+  mainCtx.fillText('邀请者：MergeLead', 170, 145);
+  mainCtx.fillText('加入', 135, 180);
+  assert.ok(drawnTexts.some((e) => e.text === '合并小队'));
+  assert.ok(drawnTexts.some((e) => e.text === '申请合并：MergeLead（2+2）'));
+  assert.ok(drawnTexts.some((e) => e.text === '合并'));
+
+  writeChatEntry(9, 'Invited by: NormalHost', pink);
+  heapU8[5818032] = 10;
+  drawnTexts.length = 0;
+  mainCtx.fillText('Squad Invite', 170, 120);
+  mainCtx.fillText('Invited by: NormalHost', 170, 145);
+  mainCtx.fillText('Join', 135, 180);
+  assert.ok(drawnTexts.some((e) => e.text === 'Squad Invite'));
+  assert.ok(drawnTexts.some((e) => e.text === 'Invited by: NormalHost'));
+  assert.ok(drawnTexts.some((e) => e.text === 'Join'));
   await new Promise((resolve) => setTimeout(resolve, 90));
   for (const fn of listeners.get('touchstart') || []) {
     fn({
