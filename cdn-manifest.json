@@ -1764,14 +1764,14 @@
     {
       "path": "register.css",
       "contentType": "text/css; charset=utf-8",
-      "bytes": 2875,
-      "sha256": "3a9f5491f4ced6286ec8435fe9a68ac1cfe355d9079bc7ec342b935291789dc5"
+      "bytes": 3467,
+      "sha256": "07b38f0590c76141ec011961b22828780fa1535610f2249e3108dfdc9e52e9f1"
     },
     {
       "path": "register.js",
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 7062,
-      "sha256": "0091275d00e0a486673825579128961820ad1825b75536030818bbcb1b1fd3ac"
+      "bytes": 10554,
+      "sha256": "9172de7cf1e7ee67dcc01c92d690c6bf1242b70b009c1a0d121dad1f4ddeb2e6"
     },
     {
       "path": "report-bug.css",
