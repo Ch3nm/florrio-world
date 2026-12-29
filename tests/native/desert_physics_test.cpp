@@ -53,6 +53,7 @@ std::unique_ptr<w::WorldInstance> make_world(bool reach = false) {
   })");
   auto world = std::make_unique<w::WorldInstance>(core::WorldInstanceId(94), std::move(map),
                                                  7, catalog());
+  world->set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
   world->enqueue_loadout(core::AccountId(1), {});
   world->enqueue_level(core::AccountId(1), 55);
   if (reach) world->enqueue_talents(core::AccountId(1), {65, 66, 67});

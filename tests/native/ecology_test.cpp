@@ -401,6 +401,56 @@ int main() {
     w::WorldInstance unchanged(core::WorldInstanceId(1), fixture("fixture", "rock"), 1, catalog);
     check(unchanged.spawn_area_status().front().capacity == 35,
           "other maps keep the previous area-to-population scale");
+    // Per-zone spawn overrides (density_scale, capacity_override, delay, difficulty_offset, trim)
+    // and skinny diagonal polygon triangulation sampling.
+    {
+      auto tuning = unchanged.gameplay_tuning();
+      const auto zone_id = unchanged.spawn_area_status().front().id;
+      core::SpawnZoneOverride ov;
+      ov.capacity_override = 12;
+      ov.extra_spawn_delay = 5.0;
+      ov.difficulty_offset = 10.0;
+      tuning.spawn_zone_overrides[zone_id] = ov;
+      unchanged.set_gameplay_tuning(tuning);
+      auto st = unchanged.spawn_area_status().front();
+      check(st.capacity == 12 && st.default_capacity == 35 && st.has_override &&
+                std::abs(st.effective_extra_spawn_delay - 5.0) < 1e-9,
+            "per-zone capacity_override and delay take effect immediately");
+      unchanged.step(0.05);
+      check(unchanged.spawn_area_status().front().population == 12,
+            "zone spawns up to its custom capacity_override");
+      // Lower capacity to 4 and trim excess wild mobs.
+      tuning.spawn_zone_overrides[zone_id].capacity_override = 4;
+      unchanged.set_gameplay_tuning(tuning);
+      const auto trimmed = unchanged.trim_excess_spawn_mobs(zone_id, false);
+      check(trimmed == 8 && unchanged.spawn_area_status().front().population == 4,
+            "trim_excess_spawn_mobs removes exact excess wild mobs in lowered zone");
+      // Density scale = 0 disables zone spawning completely.
+      tuning.spawn_zone_overrides[zone_id] = core::SpawnZoneOverride{0.0, std::nullopt, std::nullopt, std::nullopt};
+      unchanged.set_gameplay_tuning(tuning);
+      check(unchanged.spawn_area_status().front().capacity == 0,
+            "density_scale=0 disables spawning in the overridden zone");
+      // Skinny diagonal corridor polygon (area/bounds < 0.05) must still sample cleanly inside.
+      auto thin_map = w::GardenMap::load_from_text(R"({
+        "schema":"world.compiled-map/1","mapId":"thin_fixture","source":{"sha256":"test"},
+        "grid":{"width":64,"height":64,"tileWidth":64},
+        "bounds":{"minX":0,"minY":0,"maxX":4096,"maxY":4096},
+        "playableRegion":{"minX":0,"minY":0,"maxX":4096,"maxY":4096},
+        "spawn":[500,500],"collision":[],
+        "spawnAreas":[{
+          "id":"thin/1","mobs":"rock:1;","density":1,"difficulty":0,"team":0,"extraSpawnDelay":0,
+          "bounds":{"minX":200,"minY":200,"maxX":3800,"maxY":3800},
+          "points":[[200,200],[280,200],[3800,3720],[3800,3800],[3720,3800],[200,280]],
+          "shape":{"kind":"polygon","points":[[200,200],[280,200],[3800,3720],[3800,3800],[3720,3800],[200,280]]}
+        }],
+        "checkpoints":[],"warps":[],"respawnAreas":[]
+      })");
+      w::WorldInstance thin_world(core::WorldInstanceId(2), std::move(thin_map), 7, catalog);
+      thin_world.step(0.05);
+      check(thin_world.spawn_area_status().front().population >= 1 &&
+                thin_world.spawn_area_status().front().blocked_attempts == 0,
+            "skinny diagonal spawn polygon triangulates and spawns without starving");
+    }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

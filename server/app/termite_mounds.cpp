@@ -51,48 +51,139 @@ void WorldRouter::update_termite_mounds() {
   struct Entry {
     world::WorldInstance* source;
     core::EntityId mound;
+    core::Vec2 mound_position;
     core::AccountId account;
     core::ConnectionId connection;
     core::LifeId life;
   };
+  const double charge_seconds = primary_.gameplay_tuning().mound_charge_seconds;
   std::vector<Entry> entries;
+  std::set<core::AccountId> charging_accounts;
   for (const auto& [route, instance] : worlds_) {
     (void)route;
-    if (instance->players().present().empty() || instance->termite_mound_ids().empty()) continue;
+    if (instance->players().present().empty()) continue;
+    if (instance->termite_mound_ids().empty()) {
+      for (const auto& [account, player] : instance->players().present()) {
+        (void)player;
+        if (instance->owner_account(account) != account || world_for(account) != instance) continue;
+        mound_armed_[account] = true;
+        mound_ingress_.erase(account);
+      }
+      continue;
+    }
     std::vector<world::WorldEntityView> entrances;
     // Preserve slot order for overlapping entrances without rescanning the
     // entire population on the router thread after the simulation barrier.
     for (const auto id : instance->termite_mound_ids()) {
+      if (const auto existing = termite_mounds_.find(id);
+          existing != termite_mounds_.end() && existing->second.closed) {
+        continue;
+      }
       const auto* value = instance->profile(id);
       if (value && value->mob == world::Mob::termite_mound && value->health > 0) {
         if (auto entity = instance->view(id)) entrances.push_back(std::move(*entity));
       }
     }
-    if (entrances.empty()) continue;
+    if (entrances.empty()) {
+      for (const auto& [account, player] : instance->players().present()) {
+        (void)player;
+        if (instance->owner_account(account) != account || world_for(account) != instance) continue;
+        mound_armed_[account] = true;
+        mound_ingress_.erase(account);
+      }
+      continue;
+    }
     for (const auto& [account, player] : instance->players().present()) {
-      if (world_for(account) != instance || player.phase != sim::PlayerPhase::alive ||
-          !player.controller.valid() || active_transfers_.contains(account)) {
+      if (instance->owner_account(account) != account || world_for(account) != instance) {
+        continue;
+      }
+      if (player.phase != sim::PlayerPhase::alive || !player.controller.valid() ||
+          active_transfers_.contains(account)) {
+        mound_ingress_.erase(account);
         continue;
       }
       const auto* body = std::as_const(*instance).bodies().find(player.body);
-      if (!body) continue;
+      auto* profile = instance->profile(player.body);
+      if (!body || !profile) {
+        mound_ingress_.erase(account);
+        continue;
+      }
+      const world::WorldEntityView* entered{};
+      const auto active_ingress = mound_ingress_.find(account);
       for (const auto& mound : entrances) {
-        // Enter by crossing the hole itself, rather than its outer decoration.
-        if ((body->position - mound.position).length() <= mound.radius) {
-          entries.push_back({instance, mound.id, account, player.controller, player.life});
+        // Enter by crossing the hole itself; while already charging this mound,
+        // keep a 65-unit hold radius so the native portal swirl (50-unit equilibrium)
+        // never flings the player out of smaller Common/Rare mounds.
+        const bool already_charging =
+            active_ingress != mound_ingress_.end() && active_ingress->second.life == player.life &&
+            active_ingress->second.mound == mound.id;
+        const double threshold = already_charging ? std::max(mound.radius, 65.0) : mound.radius;
+        if ((body->position - mound.position).length() <= threshold) {
+          entered = &mound;
           break;
         }
       }
+      if (!entered) {
+        mound_armed_[account] = true;
+        mound_ingress_.erase(account);
+        continue;
+      }
+      const auto armed = mound_armed_.try_emplace(account, true).first;
+      if (!armed->second) {
+        mound_ingress_.erase(account);
+        continue;
+      }
+      if (charge_seconds <= 1e-9) {
+        entries.push_back(
+            {instance, entered->id, entered->position, account, player.controller, player.life});
+        mound_ingress_.erase(account);
+        continue;
+      }
+      const auto ingress = mound_ingress_.try_emplace(
+          account, MoundIngress{player.life, entered->id, instance->elapsed()}).first;
+      if (ingress->second.life != player.life || ingress->second.mound != entered->id) {
+        ingress->second = {player.life, entered->id, instance->elapsed()};
+      }
+      profile->portal_charging = true;
+      profile->portal_center = entered->position;
+      charging_accounts.insert(account);
+      if (instance->elapsed() - ingress->second.started + 1e-9 < charge_seconds) {
+        continue;
+      }
+      entries.push_back(
+          {instance, entered->id, entered->position, account, player.controller, player.life});
+      mound_ingress_.erase(account);
     }
   }
+  std::erase_if(mound_ingress_, [&](const auto& item) {
+    return !charging_accounts.contains(item.first);
+  });
   for (const auto& entry : entries) {
+    const auto clear_charging = [&] {
+      if (const auto* player = entry.source->players().find_life(entry.life)) {
+        if (auto* profile = entry.source->profile(player->body)) {
+          profile->portal_charging = false;
+          profile->portal_center.reset();
+        }
+      }
+    };
     auto* mound = open_termite_mound(*entry.source, entry.mound);
-    if (!mound) continue;
+    if (!mound) {
+      clear_charging();
+      continue;
+    }
     const auto preferred = mound->interior->termite_mound_landing(entry.account);
-    if (!preferred) continue;
+    if (!preferred) {
+      clear_charging();
+      continue;
+    }
     const auto operation = transfer_to(entry.account, entry.connection, entry.life, mound->route,
                                        "", "", preferred, true);
-    if (!operation.committed()) continue;
+    if (!operation.committed()) {
+      clear_charging();
+      continue;
+    }
+    mound_armed_[entry.account] = false;
     mound->contributions.try_emplace(entry.account, 1);
     mound->participants[operation.destination_life] = entry.account;
     if (mound->deadline == 0) {
@@ -133,10 +224,16 @@ void WorldRouter::update_termite_mounds() {
         disconnected_inside.push_back(account);
         continue;
       }
-      if (player.phase != sim::PlayerPhase::alive || active_transfers_.contains(account)) {
+      if (active_transfers_.contains(account)) {
         continue;
       }
-      return_candidates.push_back({account, player.controller, player.life});
+      if (player.phase == sim::PlayerPhase::alive) {
+        return_candidates.push_back({account, player.controller, player.life});
+      } else if (player.phase == sim::PlayerPhase::dead && !pending_marks_.contains(account)) {
+        // Eject dead corpses out of the burst mound too so teammates on the
+        // exterior map can see and revive them.
+        return_candidates.push_back({account, player.controller, player.life});
+      }
     }
     // Disconnected bodies inside a closed mound must not trap completion or
     // keep the private world alive for five minutes.
@@ -147,12 +244,13 @@ void WorldRouter::update_termite_mounds() {
       bool any_return_blocked{};
       for (const auto& candidate : return_candidates) {
         auto op = transfer_to(candidate.account, candidate.connection, candidate.life,
-                              mound.source->map().map_id(), "", "", mound.position, true, true);
+                              mound.source->map().map_id(), "", "", mound.position, true, true,
+                              true);
         if (!op.committed()) {
           // If the exterior entrance is crowded or blocked, fall back to the
           // exterior map's spawn point instead of trapping players inside.
           op = transfer_to(candidate.account, candidate.connection, candidate.life,
-                           mound.source->map().map_id(), "", "", std::nullopt, true, true);
+                           mound.source->map().map_id(), "", "", std::nullopt, true, true, true);
         }
         if (!op.committed()) {
           any_return_blocked = true;

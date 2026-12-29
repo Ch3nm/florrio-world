@@ -10,13 +10,9 @@
 namespace florr::world {
 
 core::Vec2 advance_orbit_spring(core::Vec2 position, core::Vec2 target, core::Vec2& velocity,
-                                double dt) {
+                                double dt, double attraction_scale, double max_factor) {
   constexpr double distance_scale = 0.0011111111111111111;
   constexpr double min_factor = 0.009999999776482582;
-  // Petal-Attraction's free flight and return-to-orbit samples both saturate
-  // near .035 units/ms^2 (.007 * 5). Petal-Attraction-2 independently confirms
-  // the shared spring; see docs/recording/petal-attraction2.md for fit limits.
-  constexpr double max_factor = 5.0;
   constexpr double acceleration = limits::orbit_acceleration;
   constexpr double damping_base = limits::spring_damping_per_ms;
   constexpr double drag_scale = limits::spring_drag_scale;
@@ -30,9 +26,21 @@ core::Vec2 advance_orbit_spring(core::Vec2 position, core::Vec2 target, core::Ve
     const double distance = std::sqrt(distance_squared);
     const auto direction = distance >= velocity_epsilon ? delta * (1 / distance) : core::Vec2{1, 0};
     const double factor = std::clamp(distance_squared * distance_scale, min_factor, max_factor);
-    velocity += direction * (milliseconds * acceleration * factor);
     const double damping = std::pow(damping_base, milliseconds);
     const double drag = drag_scale - damping * drag_scale;
+    double dv = milliseconds * acceleration * attraction_scale * factor;
+    if ((attraction_scale != 1.0 || max_factor != 5.0) && drag > 1e-9 && distance > 0.0) {
+      const double v_toward = velocity.dot(direction);
+      const double max_dv =
+          std::max(0.0, (distance * 0.45 - std::max(0.0, v_toward) * drag) / drag);
+      if (dv > max_dv) {
+        dv = max_dv;
+      }
+      if (v_toward * drag > distance * 0.85) {
+        velocity = velocity * 0.5;
+      }
+    }
+    velocity += direction * dv;
     position += velocity * drag;
     velocity = velocity * damping;
   }
@@ -179,15 +187,18 @@ void WorldInstance::update_petals(double dt, const TickTasks& tasks) {
     }
     // Defensive, healing, utility, summon, and throwable/projectile petals keep
     // their neutral target when attacking; they still retract normally when defending.
+    // Yggdrasil and Mark extend outward when attacking so players can reach corpses.
     const bool non_extending =
-        support_petal(slot.kind, behavior_value) || slot.kind == Petal::magnet ||
+        (support_petal(slot.kind, behavior_value) &&
+         behavior_value.ability != PetalAbility::revive) ||
+        slot.kind == Petal::magnet ||
         slot.kind == Petal::poo || slot.kind == Petal::plank || slot.kind == Petal::root ||
         slot.kind == Petal::bubble || slot.kind == Petal::magic_bubble ||
         slot.kind == Petal::orb ||
         slot.kind == Petal::cotton || slot.kind == Petal::magic_cotton ||
         slot.kind == Petal::sponge || slot.kind == Petal::powder || slot.kind == Petal::totem ||
         slot.kind == Petal::battery || slot.kind == Petal::nazar || slot.kind == Petal::bulb ||
-        slot.kind == Petal::mark || slot.kind == Petal::ankh ||
+        slot.kind == Petal::ankh ||
         slot.kind == Petal::web || slot.kind == Petal::electric_web ||
         slot.kind == Petal::honey || slot.kind == Petal::monstera ||
         slot.kind == Petal::uranium || slot.kind == Petal::wax ||
@@ -371,7 +382,9 @@ void WorldInstance::update_petals(double dt, const TickTasks& tasks) {
     PetalAction action{slot, behavior_value, rules ? &*rules : nullptr, player, owner, owner_profile,
                        moon ? moon : owner, moon_profile ? moon_profile : owner_profile, body, value,
                        life_stats, {talents.medic, talents.reach, talents.summoner}, orbit_target,
-                       dt, activation_satisfied(behavior_value.activation, *player), pass};
+                       dt, activation_satisfied(behavior_value.activation, *player), pass,
+                       tick_tuning_.petal_attraction_scale,
+                       tick_tuning_.petal_max_attraction_factor};
     if ((slot.kind == Petal::missile || slot.kind == Petal::magic_missile) &&
         !burrowed && action.ready()) {
       action.acquire_missile_target(*this);

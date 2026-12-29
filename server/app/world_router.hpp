@@ -155,7 +155,7 @@ class WorldRouter {
                                 core::LifeId expected_life, std::string destination,
                                 std::string destination_point, std::string key,
                                 std::optional<core::Vec2> position, bool immediate,
-                                bool bypass_hel_lock = false);
+                                bool bypass_hel_lock = false, bool allow_dead = false);
   void update_termite_mounds();
   void update_marks();
   void retain_terminal_transfer(const TransferOperation& operation);
@@ -215,6 +215,13 @@ class WorldRouter {
     double started{};
   };
   std::map<core::AccountId, WarpIngress> warp_ingress_;
+  struct MoundIngress {
+    core::LifeId life;
+    core::EntityId mound;
+    double started{};
+  };
+  std::map<core::AccountId, MoundIngress> mound_ingress_;
+  std::map<core::AccountId, bool> mound_armed_;
   std::uint64_t next_instance_{2}, next_operation_{1};
   std::map<std::string, TimingWindow> map_timings_;
   std::size_t simulation_threads_;

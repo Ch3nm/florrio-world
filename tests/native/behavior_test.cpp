@@ -489,6 +489,7 @@ std::unique_ptr<w::WorldInstance> calibration_world(
   })");
   auto result = std::make_unique<w::WorldInstance>(core::WorldInstanceId(43), std::move(map),
                                                   7, std::move(catalog));
+  result->set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
   result->enqueue_loadout(core::AccountId(1), florr::test::basic_loadout());
   result->enqueue_join(core::AccountId(1), core::ConnectionId(1));
   result->enqueue_fixture("empty");

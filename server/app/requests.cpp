@@ -100,16 +100,6 @@ std::size_t split_part_count(std::uint8_t rarity) {
   return rarity >= world::client_rarity(world::Rarity::eternal) ? 3u : 2u;
 }
 
-bool within_split_talent_budget(const core::TalentSet& talents, std::uint32_t level) {
-  std::uint32_t spent{};
-  for (const auto id : talents) {
-    if (const auto* def = core::talent_definition(id)) {
-      spent += def->cost;
-    }
-  }
-  return spent <= level - 1 + level / 5 + 8 * (level / 10);
-}
-
 wire::Equipment remap_split_equipment(const wire::Equipment& before, std::size_t old_slots,
                                       std::size_t new_slots) {
   if (old_slots == new_slots) return before;
@@ -162,12 +152,17 @@ bool validate_split_inventory(store::Guests& guests, const std::string& identity
   return true;
 }
 
+std::uint32_t locked_minimum_slots(std::span<const std::size_t> locked) {
+  return locked.empty() ? 0u : static_cast<std::uint32_t>(locked.back() + 1);
+}
+
 std::size_t split_slots_for(const LogicalSession& state, std::size_t part_index) {
   if (part_index < state.split_parts.size()) {
     std::size_t slots = core::talent_effects(state.split_parts[part_index].talents).slots;
     if (state.playing && state.world) {
-      if (const auto locked = state.world->locked_bandage_slot(state.split_parts[part_index].account)) {
-        slots = std::max(slots, *locked + 1);
+      for (const auto locked :
+           state.world->locked_equipment_slots(state.split_parts[part_index].account)) {
+        slots = std::max(slots, locked + 1);
       }
     }
     return slots;
@@ -308,6 +303,17 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
     case client_command::settings:
       handle_settings(request, feedback);
       break;
+    case client_command::client_environment: {
+      wire::Reader fields(request.payload);
+      (void)fields.u8();
+      (void)fields.cstring();
+      (void)fields.cstring();
+      const auto lang = fields.cstring();
+      if (!lang.empty()) {
+        state_->language = Sessions::normalize_client_language(lang);
+      }
+      break;
+    }
     case client_command::swap_equipment:
     case client_command::craft:
     case client_command::select_loadout:
@@ -441,6 +447,8 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
     case client_command::buy_shop_petal:
     case client_command::lock_shop: {
       const auto& catalog = *sessions_.world_->catalog();
+      const auto shop_rules =
+          catalog.effective_shop_rules(sessions_.guests_.world_settings(false).gameplay_tuning);
       const auto key = state_->operation_key(request.sequence);
       wire::Reader fields(request.payload);
       store::EconomyResult outcome;
@@ -451,7 +459,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
           break;
         }
         outcome = sessions_.guests_.lock_shop(state_->identity, key, locked != 0,
-                                               catalog.shop_rules(), sessions_.unix_seconds());
+                                               shop_rules, sessions_.unix_seconds());
       } else {
         store::ShopOffer offer;
         offer.type = fields.varuint();
@@ -463,7 +471,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
         }
         offer.discount = static_cast<std::uint8_t>(discount);
         outcome = sessions_.guests_.buy_shop_petal(state_->identity, key, offer,
-                                                    catalog.shop_rules(), sessions_.unix_seconds());
+                                                    shop_rules, sessions_.unix_seconds());
       }
       feedback.profile_changed = true;
       if (!outcome.committed) feedback.reject(outcome.error);
@@ -505,12 +513,13 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
       }
       const auto key = state_->operation_key(request.sequence);
       const auto locked = state_->playing && state_->world
-                              ? state_->world->locked_bandage_slot(state_->account)
-                              : std::nullopt;
+                              ? state_->world->locked_equipment_slots(state_->account)
+                              : std::vector<std::size_t>{};
       const auto outcome = sessions_.guests_.change_talents(
           state_->identity, key, talent, request.command != client_command::refund_talent,
-          locked ? static_cast<std::uint32_t>(*locked + 1) : 0);
+          locked_minimum_slots(locked));
       if (outcome.committed) {
+        state_->last_auto_saved_loadout.reset();
         if (state_->world) {
           state_->world->enqueue_talents(state_->account,
                                          sessions_.guests_.talents(state_->identity));
@@ -546,16 +555,33 @@ void Session::handle_input(const wire::ClientRequest& request) {
   const sim::PlayerInput input{
       request.sequence, static_cast<std::uint8_t>(buttons), angle, distance, field3, zoom};
   state_->last_input = input;
+  const bool confirmed = state_->last_confirmed_tick >= state_->receipt_floor;
+  if (auto* world = state_->world; world != nullptr && state_->life.valid()) {
+    if (const auto* rec = world->players().find_life(state_->life);
+        rec && rec->phase == sim::PlayerPhase::alive &&
+        (confirmed || !state_->revive_input_pending || (buttons & 3u) != 0)) {
+      state_->last_alive_buttons = static_cast<std::uint8_t>(buttons & 3u);
+    }
+  }
   const auto control = state_->active_connection(connection_);
   if (auto* world = state_->world; world != nullptr && state_->life.valid() &&
                                    !state_->transfer_pending &&
                                    state_->transfer_animation == LogicalSession::TransferAnimation::none &&
-                                   state_->last_confirmed_tick >= state_->receipt_floor) {
+                                   confirmed) {
+    state_->revive_input_pending = false;
+    state_->pending_input.reset();
     // The native Rift death screen holds input bit 3 while waiting for Revive.
     if (state_->rift && (buttons & 8)) sessions_.revive_rift(*state_);
     world->enqueue_input(control, state_->life, input);
-  } else if (!state_->life.valid() && state_->receipt_floor == 0) {
-    state_->pending_input = input;
+  } else if ((!state_->life.valid() && state_->receipt_floor == 0) ||
+             (state_->revive_input_pending && !state_->transfer_pending &&
+              state_->transfer_animation == LogicalSession::TransferAnimation::none)) {
+    sim::PlayerInput merged = input;
+    if (state_->revive_input_pending && (merged.buttons & 3u) == 0 && state_->last_alive_buttons) {
+      merged.buttons =
+          static_cast<std::uint8_t>((merged.buttons & ~3u) | state_->last_alive_buttons);
+    }
+    state_->pending_input = merged;
   }
 }
 
@@ -632,6 +658,8 @@ void Session::handle_passkey(const wire::ClientRequest& request, Feedback& feedb
 
 void Session::handle_settings(const wire::ClientRequest& request, Feedback& feedback) {
   const auto settings = wire::parse_player_settings(request.payload);
+  const auto previous_social = state_->social_settings;
+  const bool previous_hide_other_petals = state_->hide_other_petals;
   auto social = state_->social_settings;
   const auto merge = [](bool& value, const std::optional<bool>& update) {
     if (update) {
@@ -644,6 +672,13 @@ void Session::handle_settings(const wire::ClientRequest& request, Feedback& feed
   merge(social.whispers, settings.whispers);
   merge(social.squad_chat, settings.squad_chat);
   merge(social.guild_chat, settings.guild_chat);
+  const bool social_changed =
+      social.auto_join_squads != previous_social.auto_join_squads ||
+      social.receive_squad_invites != previous_social.receive_squad_invites ||
+      social.local_chat != previous_social.local_chat ||
+      social.whispers != previous_social.whispers ||
+      social.squad_chat != previous_social.squad_chat ||
+      social.guild_chat != previous_social.guild_chat;
   if (settings.auto_join_squads || settings.receive_squad_invites || settings.local_chat ||
       settings.whispers || settings.squad_chat || settings.guild_chat) {
     if (sessions_.guests_.save_social_settings(state_->identity, social)) {
@@ -674,6 +709,12 @@ void Session::handle_settings(const wire::ClientRequest& request, Feedback& feed
   }
   if (!loadouts.empty() || settings.auto_save || settings.auto_activate_bonus ||
       !settings.extra_fields.empty()) {
+    const auto previous_settings =
+        !loadouts.empty() && state_->ui_preferences.auto_switch_talents
+            ? std::optional<store::PlayerSettings>{sessions_.guests_.settings(state_->identity)}
+            : std::nullopt;
+    const auto& previous_loadouts =
+        previous_settings ? previous_settings->loadouts : std::vector<store::SavedLoadout>{};
     store::EconomyResult outcome;
     if (valid) {
       const auto key = state_->operation_key(request.sequence);
@@ -690,9 +731,56 @@ void Session::handle_settings(const wire::ClientRequest& request, Feedback& feed
         state_->hide_other_petals = *settings.hide_other_petals;
       }
       if (outcome.committed && !outcome.replayed && state_->ui_preferences.auto_switch_talents &&
-          loadouts.size() == 1 && loadouts[0].index < 5) {
-        sessions_.guests_.save_talent_preset(state_->identity, loadouts[0].index, std::nullopt,
-                                             false);
+          !loadouts.empty() && (!state_->is_split() || state_->active_split_part == 0)) {
+        constexpr std::uint32_t kMaxTalentPresetSlots = 20;
+        const bool other_setting_changed =
+            social_changed ||
+            (settings.hide_other_petals.has_value() &&
+             *settings.hide_other_petals != previous_hide_other_petals) ||
+            (previous_settings && settings.auto_save.has_value() &&
+             *settings.auto_save != previous_settings->auto_save) ||
+            (previous_settings && settings.auto_activate_bonus.has_value() &&
+             *settings.auto_activate_bonus != previous_settings->auto_activate_bonus) ||
+            (previous_settings && !settings.extra_fields.empty() &&
+             settings.extra_fields != previous_settings->extra_fields);
+        std::vector<std::uint32_t> changed;
+        for (const auto& next_loadout : loadouts) {
+          if (next_loadout.index >= kMaxTalentPresetSlots) continue;
+          const auto prev = std::ranges::find_if(previous_loadouts, [&](const auto& item) {
+            return item.index == next_loadout.index;
+          });
+          if (prev == previous_loadouts.end() || prev->equipment != next_loadout.equipment ||
+              prev->zoom != next_loadout.zoom) {
+            changed.push_back(next_loadout.index);
+          }
+        }
+        std::optional<std::uint32_t> target_slot;
+        if (changed.size() == 1) {
+          target_slot = changed[0];
+        } else if (!other_setting_changed) {
+          if (loadouts.size() == 1 && loadouts[0].index < kMaxTalentPresetSlots) {
+            target_slot = loadouts[0].index;
+          } else if (state_->selected_loadout < kMaxTalentPresetSlots) {
+            target_slot = state_->selected_loadout;
+          }
+        }
+        // Guard against a trailing auto-save SaveSettings packet arriving right after
+        // select_loadout already auto-saved the outgoing slot and switched talents.
+        if (target_slot && state_->last_auto_saved_loadout &&
+            *target_slot == *state_->last_auto_saved_loadout &&
+            *target_slot != state_->selected_loadout &&
+            (std::chrono::steady_clock::now() - state_->last_auto_saved_at) <
+                std::chrono::milliseconds(1500)) {
+          state_->last_auto_saved_loadout.reset();
+          target_slot.reset();
+        }
+        if (target_slot) {
+          if (sessions_.guests_.save_talent_preset(state_->identity, *target_slot, std::nullopt,
+                                                   true)) {
+            state_->ui_preferences.active_talent_preset = static_cast<int>(*target_slot);
+            state_->last_auto_saved_loadout.reset();
+          }
+        }
       }
     }
     feedback.settings_changed = true;
@@ -770,28 +858,37 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
       return available_petal(*sessions_.world_->catalog(), item);
     });
     const auto locked = state_->playing && state_->world
-                            ? state_->world->locked_bandage_slot(state_->account)
-                            : std::nullopt;
+                            ? state_->world->locked_equipment_slots(state_->account)
+                            : std::vector<std::size_t>{};
+    constexpr std::uint32_t kMaxTalentPresetSlots = 20;
     if (valid && request.command == client_command::select_loadout && loadout_index &&
-        *loadout_index < 5 && state_->ui_preferences.auto_switch_talents &&
+        *loadout_index < kMaxTalentPresetSlots && state_->ui_preferences.auto_switch_talents &&
         (!state_->is_split() || state_->active_split_part == 0)) {
       const auto saved_settings = sessions_.guests_.settings(state_->identity);
-      if (saved_settings.auto_save && state_->selected_loadout < 5 &&
+      if (saved_settings.auto_save && state_->selected_loadout < kMaxTalentPresetSlots &&
           state_->selected_loadout != *loadout_index) {
-        sessions_.guests_.save_talent_preset(state_->identity, state_->selected_loadout,
-                                             std::nullopt, false);
+        if (sessions_.guests_.save_talent_preset(state_->identity, state_->selected_loadout,
+                                                 std::nullopt, false)) {
+          state_->last_auto_saved_loadout = state_->selected_loadout;
+          state_->last_auto_saved_at = std::chrono::steady_clock::now();
+        }
       }
       const auto switched = sessions_.guests_.apply_talent_preset(
-          state_->identity, *loadout_index,
-          locked ? static_cast<std::uint32_t>(*locked + 1) : 0);
+          state_->identity, *loadout_index, locked_minimum_slots(locked));
       if (switched.committed) {
         state_->ui_preferences.active_talent_preset = static_cast<int>(*loadout_index);
+        state_->profile_version = std::max(state_->profile_version, switched.version);
         if (state_->world) {
           state_->world->enqueue_talents(state_->account,
                                          sessions_.guests_.talents(state_->identity));
         }
         clear_petal_slots(*state_, state_->pending_deletions);
         if (state_->is_split()) refresh_equipment();
+      } else if (state_->ui_preferences.active_talent_preset != -1) {
+        // Switching to a loadout with no saved talent preset clears the previously active preset
+        // so later edits on this loadout cannot accidentally overwrite the old loadout's preset.
+        state_->ui_preferences.active_talent_preset = -1;
+        sessions_.guests_.save_ui_preferences(state_->identity, state_->ui_preferences);
       }
     }
     if (state_->is_split()) {
@@ -805,7 +902,7 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
       if (valid) {
         outcome = sessions_.guests_.change_equipment(
             state_->identity, key, equipment_operation(request.command), items, loadout_index,
-            locked);
+            std::span<const std::size_t>{locked});
       } else {
         outcome.error = "invalid-equipment";
       }
@@ -918,7 +1015,7 @@ void Session::cycle_split_part() {
     state_->wire_handles[next.body] = state_->entity_handle;
   }
   state_->follow_pending = true;
-  state_->camera_glide = true;
+  state_->camera_glide_steps = 6;
   if (state_->last_input && state_->life.valid() && state_->world) {
     auto carried = *state_->last_input;
     const auto trigger_seq = state_->request_ack + 1;
@@ -964,7 +1061,7 @@ void Session::unsplit_session(bool preserve_active_position) {
     }
   }
   state_->follow_pending = true;
-  state_->camera_glide = true;
+  state_->camera_glide_steps = 0;
   if (state_->last_input && state_->life.valid() && state_->world) {
     auto carried = *state_->last_input;
     const auto trigger_seq = state_->request_ack + 1;
@@ -989,11 +1086,11 @@ bool Session::handle_split_talents(const wire::ClientRequest& request,
   if (active_idx == 0) {
     const auto key = state_->operation_key(request.sequence);
     const auto locked = state_->playing && state_->world
-                            ? state_->world->locked_bandage_slot(state_->account)
-                            : std::nullopt;
+                            ? state_->world->locked_equipment_slots(state_->account)
+                            : std::vector<std::size_t>{};
     const auto outcome = sessions_.guests_.change_talents(
         state_->identity, key, talent, request.command != client_command::refund_talent,
-        locked ? static_cast<std::uint32_t>(*locked + 1) : 0);
+        locked_minimum_slots(locked));
     if (outcome.committed) {
       const auto updated_talents = sessions_.guests_.talents(state_->identity);
       state_->split_parts[0].talents = updated_talents;
@@ -1033,8 +1130,8 @@ bool Session::handle_split_talents(const wire::ClientRequest& request,
       }
     }
     after.insert(*talent);
-    const auto level = core::level_from_experience(sessions_.guests_.experience(state_->identity));
-    if (!within_split_talent_budget(after, level)) {
+    const auto level = sessions_.guests_.level(state_->identity);
+    if (!sessions_.guests_.within_talent_budget(after, level)) {
       feedback.reject("insufficient-talent-points");
       feedback.profile_changed = true;
       return true;
@@ -1056,8 +1153,8 @@ bool Session::handle_split_talents(const wire::ClientRequest& request,
   }
   std::size_t new_slots = core::talent_effects(after).slots;
   if (state_->playing && state_->world) {
-    if (const auto locked = state_->world->locked_bandage_slot(part.account)) {
-      new_slots = std::max(new_slots, *locked + 1);
+    for (const auto locked : state_->world->locked_equipment_slots(part.account)) {
+      new_slots = std::max(new_slots, locked + 1);
     }
   }
   part.talents = std::move(after);
@@ -1078,14 +1175,14 @@ bool Session::handle_split_talents(const wire::ClientRequest& request,
     unsplit_session(true);
     if (p0_splitter) {
       const auto p0_locked = state_->playing && state_->world
-                                 ? state_->world->locked_bandage_slot(state_->account)
-                                 : std::nullopt;
+                                 ? state_->world->locked_equipment_slots(state_->account)
+                                 : std::vector<std::size_t>{};
       (void)sessions_.guests_.change_equipment(
           state_->identity, state_->operation_key(request.sequence) + ":unsplit",
           store::equipment_operation::unequip_to_inventory,
           {{p0_splitter->first, world::client_petal(world::Petal::splitter),
             static_cast<int>(p0_splitter->second)}},
-          std::nullopt, p0_locked);
+          std::nullopt, std::span<const std::size_t>{p0_locked});
       refresh_equipment();
     }
   }
@@ -1123,21 +1220,23 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
     }
   }
   const auto active_account = state_->active_account();
-  const auto locked = state_->playing && state_->world
-                          ? state_->world->locked_bandage_slot(active_account)
-                          : std::nullopt;
+  const auto locked_slots = state_->playing && state_->world
+                                ? state_->world->locked_equipment_slots(active_account)
+                                : std::vector<std::size_t>{};
   wire::Equipment after = state_->equipment;
-  std::optional<wire::Equipment::value_type> locked_item;
-  if (locked) {
-    if (*locked >= active_slots || !after[*locked].type) {
+  std::vector<std::pair<std::size_t, wire::Equipment::value_type>> locked_items;
+  for (const auto slot : locked_slots) {
+    if (slot >= active_slots || !after[slot].type) {
       feedback.reject("bandage-locked");
       return true;
     }
-    locked_item = after[*locked];
+    locked_items.emplace_back(slot, after[slot]);
     if (!loadout_index && std::ranges::any_of(items, [&](const auto& item) {
-          return item.slot == *locked;
+          return item.slot == slot;
         })) {
-      feedback.reject("bandage-locked");
+      feedback.reject(after[slot].type == world::client_petal(world::Petal::bandage)
+                          ? "bandage-locked"
+                          : "petal-locked");
       return true;
     }
   }
@@ -1165,18 +1264,27 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
   } else if (op == store::equipment_operation::select_loadout) {
     after = {};
     const auto owned = owned_inventory_counts(sessions_.guests_, state_->identity);
-    std::int64_t spare = 0;
-    if (locked_item) {
-      after[*locked] = *locked_item;
-      const auto found = owned.find({locked_item->type, static_cast<int>(locked_item->rarity)});
-      spare = (found == owned.end() ? 0 : found->second) - 1;
+    std::map<std::pair<std::uint32_t, int>, std::int64_t> spare_by_item;
+    for (const auto& [slot, item] : locked_items) {
+      after[slot] = item;
+      const auto key_pair = std::pair{item.type, static_cast<int>(item.rarity)};
+      auto [it, inserted] = spare_by_item.emplace(key_pair, 0);
+      if (inserted) {
+        const auto found = owned.find(key_pair);
+        it->second = found == owned.end() ? 0 : found->second;
+      }
+      --it->second;
     }
     for (const auto& item : items) {
-      if (locked_item && item.slot == *locked) continue;
-      if (locked_item && item.type == locked_item->type &&
-          static_cast<std::uint8_t>(item.rarity) == locked_item->rarity) {
-        if (spare <= 0) continue;
-        --spare;
+      if (std::ranges::any_of(locked_items, [&](const auto& entry) {
+            return entry.first == item.slot;
+          })) {
+        continue;
+      }
+      if (const auto found = spare_by_item.find({item.type, item.rarity});
+          found != spare_by_item.end()) {
+        if (found->second <= 0) continue;
+        --found->second;
       }
       set_slot(item.slot, item.type, item.rarity);
     }
@@ -1192,12 +1300,12 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
     const auto p0_splitter = find_primary_splitter(state_->split_parts[0].equipment, p0_slots);
     unsplit_session(true);
     const auto p0_locked = state_->playing && state_->world
-                               ? state_->world->locked_bandage_slot(state_->account)
-                               : std::nullopt;
+                               ? state_->world->locked_equipment_slots(state_->account)
+                               : std::vector<std::size_t>{};
     store::EconomyResult outcome;
     if (active_idx == 0) {
       outcome = sessions_.guests_.change_equipment(state_->identity, key, op, items, loadout_index,
-                                                   p0_locked);
+                                                   std::span<const std::size_t>{p0_locked});
       if (outcome.committed && !outcome.replayed && loadout_index) {
         state_->selected_loadout = static_cast<std::uint8_t>(*loadout_index);
       }
@@ -1205,7 +1313,7 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
       outcome = sessions_.guests_.change_equipment(
           state_->identity, key, store::equipment_operation::unequip_to_inventory,
           {{p0_splitter->first, splitter_type, static_cast<int>(p0_splitter->second)}},
-          std::nullopt, p0_locked);
+          std::nullopt, std::span<const std::size_t>{p0_locked});
     }
     refresh_equipment();
     if (!outcome.error.empty()) {
@@ -1231,8 +1339,9 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
     return true;
   }
   if (active_idx == 0) {
-    const auto outcome = sessions_.guests_.change_equipment(state_->identity, key, op, items,
-                                                            loadout_index, locked);
+    const auto outcome = sessions_.guests_.change_equipment(
+        state_->identity, key, op, items, loadout_index,
+        std::span<const std::size_t>{locked_slots});
     if (!outcome.committed) {
       feedback.reject(outcome.error);
       return true;
@@ -1286,12 +1395,14 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
     if (active_idx != 0) {
       const auto p0_slots = split_slots_for(*state_, 0);
       if (const auto p0_sp = find_primary_splitter(state_->split_parts[0].equipment, p0_slots)) {
+        const auto p0_locked = state_->playing && state_->world
+                                   ? state_->world->locked_equipment_slots(state_->account)
+                                   : std::vector<std::size_t>{};
         (void)sessions_.guests_.change_equipment(
             state_->identity, key + ":sync-rarity",
             store::equipment_operation::equip_from_inventory,
             {{p0_sp->first, splitter_type, static_cast<int>(next_rarity)}}, std::nullopt,
-            state_->playing && state_->world ? state_->world->locked_bandage_slot(state_->account)
-                                             : std::nullopt);
+            std::span<const std::size_t>{p0_locked});
       }
     }
     sync_split_world();

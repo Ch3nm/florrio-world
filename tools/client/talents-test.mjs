@@ -141,8 +141,22 @@ try {
   await expectTalents([], 'refund removes reverse dependencies');
   await until(labels, values => values.includes('238'), 'refunded TP');
 
+  const talentPoint = (id) => page.evaluate(({ layout, id }) => {
+    const x = Module.HEAPF32[(layout.globals.talentTreeX + layout.talents.treeStride * id) >>> 2];
+    const y = Module.HEAPF32[(layout.globals.talentTreeY + layout.talents.treeStride * id) >>> 2];
+    const delta = x - Module.HEAPF32[layout.globals.talentTreePan >>> 2];
+    return [350 + delta * 65 * (1 + y / 4) * 5 / 6,
+      423.5 + (delta * 65 * Math.tanh(delta * 0.325) + (5.5 - y) * 65) * 5 / 6];
+  }, { layout: runtimeLayout, id });
+
   const health = [12, 13, 14, 15, 16, 69, 70, 71, 99];
-  await hold(607, 485);
+  // Pan slightly left so the top-right Health node is clear of the preset buttons under X.
+  let healthPoint = await talentPoint(99);
+  for (let attempt = 0; attempt < 3 && healthPoint[0] > 520; ++attempt) {
+    await drag([480, 750], [330, 750]);
+    healthPoint = await talentPoint(99);
+  }
+  await hold(...healthPoint);
   await expectTalents(health, 'automatic Health prerequisites');
   await until(labels, values => values.includes(' 123k'), 'original health stat label');
   await page.screenshot({ path: path.join(output, 'health.png') });
@@ -152,18 +166,11 @@ try {
   assert.equal(sql('SELECT experience FROM profiles WHERE account=?', [token])[0][0], 1000000000000);
 
   // Drag the native tree horizontally to reveal the Loadout branch.
-  await page.mouse.move(400, 800);
-  await page.mouse.down();
-  await page.mouse.move(550, 550, {steps:20});
-  await page.mouse.up();
-  await page.waitForTimeout(500);
-  const loadoutPoint = await page.evaluate(layout => {
-    const x = Module.HEAPF32[(layout.globals.talentTreeX + layout.talents.treeStride * 11) >>> 2];
-    const y = Module.HEAPF32[(layout.globals.talentTreeY + layout.talents.treeStride * 11) >>> 2];
-    const delta = x - Module.HEAPF32[layout.globals.talentTreePan >>> 2];
-    return [350 + delta * 65 * (1 + y / 4) * 5 / 6,
-      423.5 + (delta * 65 * Math.tanh(delta * 0.325) + (5.5 - y) * 65) * 5 / 6];
-  }, runtimeLayout);
+  let loadoutPoint = await talentPoint(11);
+  for (let attempt = 0; attempt < 4 && loadoutPoint[0] < 170; ++attempt) {
+    await drag([240, 800], [480, 620]);
+    loadoutPoint = await talentPoint(11);
+  }
   await hold(...loadoutPoint);
   await expectTalents([7, 8, 9, 10, 11], 'all Loadout slots');
   await until(labels, values => values.includes('193'), 'Loadout TP cost');

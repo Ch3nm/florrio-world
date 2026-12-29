@@ -32,6 +32,9 @@ AccountResponse handle_rift_reward_request(std::string_view method, std::string_
   if (account.empty()) {
     return error(401, "invalid-token");
   }
+  if (is_account_banned(account, guests, sessions.unix_seconds())) {
+    return error(403, "account-banned");
+  }
   if (auto failure = validate_json_body(body, content_type, 1024)) return *failure;
   core::JsonValue input;
   try { input = core::parse_json(body); }

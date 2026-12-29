@@ -180,7 +180,7 @@ struct TransientStore {
   EconomyResult change_equipment(const std::string& token, const std::string& key,
                                  std::uint32_t operation, const std::vector<EquipmentEntry>& items,
                                  std::optional<std::uint32_t> loadout,
-                                 std::optional<std::size_t> locked_slot, OperationCache& cache) {
+                                 std::span<const std::size_t> locked_slots, OperationCache& cache) {
     auto* account = find(token);
     if (!account) {
       return rejected("unknown-account");
@@ -207,15 +207,18 @@ struct TransientStore {
       return *prior;
     }
     auto after = account->equipment;
-    std::optional<EquipmentEntry> locked;
-    if (locked_slot) {
-      if (*locked_slot >= account->slots() || !after.contains(*locked_slot)) {
+    std::vector<EquipmentEntry> locked_items;
+    locked_items.reserve(locked_slots.size());
+    for (const auto locked_slot : locked_slots) {
+      if (locked_slot >= account->slots() ||
+          !after.contains(static_cast<std::uint32_t>(locked_slot))) {
         return rejected("bandage-locked");
       }
-      locked = after.at(*locked_slot);
+      const auto& entry = after.at(static_cast<std::uint32_t>(locked_slot));
+      locked_items.push_back(entry);
       if (!loadout &&
-          std::ranges::any_of(items, [&](const auto& item) { return item.slot == *locked_slot; })) {
-        return rejected("bandage-locked");
+          std::ranges::any_of(items, [&](const auto& item) { return item.slot == locked_slot; })) {
+        return rejected(entry.type == 103 ? "bandage-locked" : "petal-locked");
       }
     }
     const auto matches = [&](const EquipmentEntry& expected) {
@@ -242,16 +245,26 @@ struct TransientStore {
       set({items[1].slot, items[0].type, items[0].rarity});
     } else if (operation == equipment_operation::select_loadout) {
       after.clear();
-      if (locked) {
-        set(*locked);
+      std::map<Item, std::int64_t> spare_by_item;
+      for (const auto& entry : locked_items) {
+        set(entry);
+        const Item key_item{entry.type, entry.rarity};
+        auto [it, inserted] = spare_by_item.emplace(key_item, 0);
+        if (inserted) {
+          it->second = account->inventory[key_item];
+        }
+        --it->second;
       }
-      auto spare = locked ? account->inventory[{locked->type, locked->rarity}] - 1 : 0;
       for (const auto& item : items) {
-        if (locked && item.slot == locked->slot) {
+        if (std::ranges::any_of(locked_items, [&](const auto& entry) {
+              return entry.slot == item.slot;
+            })) {
           continue;
         }
-        if (locked && item.type == locked->type && item.rarity == locked->rarity && spare-- <= 0) {
-          continue;
+        if (const auto found = spare_by_item.find({item.type, item.rarity});
+            found != spare_by_item.end()) {
+          if (found->second <= 0) continue;
+          --found->second;
         }
         set(item);
       }

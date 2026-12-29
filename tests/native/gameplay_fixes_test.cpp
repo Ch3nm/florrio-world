@@ -1,4 +1,5 @@
 #include "world/world_instance.hpp"
+#include "world/interactions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -328,8 +329,7 @@ void starfish_facing_with_lentil() {
 void non_extending_attack_petals_stay_neutral() {
   w::Loadout magic_support{};
   magic_support[0] = {w::Petal::orb, w::Rarity::ultra};
-  for (const auto kind : {w::Petal::yggdrasil,
-                          w::Petal::mark, w::Petal::ankh, w::Petal::magic_cotton,
+  for (const auto kind : {w::Petal::ankh, w::Petal::magic_cotton,
                           w::Petal::magic_bubble, w::Petal::amulet, w::Petal::basil,
                           w::Petal::lotus, w::Petal::rubber, w::Petal::compass,
                           w::Petal::stick,
@@ -368,7 +368,8 @@ void non_extending_attack_petals_stay_neutral() {
 }
 
 void extending_support_petals_follow_stance() {
-  for (const auto kind : {w::Petal::yucca, w::Petal::starfish,
+  for (const auto kind : {w::Petal::yggdrasil, w::Petal::mark,
+                          w::Petal::yucca, w::Petal::starfish,
                           w::Petal::beetle_egg, w::Petal::ant_egg}) {
     auto instance = world();
     const auto entity = petal(*instance, kind, {3065, 3000}, w::Rarity::ultra);
@@ -833,7 +834,7 @@ void crown_summon_and_mummy_totem_exclusion() {
   for (const auto& body : instance->bodies().snapshot()) {
     const auto* value = instance->profile(body.id);
     if (!value || value->mob != w::Mob::beetle_mummy || !value->owner.valid()) continue;
-    check(value->rarity == w::Rarity::mythic, "Unique Pharaoh Crown summons Mythic Mummy Beetles");
+    check(value->rarity == w::Rarity::ultra, "Unique Pharaoh Crown summons Ultra Mummy Beetles by default");
     summoned = true;
   }
   check(summoned, "Pharaoh Crown produces its summons");
@@ -2286,6 +2287,406 @@ void corrupted_digger_becomes_red_hostile_and_damageable() {
   }
 }
 
+void corruption_cancels_bandage_locks_unique_and_converts_beetles() {
+  // 1. Equipping ANY rarity Corruption while Bandage Undead immediately cancels undead and kills.
+  {
+    w::Loadout loadout{};
+    loadout[0] = {w::Petal::bandage, w::Rarity::ultra};
+    auto instance = world(loadout);
+    steps(*instance, 80);
+    const auto flower = player(*instance).body;
+    instance->profile(flower)->status.invulnerable_until = 0;
+    instance->profile(flower)->health = 1;
+    projectile_hit(*instance, flower, 1e6, true);
+    instance->step(.05);
+    check(instance->profile(flower)->status.undead(instance->elapsed()),
+          "fatal damage with Bandage enters Undead state");
+    loadout[1] = {w::Petal::corruption, w::Rarity::ultra};
+    instance->enqueue_loadout(core::AccountId(1), loadout);
+    instance->step(.05);
+    check(player(*instance).phase == sim::PlayerPhase::dead,
+          "equipping any Corruption while Bandage Undead immediately cancels undead and kills");
+  }
+  // 2. Unique Corruption aura cancels another player's active Bandage Undead immediately.
+  {
+    w::Loadout victim_loadout{};
+    victim_loadout[0] = {w::Petal::bandage, w::Rarity::ultra};
+    auto instance = world(victim_loadout);
+    steps(*instance, 80);
+    const auto victim_body = player(*instance).body;
+    const auto pos = instance->bodies().find(victim_body)->position;
+    instance->profile(victim_body)->status.invulnerable_until = 0;
+    instance->profile(victim_body)->health = 1;
+    projectile_hit(*instance, victim_body, 1e6, true);
+    instance->step(.05);
+    check(instance->profile(victim_body)->status.undead(instance->elapsed()),
+          "victim enters Bandage Undead before aura");
+    w::Loadout aura_loadout{};
+    aura_loadout[0] = {w::Petal::corruption, w::Rarity::unique};
+    instance->enqueue_loadout(core::AccountId(2), aura_loadout);
+    instance->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+    instance->step(.05);
+    const auto* holder = instance->players().find_account(core::AccountId(2));
+    instance->bodies().find(holder->body)->position = pos + core::Vec2{120, 0};
+    instance->step(.05);
+    check(player(*instance).phase == sim::PlayerPhase::dead,
+          "Unique Corruption aura immediately cancels nearby Bandage Undead and kills victim");
+  }
+  // 3. Unique Corruption can be equipped mid-run and locks its active slot while alive,
+  // whereas Eternal/Ultra stay unlockable.
+  {
+    w::Loadout q_loadout{};
+    q_loadout[2] = {w::Petal::basic, w::Rarity::common};
+    auto instance = world(q_loadout);
+    check(instance->locked_equipment_slots(core::AccountId(1)).empty(),
+          "Basic slot is unlocked before equipping Unique Corruption");
+    q_loadout[2] = {w::Petal::corruption, w::Rarity::unique};
+    instance->enqueue_loadout(core::AccountId(1), q_loadout);
+    // Same-tick pre-apply lock blocks immediate rapid unequip, while apply_pending_loadouts
+    // still commits the new Unique Corruption into slot 2!
+    const auto pending_locked = instance->locked_equipment_slots(core::AccountId(1));
+    check(std::ranges::find(pending_locked, 2) != pending_locked.end(),
+          "pending Unique Corruption equip immediately reports slot locked");
+    instance->step(.05);
+    const auto* committed = instance->loadout(core::AccountId(1));
+    check(committed && (*committed)[2].kind == w::Petal::corruption &&
+              (*committed)[2].rarity == w::Rarity::unique,
+          "equipping Unique Corruption into an existing slot commits cleanly");
+    const auto locked = instance->locked_equipment_slots(core::AccountId(1));
+    check(std::ranges::find(locked, 2) != locked.end(),
+          "Unique Corruption locks its active slot while alive");
+    // Attempting to unequip after it is active is blocked by apply_pending_loadouts.
+    q_loadout[2] = {};
+    instance->enqueue_loadout(core::AccountId(1), q_loadout);
+    instance->step(.05);
+    const auto* still_locked = instance->loadout(core::AccountId(1));
+    check(still_locked && (*still_locked)[2].kind == w::Petal::corruption &&
+              (*still_locked)[2].rarity == w::Rarity::unique,
+          "active Unique Corruption cannot be unequipped while alive");
+    w::Loadout et_loadout{};
+    et_loadout[2] = {w::Petal::corruption, w::Rarity::eternal};
+    auto other = world(et_loadout);
+    check(other->locked_equipment_slots(core::AccountId(1)).empty(),
+          "non-Unique Corruption does not lock its equipment slot");
+  }
+  // 4. Equipping and unequipping Corruption dynamically converts alive summoned Beetles.
+  {
+    w::Loadout egg_loadout{};
+    egg_loadout[0] = {w::Petal::beetle_egg, w::Rarity::ultra};
+    auto instance = world(egg_loadout);
+    steps(*instance, 2);
+    const auto egg = instance->petal_states().front().entity;
+    check(egg.valid(), "Beetle Egg materializes before hatching");
+    instance->profile(egg)->health = 0;
+    steps(*instance, 2);
+    core::EntityId summoned;
+    for (const auto& body : instance->bodies().snapshot()) {
+      const auto* value = instance->profile(body.id);
+      if (value && value->kind == w::EntityKind::mob && value->owner == core::AccountId(1) &&
+          value->mob == w::Mob::beetle) {
+        summoned = body.id;
+        break;
+      }
+    }
+    check(summoned.valid(), "Beetle Egg summons a normal Beetle without Corruption");
+    egg_loadout[1] = {w::Petal::corruption, w::Rarity::ultra};
+    instance->enqueue_loadout(core::AccountId(1), egg_loadout);
+    instance->step(.05);
+    check(instance->profile(summoned) &&
+              instance->profile(summoned)->mob == w::Mob::beetle_hel,
+          "equipping Corruption converts living summoned Beetles into Hel Beetles");
+    egg_loadout[1] = {};
+    instance->enqueue_loadout(core::AccountId(1), egg_loadout);
+    instance->step(.05);
+    check(instance->profile(summoned) &&
+              instance->profile(summoned)->mob == w::Mob::beetle,
+          "unequipping Corruption converts living summoned Hel Beetles back into normal Beetles");
+  }
+}
+
+void bandage_dead_clears_skin_and_effect_after_unrevivable() {
+  w::Loadout loadout{};
+  loadout[0] = {w::Petal::bandage, w::Rarity::common};
+  auto instance = world(loadout);
+  steps(*instance, 80);
+  const auto flower = player(*instance).body;
+  instance->profile(flower)->status.invulnerable_until = 0;
+  instance->profile(flower)->health = 1;
+  projectile_hit(*instance, flower, 1e6, true);
+  instance->step(.05);
+  check(instance->profile(flower)->status.undead(instance->elapsed()),
+        "Common Bandage activates Undead state");
+  // Let Bandage Undead expire into death.
+  steps(*instance, 60);
+  check(player(*instance).phase == sim::PlayerPhase::dead,
+        "player dies when Bandage Undead duration expires");
+  const auto during = instance->view(flower);
+  check(during && (during->appearance_flags & 32768u) != 0 && (during->effect_flags & 20u) == 20u,
+        "dead Bandage flower displays purple unrevivable skin and effect while blocked");
+  // Advance past the unrevivable duration (Common Bandage = 30s).
+  steps(*instance, 620);
+  const auto after = instance->view(flower);
+  check(after && (after->appearance_flags & 32768u) == 0 && (after->effect_flags & 20u) == 0,
+        "dead Bandage flower clears BOTH skin and effect bits after unrevivable timer expires");
+}
+
+void square_and_crown_summon_caps_prevent_infinite_summon() {
+  // 1. Square holds reload while its 1 summon is alive and never infinitely summons.
+  {
+    w::Loadout loadout{};
+    loadout[0] = {w::Petal::square, w::Rarity::common};
+    auto instance = world(loadout);
+    steps(*instance, 160);
+    std::vector<core::EntityId> squares;
+    for (const auto& body : instance->bodies().snapshot()) {
+      const auto* value = instance->profile(body.id);
+      if (value && value->kind == w::EntityKind::mob && value->owner == core::AccountId(1) &&
+          value->mob == w::Mob::square) {
+        squares.push_back(body.id);
+      }
+    }
+    check(squares.size() == 1, "Square summons at most one Square per slot while alive");
+    // Advance past Common Square's 60s reload while its summon is still alive: must stay at 1!
+    steps(*instance, 1300);
+    std::size_t still_count = 0;
+    for (const auto& body : instance->bodies().snapshot()) {
+      const auto* value = instance->profile(body.id);
+      if (value && value->kind == w::EntityKind::mob && value->owner == core::AccountId(1) &&
+          value->mob == w::Mob::square) {
+        ++still_count;
+      }
+    }
+    check(still_count == 1, "Square must hold reload instead of infinitely summoning");
+    // Defeat the Square; slot must then reload (60s) and summon a replacement.
+    instance->erase_entity(squares.front());
+    steps(*instance, 1300);
+    std::size_t replaced = 0;
+    for (const auto& body : instance->bodies().snapshot()) {
+      const auto* value = instance->profile(body.id);
+      if (value && value->kind == w::EntityKind::mob && value->owner == core::AccountId(1) &&
+          value->mob == w::Mob::square) {
+        ++replaced;
+      }
+    }
+    check(replaced == 1, "Square resumes reloading and summons a replacement after its summon dies");
+  }
+  // 2. Pharaoh Crown respects live crown_summon_rarity tuning and maxAliveSummons cap.
+  {
+    auto instance = world();
+    auto tuning = instance->gameplay_tuning();
+    tuning.crown_summon_rarity = 7;  // Super
+    instance->set_gameplay_tuning(tuning);
+    petal(*instance, w::Petal::pharaoh_crown, {3065, 3000}, w::Rarity::unique);
+    steps(*instance, 40);
+    std::size_t mummies = 0;
+    for (const auto& body : instance->bodies().snapshot()) {
+      const auto* value = instance->profile(body.id);
+      if (value && value->mob == w::Mob::beetle_mummy && value->owner == core::AccountId(1)) {
+        check(value->rarity == w::Rarity::super,
+              "Pharaoh Crown respects live crown_summon_rarity GameplayTuning");
+        ++mummies;
+      }
+    }
+    check(mummies >= 1 && mummies <= 6, "Pharaoh Crown stays within maxAliveSummons cap");
+  }
+}
+
+void physics_orbit_moon_mass_and_moon_ygg_distant_revive() {
+  // 1. Orbit spring stays stable and tight across dt=0.01/0.03/0.05 over 2.0s without overshoot oscillation.
+  for (const double dt : {0.01, 0.03, 0.05}) {
+    core::Vec2 pos{0, 0};
+    core::Vec2 vel{0, 0};
+    const core::Vec2 target{400, 0};
+    double prev_dist = 400.0;
+    const int ticks = static_cast<int>(std::round(2.0 / dt));
+    for (int i = 0; i < ticks; ++i) {
+      pos = w::advance_orbit_spring(pos, target, vel, dt, 1.8, 18.0);
+      const double dist = (target - pos).length();
+      check(std::isfinite(dist) && dist < 450.0,
+            "tuned orbit spring must never diverge or overshoot wildly");
+      if (i * dt > 0.5) check(dist <= prev_dist + 25.0, "tuned orbit spring settles smoothly");
+      prev_dist = dist;
+    }
+    check((target - pos).length() < 5.0, "tuned orbit spring converges tightly onto target");
+  }
+  // 2. Moon + Yggdrasil revives a distant dead ally near the Moon anchor.
+  {
+    w::Loadout healer_loadout{};
+    healer_loadout[0] = {w::Petal::moon, w::Rarity::ultra};
+    healer_loadout[1] = {w::Petal::yggdrasil, w::Rarity::ultra};
+    auto instance = world(healer_loadout);
+    instance->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+    instance->step(.05);
+    const auto ally_life = instance->players().find_account(core::AccountId(2))->life;
+    const auto ally_body = instance->players().find_account(core::AccountId(2))->body;
+    const auto healer_pos = instance->bodies().find(player(*instance).body)->position;
+    instance->enqueue_kill(ally_life);
+    instance->step(.05);
+    check(instance->players().find_account(core::AccountId(2))->phase == sim::PlayerPhase::dead,
+          "ally must be dead before distant Moon+Ygg revive");
+    // Place dead ally at distance 240 (beyond normal flower attack reach, within Moon+Ygg reach).
+    instance->bodies().find(ally_body)->position = healer_pos + core::Vec2{240, 0};
+    instance->enqueue_input(core::ConnectionId(1), player(*instance).life,
+                            {1, sim::input_attack_bit, 0.0, 0, 255, 1});
+    // Yggdrasil takes 5.0s activation time after reaching the corpse.
+    steps(*instance, 160);
+    check(instance->players().find_account(core::AccountId(2))->phase == sim::PlayerPhase::alive,
+          "Moon + Yggdrasil must revive a distant dead teammate");
+  }
+}
+
+void silverfish_carried_garbage_respects_walls() {
+  auto walled = w::GardenMap::load_from_text(R"({
+    "schema":"world.compiled-map/1","mapId":"fixture","source":{"sha256":"test"},
+    "grid":{"width":32,"height":32,"tileWidth":64},
+    "bounds":{"minX":0,"minY":0,"maxX":2048,"maxY":2048},
+    "playableRegion":{"minX":0,"minY":0,"maxX":2048,"maxY":2048},
+    "spawn":[500,1000],
+    "collision":[[[900,0],[1000,0],[1000,2048],[900,2048]]],
+    "spawnAreas":[],"checkpoints":[],"warps":[],
+    "respawnAreas":[{"x":400,"y":900,"width":200,"height":200,"center":[500,1000],
+                    "shape":{"kind":"rectangle","points":[[400,900],[600,900],[600,1100],[400,1100]]}}]
+  })");
+  w::WorldInstance instance(core::WorldInstanceId(88), std::move(walled), 7, catalog());
+  instance.enqueue_loadout(core::AccountId(1), {});
+  instance.enqueue_join(core::AccountId(1), core::ConnectionId(1));
+  instance.enqueue_fixture("empty");
+  instance.step(.05);
+  // Spawn a Silverfish (small) and a larger Garbage near the wall at x=900.
+  const auto sf = instance.spawn_mob_from_catalog(w::Mob::silverfish, w::Rarity::common, {760, 1000});
+  const auto gb = instance.spawn_mob_from_catalog(w::Mob::garbage, w::Rarity::rare, {810, 1000});
+  instance.profile(sf)->damage = 0;
+  instance.profile(gb)->damage = 0;
+  // Place player on the other side of the wall so Silverfish tries to push toward x=900.
+  instance.bodies().find(instance.players().find_account(core::AccountId(1))->body)->position =
+      {1200, 1000};
+  for (int i = 0; i < 60; ++i) {
+    instance.step(.05);
+    const auto* gb_body = instance.bodies().find(gb);
+    const auto* gb_prof = instance.profile(gb);
+    if (gb_body && gb_prof) {
+      check(!instance.map().mob_blocked(gb_body->position, gb_prof->radius) &&
+                gb_body->position.x < 900.0,
+            "Silverfish-carried Garbage must never clip into or cross a solid wall");
+    }
+  }
+}
+
+void configurable_summon_size_and_corruption_pvp() {
+  // 1. Summon size multiplier scales egg hatchlings & Pharaoh Crown Mummy Beetles.
+  {
+    w::Loadout eq{};
+    eq[0] = {w::Petal::beetle_egg, w::Rarity::common};
+    auto base_world = world(eq);
+    auto base_tuning = base_world->gameplay_tuning();
+    base_tuning.summon_size_multiplier = 1.0;
+    base_world->set_gameplay_tuning(base_tuning);
+    steps(*base_world, 8);
+    const auto egg1 = base_world->petal_slot_status(player(*base_world).life)[0].petals[0];
+    base_world->profile(egg1)->health = 0;
+    base_world->step(.05);
+    double radius_1x = 0;
+    for (const auto& body : base_world->bodies().snapshot()) {
+      const auto* p = base_world->profile(body.id);
+      if (p && p->kind == w::EntityKind::mob && p->mob == w::Mob::beetle && p->owner.valid()) {
+        radius_1x = p->radius;
+      }
+    }
+
+    auto big_world = world(eq);
+    auto big_tuning = big_world->gameplay_tuning();
+    big_tuning.summon_size_multiplier = 2.5;
+    big_world->set_gameplay_tuning(big_tuning);
+    steps(*big_world, 8);
+    const auto egg2 = big_world->petal_slot_status(player(*big_world).life)[0].petals[0];
+    big_world->profile(egg2)->health = 0;
+    big_world->step(.05);
+    double radius_25x = 0;
+    for (const auto& body : big_world->bodies().snapshot()) {
+      const auto* p = big_world->profile(body.id);
+      if (p && p->kind == w::EntityKind::mob && p->mob == w::Mob::beetle && p->owner.valid()) {
+        radius_25x = p->radius;
+      }
+    }
+    check(radius_1x > 0 && radius_25x > radius_1x * 2.0,
+          "summon_size_multiplier must scale summoned mob radius");
+  }
+
+  // 2. Ultra/Super direct Corruption PvP toggle & min-level gate + Eternal aura radius.
+  {
+    w::Loadout corr_eq{};
+    corr_eq[0] = {w::Petal::corruption, w::Rarity::ultra};
+    corr_eq[1] = {w::Petal::basic, w::Rarity::common};
+    auto instance = world(corr_eq);
+    instance->enqueue_level(core::AccountId(1), 30);
+    instance->enqueue_level(core::AccountId(2), 25);
+    instance->enqueue_level(core::AccountId(3), 10);
+    instance->enqueue_loadout(core::AccountId(2), {});
+    instance->enqueue_loadout(core::AccountId(3), {});
+    instance->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+    instance->enqueue_join(core::AccountId(3), core::ConnectionId(3));
+    steps(*instance, 2);
+
+    const auto p1 = instance->players().find_account(core::AccountId(1))->body;
+    const auto p2 = instance->players().find_account(core::AccountId(2))->body;
+    const auto p3 = instance->players().find_account(core::AccountId(3))->body;
+    const auto center = instance->bodies().find(p1)->position;
+    instance->bodies().find(p2)->position = center + core::Vec2{400, 0};
+    instance->bodies().find(p3)->position = center + core::Vec2{800, 0};
+
+    // Default: Ultra Corruption PvP is OFF.
+    {
+      w::InteractionRules rules(*instance);
+      check(!rules.pvp_target(core::AccountId(1), *instance->profile(p2)) &&
+                !rules.pvp_target(core::AccountId(2), *instance->profile(p1)) &&
+                instance->locked_equipment_slots(core::AccountId(1)).empty(),
+            "Ultra Corruption PvP must remain disabled by default");
+    }
+
+    // Turn ON Ultra Corruption PvP with min level 20.
+    auto tuning = instance->gameplay_tuning();
+    tuning.ultra_corruption_pvp_enabled = true;
+    tuning.corruption_pvp_min_level = 20;
+    instance->set_gameplay_tuning(tuning);
+    steps(*instance, 1);
+    {
+      w::InteractionRules rules(*instance);
+      check(rules.pvp_target(core::AccountId(1), *instance->profile(p2)) &&
+                rules.pvp_target(core::AccountId(2), *instance->profile(p1)),
+            "Enabled Ultra Corruption must allow bidirectional PvP against Lv>=20 players");
+      check(!rules.pvp_target(core::AccountId(1), *instance->profile(p3)) &&
+                !rules.pvp_target(core::AccountId(3), *instance->profile(p1)),
+            "Enabled Ultra Corruption must respect corruption_pvp_min_level");
+      check(!instance->locked_equipment_slots(core::AccountId(1)).empty(),
+            "Enabled Ultra Corruption must lock its slot when unique_corruption_locks_slot is on");
+    }
+
+    // Eternal Corruption aura toggle & custom aura radius (600 units).
+    w::Loadout et_eq{};
+    et_eq[0] = {w::Petal::corruption, w::Rarity::eternal};
+    auto et_world = world(et_eq);
+    et_world->enqueue_loadout(core::AccountId(2), {});
+    et_world->enqueue_loadout(core::AccountId(3), {});
+    et_world->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+    et_world->enqueue_join(core::AccountId(3), core::ConnectionId(3));
+    steps(*et_world, 2);
+    const auto e1 = et_world->players().find_account(core::AccountId(1))->body;
+    const auto e2 = et_world->players().find_account(core::AccountId(2))->body;
+    const auto e3 = et_world->players().find_account(core::AccountId(3))->body;
+    const auto ec = et_world->bodies().find(e1)->position;
+    et_world->bodies().find(e2)->position = ec + core::Vec2{450, 0};
+    et_world->bodies().find(e3)->position = ec + core::Vec2{900, 0};
+    auto et_tuning = et_world->gameplay_tuning();
+    et_tuning.eternal_corruption_pvp_enabled = true;
+    et_tuning.corruption_aura_radius = 600.0;
+    et_world->set_gameplay_tuning(et_tuning);
+    steps(*et_world, 2);
+    check(et_world->profile(e2)->status.corrupted_until > et_world->elapsed() &&
+              et_world->profile(e3)->status.corrupted_until <= et_world->elapsed(),
+          "Enabled Eternal Corruption must apply corruption aura within configurable aura radius");
+  }
+}
+
 int main() {
   florr::world::WorldInstance::enable_event_diagnostics();
   try {
@@ -2330,6 +2731,12 @@ int main() {
     ghost_requires_matching_goggles_for_combat_and_collision();
     corrupted_moon_pvp_and_plank_bonus();
     corrupted_digger_becomes_red_hostile_and_damageable();
+    corruption_cancels_bandage_locks_unique_and_converts_beetles();
+    bandage_dead_clears_skin_and_effect_after_unrevivable();
+    square_and_crown_summon_caps_prevent_infinite_summon();
+    physics_orbit_moon_mass_and_moon_ygg_distant_revive();
+    silverfish_carried_garbage_respects_walls();
+    configurable_summon_size_and_corruption_pvp();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

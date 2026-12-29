@@ -48,6 +48,7 @@ std::unique_ptr<w::WorldInstance> make_world(
     std::shared_ptr<const w::WorldCatalog> content = catalog()) {
   auto result = std::make_unique<w::WorldInstance>(core::WorldInstanceId(91), fixture_map(),
                                                   7, content);
+  result->set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
   result->enqueue_loadout(core::AccountId(1), loadout);
   result->enqueue_level(core::AccountId(1), 55);
   result->enqueue_join(core::AccountId(1), core::ConnectionId(1));

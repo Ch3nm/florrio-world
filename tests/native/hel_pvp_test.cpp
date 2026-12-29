@@ -183,13 +183,19 @@ void petal_collision_impulses() {
           world->step(.03);
           const auto displacement = world->bodies().find(target)->position - origin;
           const auto impulse = world->profile(target)->knockback;
-          const double weight = radius * radius /
-                                (radius * radius + target_radius * target_radius);
-          const double expected = enemy && speed > 0 ? 2 * speed * 1000 * weight + 200 : 0;
+          const auto tuning = world->gameplay_tuning();
+          const double petal_mass = radius * radius * tuning.petal_mass_multiplier;
+          const double target_mass = target_radius * target_radius;
+          const double weight = petal_mass / (petal_mass + target_mass);
+          const double expected =
+              enemy && speed > 0
+                  ? (1.0 + tuning.player_restitution) * speed * 1000 * weight +
+                        tuning.player_base_kick
+                  : 0;
           require(near(impulse.x, expected) && near(impulse.y, 0) &&
                       near(displacement.x, enemy ? 5 * weight : 0) &&
                       near(displacement.y, 0),
-                  "PvP petals use radius-squared collision response; own and cooperative petals phase");
+                  "PvP petals use effective-mass collision response; own and cooperative petals phase");
           require(near(damage(*world, target, attacker), enemy ? 2 : 0) &&
                       hit_count(*world, target, attacker) == (enemy ? 1u : 0u),
                   "petal collision impulses preserve one reduced PvP damage exchange");

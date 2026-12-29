@@ -138,8 +138,8 @@ void identities_and_restart(const std::filesystem::path& path) {
             "A restart restores the full inventory without old pickup animations or claims");
   }
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 49 &&
-              inspect.scalar("SELECT count(*) FROM schema_migrations") == 49 &&
+  require(inspect.scalar("PRAGMA user_version") == 50 &&
+              inspect.scalar("SELECT count(*) FROM schema_migrations") == 50 &&
               inspect.scalar(operation_tables) == 0,
           "Pickup claims and notices must stay out of the save");
 }
@@ -184,8 +184,8 @@ void retire_operation_tables(const std::filesystem::path& path) {
       "DROP TABLE hel_confinement; DELETE FROM schema_migrations WHERE version>=31; PRAGMA user_version=30;");
   for (int attempt = 0; attempt < 2; ++attempt) {
     Guests migrated(path);
-    require(control.scalar("PRAGMA user_version") == 49 &&
-                control.scalar("SELECT count(*) FROM schema_migrations") == 49 &&
+    require(control.scalar("PRAGMA user_version") == 50 &&
+                control.scalar("SELECT count(*) FROM schema_migrations") == 50 &&
                 control.scalar(operation_tables) == 0 &&
                 control.scalar("SELECT count(*) FROM pragma_foreign_key_check") == 0,
             "Migration retires all five tables, their indexes and triggers exactly once");
@@ -1132,7 +1132,7 @@ void native_preferences_migration(const std::filesystem::path& path) {
               migrated.settings(token).hide_other_petals,
           "Schema 22 upgrades preserve old preferences and enable raw native settings");
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 49 &&
+  require(inspect.scalar("PRAGMA user_version") == 50 &&
               inspect.scalar("SELECT count(*) FROM schema_migrations WHERE version=23") == 1,
           "Native settings migration commits its version and checksum once");
 }
@@ -1178,7 +1178,7 @@ void visited_maps_migration(const std::filesystem::path& path) {
               migrated.settings(token).loadouts.empty(),
           "Schema 9 migration restores Garden and the current/checkpoint maps without inventing presets");
   Database inspect(path);
-  require(inspect.scalar("PRAGMA user_version") == 49 &&
+  require(inspect.scalar("PRAGMA user_version") == 50 &&
               inspect.scalar("SELECT count(*) FROM schema_migrations WHERE version=10") == 1,
           "Map and saved-loadout migration commits its schema version and checksum once");
 }
@@ -1395,6 +1395,18 @@ void talent_presets_and_ui_preferences(const std::filesystem::path& path) {
                 guests.ui_preferences(token).active_talent_preset == -1 &&
                 guests.talent_presets(token).size() == 2,
             "Deleting active preset must remove row and reset active slot");
+    // Second-bank loadouts (slots 10..19) must save, load, and reject out-of-range slot 20.
+    require(guests.save_talent_preset(token, 14, florr::core::TalentSet{32, 33}, false) &&
+                guests.save_talent_preset(token, 19, florr::core::TalentSet{7, 12}, true) &&
+                !guests.save_talent_preset(token, 20, florr::core::TalentSet{}, false) &&
+                guests.ui_preferences(token).active_talent_preset == 19 &&
+                guests.apply_talent_preset(token, 14).committed &&
+                guests.talents(token) == florr::core::TalentSet{32, 33} &&
+                guests.ui_preferences(token).active_talent_preset == 14 &&
+                guests.delete_talent_preset(token, 14) &&
+                guests.delete_talent_preset(token, 19) &&
+                guests.ui_preferences(token).active_talent_preset == -1,
+            "Talent presets must support all 20 native loadout slots (0..19) and reject >=20");
   }
   {
     Guests reopened(path);

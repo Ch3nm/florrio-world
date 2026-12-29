@@ -816,7 +816,7 @@ TransferOperation WorldRouter::transfer_to(core::AccountId account,
                                            std::string destination,
                                            std::string destination_point, std::string key,
                                            std::optional<core::Vec2> position, bool immediate,
-                                           bool bypass_hel_lock) {
+                                           bool bypass_hel_lock, bool allow_dead) {
   if (stepping_) throw std::logic_error("Transfer requires a simulation boundary");
   if (key.empty()) {
     key = "transfer-" + std::to_string(next_operation_++);
@@ -865,7 +865,12 @@ TransferOperation WorldRouter::transfer_to(core::AccountId account,
   if (!bypass_hel_lock && destination != "hel" && hel_locked(account)) {
     return reject(TransferReason::hel_locked);
   }
-  const auto snapshot = source->transfer_snapshot(account);
+  const auto* source_player = source->players().find_account(account);
+  const bool transferring_dead =
+      allow_dead && source_player && source_player->phase == sim::PlayerPhase::dead;
+  const auto snapshot = transferring_dead
+                            ? source->dead_transfer_snapshot(account, expected_life)
+                            : source->transfer_snapshot(account);
   if (!snapshot || snapshot->life != expected_life || snapshot->connection != connection) {
     return reject(TransferReason::stale_life_or_controller);
   }
@@ -897,19 +902,28 @@ TransferOperation WorldRouter::transfer_to(core::AccountId account,
     origin = found->position;
   }
   const auto map_point = safe_point(target->map(), origin);
-  const auto reserved =
-      map_point ? target->available_transfer_point(account, *map_point) : std::nullopt;
+  auto reserved =
+      map_point ? target->available_transfer_point(account, *map_point, false) : std::nullopt;
+  bool allow_overlap = false;
+  if (!reserved && transferring_dead && map_point) {
+    reserved = target->available_transfer_point(account, *map_point, true);
+    allow_overlap = reserved.has_value();
+  }
   if (!reserved) {
     return reject(TransferReason::destination_blocked);
   }
   result.phase = TransferPhase::reserved;
-  if (!source->detach_transfer(account, expected_life)) {
+  const bool detached = transferring_dead
+                            ? source->detach_dead_transfer(account, expected_life)
+                            : source->detach_transfer(account, expected_life);
+  if (!detached) {
     return reject(TransferReason::source_changed);
   }
   result.phase = TransferPhase::detached;
-  if (!target->accept_transfer(*snapshot, *reserved)) {
-    const auto fallback = source->available_transfer_point(account, snapshot->position);
-    if (!fallback || !source->accept_transfer(*snapshot, *fallback)) {
+  if (!target->accept_transfer(*snapshot, *reserved, allow_overlap)) {
+    const auto fallback =
+        source->available_transfer_point(account, snapshot->position, transferring_dead);
+    if (!fallback || !source->accept_transfer(*snapshot, *fallback, transferring_dead)) {
       throw std::runtime_error("Transfer rollback could not restore the reserved source");
     }
     result.phase = TransferPhase::rolled_back;
@@ -1110,7 +1124,6 @@ void WorldRouter::finish_step(std::exception_ptr error) {
   pending_levels_.clear();
   if (error) std::rethrow_exception(error);
   update_marks();
-  update_termite_mounds();
   prune_private_worlds();
   // Keep pooled private-world samples for the window after their instances close.
   std::erase_if(map_timings_, [&](const auto& item) {
@@ -1199,6 +1212,7 @@ void WorldRouter::finish_step(std::exception_ptr error) {
     warp_ingress_.erase(trigger.account);
     warp_armed_[trigger.account] = false;
   }
+  update_termite_mounds();
 }
 void WorldRouter::enqueue_level(core::AccountId account, std::uint32_t level) {
   if (!account.valid() || level < 1 || level > core::level_experience_thresholds.size()) {

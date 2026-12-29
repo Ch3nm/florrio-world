@@ -331,18 +331,27 @@ std::optional<core::Vec2> find_spawn_point(const world::GardenMap& map, core::Ve
            map.reachable(point, wall_radius);
   };
   if (valid(origin)) return origin;
-  const std::array<double, 4> radii{
-      std::max(30.0, clearance * 0.5),
-      std::max(60.0, clearance + 10.0),
-      std::max(100.0, clearance + 60.0),
-      std::max(160.0, clearance + 120.0),
+  const std::array<double, 9> radii{
+      16.0,
+      32.0,
+      48.0,
+      std::max(64.0, clearance * 0.5),
+      std::max(80.0, clearance + 8.0),
+      std::max(110.0, clearance + 36.0),
+      std::max(140.0, clearance + 72.0),
+      std::max(180.0, clearance + 120.0),
+      std::max(240.0, clearance + 180.0),
   };
   constexpr double kPi = 3.14159265358979323846;
   for (const double r : radii) {
-    for (int step = 0; step < 12; ++step) {
-      const double angle = (2.0 * kPi * step) / 12.0;
+    for (int step = 0; step < 24; ++step) {
+      const double angle = (2.0 * kPi * step) / 24.0;
       const core::Vec2 candidate{origin.x + std::cos(angle) * r, origin.y + std::sin(angle) * r};
-      if (valid(candidate)) return candidate;
+      // Require clear line of sight from the admin's position so !spawn never
+      // jumps across a wall into a neighboring room or tunnel.
+      if (valid(candidate) && map.has_line_of_sight(origin, candidate)) {
+        return candidate;
+      }
     }
   }
   return std::nullopt;
@@ -438,7 +447,9 @@ bool Sessions::handle_admin_chat_command(LogicalSession& state, std::string_view
       return true;
     }
     core::Vec2 origin{state.entity_x, state.entity_y};
-    if (const auto* player = instance->players().find_account(state.account)) {
+    if (const auto* active_body = state.body.valid() ? instance->bodies().find(state.body) : nullptr) {
+      origin = active_body->position;
+    } else if (const auto* player = instance->players().find_account(state.account)) {
       if (const auto* body = instance->bodies().find(player->body)) {
         origin = body->position;
       }

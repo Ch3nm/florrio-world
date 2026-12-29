@@ -1,6 +1,7 @@
 #include "world/world_instance.hpp"
 
 #include "world/combat_math.hpp"
+#include "world/interactions.hpp"
 #include "world/petals/action.hpp"
 
 #include <algorithm>
@@ -36,8 +37,8 @@ TalentEffects WorldInstance::talent_stats(core::AccountId account) const {
   }
   const auto found = talents_.find(account);
   auto result = found == talents_.end() ? TalentEffects{} : found->second.effects;
-  if (const auto locked = locked_bandage_slot(account)) {
-    result.slots = std::max(result.slots, *locked + 1);
+  for (const auto locked : locked_equipment_slots(account)) {
+    result.slots = std::max(result.slots, locked + 1);
   }
   return result;
 }
@@ -51,6 +52,58 @@ std::optional<std::size_t> WorldInstance::locked_bandage_slot(core::AccountId ac
     return flower->status.undead_slot;
   }
   return {};
+}
+
+std::vector<std::size_t> WorldInstance::locked_equipment_slots(core::AccountId account) const {
+  std::vector<std::size_t> slots;
+  if (const auto bandage = locked_bandage_slot(account)) {
+    slots.push_back(*bandage);
+  }
+  if (tick_tuning_.unique_corruption_locks_slot) {
+    bool any_alive = false;
+    auto inspect_part = [&](core::AccountId part_account) {
+      const auto* player = players_.find_account(part_account);
+      if (!player || player->phase != sim::PlayerPhase::alive) return;
+      any_alive = true;
+      for (const auto index : petal_indices(player->life)) {
+        const auto& slot = petal_slots_[index];
+        if (!slot.mimic && slot.kind == Petal::corruption && corruption_pvp_enabled(slot.rarity) &&
+            slot.loadout_slot < active_loadout_slots) {
+          slots.push_back(slot.loadout_slot);
+        }
+      }
+    };
+    const auto parts = split_parts(account);
+    if (parts.empty()) {
+      inspect_part(account);
+    } else {
+      for (const auto part : parts) {
+        inspect_part(part);
+      }
+    }
+    if (any_alive) {
+      if (const auto pending = pending_loadouts_.find(account); pending != pending_loadouts_.end()) {
+        std::size_t active_slots = 5;
+        if (catalog_->rift_mode()) {
+          if (const auto found = rift_slots_.find(account); found != rift_slots_.end()) {
+            active_slots = found->second;
+          }
+        } else if (const auto found = talents_.find(account); found != talents_.end()) {
+          active_slots = found->second.effects.slots;
+        }
+        active_slots = std::min(active_slots, active_loadout_slots);
+        for (std::size_t i = 0; i < active_slots; ++i) {
+          const auto& item = pending->second[i];
+          if (item.kind == Petal::corruption && corruption_pvp_enabled(item.rarity)) {
+            slots.push_back(i);
+          }
+        }
+      }
+    }
+  }
+  std::ranges::sort(slots);
+  slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+  return slots;
 }
 
 void WorldInstance::resize_loadout(core::AccountId account, std::size_t before,
@@ -480,7 +533,7 @@ void WorldInstance::apply_pending_talents() {
     }
     const auto previous_slots = talent_stats(account).slots;
     talents_.insert_or_assign(account, ActiveTalents(talents));
-    if (locked_bandage_slot(account)) {
+    if (!locked_equipment_slots(account).empty()) {
       resize_loadout(account, previous_slots, talent_stats(account).slots);
     }
     if (const auto* player = players_.find_account(account);
@@ -555,8 +608,40 @@ void WorldInstance::apply_pending_loadouts() {
   // Apply committed account loadouts at a tick boundary; unchanged slots keep
   // their health/reload timers, so swapping cannot heal unrelated petals.
   for (auto& [account, next] : pending_loadouts_) {
-    if (const auto locked = locked_bandage_slot(account)) {
-      next[*locked] = initial_loadout(account)[*locked];
+    // Only preserve slots that are ALREADY locked in active petal_slots_ (or Bandage Undead).
+    // Do NOT inspect pending_loadouts_ here, otherwise equipping Unique Corruption into an
+    // unlocked slot for the first time would overwrite it back to the previous petal!
+    std::vector<std::size_t> active_locked;
+    if (const auto bandage = locked_bandage_slot(account)) {
+      active_locked.push_back(*bandage);
+    }
+    if (tick_tuning_.unique_corruption_locks_slot) {
+      const auto collect_active = [&](core::AccountId part_account) {
+        const auto* part_player = players_.find_account(part_account);
+        if (!part_player || part_player->phase != sim::PlayerPhase::alive) return;
+        for (const auto index : petal_indices(part_player->life)) {
+          const auto& slot = petal_slots_[index];
+          if (!slot.mimic && slot.kind == Petal::corruption &&
+              corruption_pvp_enabled(slot.rarity) && slot.loadout_slot < active_loadout_slots) {
+            active_locked.push_back(slot.loadout_slot);
+          }
+        }
+      };
+      const auto parts = split_parts(account);
+      if (parts.empty()) {
+        collect_active(account);
+      } else {
+        for (const auto part : parts) collect_active(part);
+      }
+      std::ranges::sort(active_locked);
+      active_locked.erase(std::unique(active_locked.begin(), active_locked.end()),
+                          active_locked.end());
+    }
+    if (!active_locked.empty()) {
+      const auto current = initial_loadout(account);
+      for (const auto locked : active_locked) {
+        next[locked] = current[locked];
+      }
     }
     const auto* player = players_.find_account(account);
     const auto* body = player ? store_.find(player->body) : nullptr;
@@ -605,6 +690,14 @@ void WorldInstance::apply_pending_loadouts() {
       }
       space_equipped_petals(player->life, 0, true);
       resolve_mimics(player->life, /*swapped=*/true);
+      sync_summoned_beetles(player->life);
+      if (tick_tuning_.unique_corruption_cancels_bandage &&
+          InteractionRules(*this).corrupted(player->life)) {
+        if (auto* flower = profile(player->body); flower && flower->status.undead(elapsed_)) {
+          flower->status.undead_until = elapsed_;
+          flower->health = 0;
+        }
+      }
       if (ankh_teleport) {
         teleport_to_ankh(player->life, *ankh_teleport);
       }

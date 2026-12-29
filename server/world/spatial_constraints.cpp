@@ -161,18 +161,30 @@ std::optional<core::Vec2> WorldInstance::free_near(core::Vec2 position, double r
   position.x = std::clamp(position.x, bounds.min_x + clearance, bounds.max_x - clearance);
   position.y = std::clamp(position.y, bounds.min_y + clearance, bounds.max_y - clearance);
   const double stride = std::max(player_radius, radius);
-  for (unsigned ring = 0; ring <= 16; ++ring) {
-    const unsigned count = ring == 0 ? 1 : 16 * ring;
-    for (unsigned sample = 0; sample < count; ++sample) {
-      const double angle = tau * sample / count;
-      const auto candidate =
-          position + core::Vec2{std::cos(angle), std::sin(angle)} * (stride * ring);
-      if (position_available(candidate, radius, ignore, index, underground_worm)) {
-        return candidate;
+  const auto search = [&](bool require_los) -> std::optional<core::Vec2> {
+    for (unsigned ring = 0; ring <= 16; ++ring) {
+      const unsigned count = ring == 0 ? 1 : 16 * ring;
+      for (unsigned sample = 0; sample < count; ++sample) {
+        const double angle = tau * sample / count;
+        const auto candidate =
+            position + core::Vec2{std::cos(angle), std::sin(angle)} * (stride * ring);
+        if (require_los && !map_->has_line_of_sight(position, candidate)) {
+          continue;
+        }
+        if (position_available(candidate, radius, ignore, index, underground_worm)) {
+          return candidate;
+        }
       }
     }
+    return {};
+  };
+  // Prefer same-side-of-wall placement so summons, segments and evacuations never
+  // pop across thin walls into neighboring rooms. Fall back only when the origin
+  // itself is embedded inside terrain and has no line of sight.
+  if (!map_->blocked(position, 0)) {
+    if (const auto same_room = search(true)) return same_room;
   }
-  return {};
+  return search(false);
 }
 
 std::optional<WorldInstance::MobPlacement> WorldInstance::plan_mob_spawn(
@@ -357,13 +369,28 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
       return 0.25;
     return 1.0;
   };
+  const auto effective_mass = [&](const EntityProfile& value) {
+    double density = 1.0;
+    if (value.kind == EntityKind::mob) {
+      density = tick_tuning_.mob_mass_multiplier;
+    } else if (value.kind == EntityKind::petal) {
+      if (value.petal == Petal::moon) {
+        density = tick_tuning_.moon_mass_multiplier;
+      } else if (value.petal == Petal::heavy) {
+        density = tick_tuning_.heavy_mass_multiplier;
+      } else {
+        density = tick_tuning_.petal_mass_multiplier;
+      }
+    }
+    return value.radius * value.radius * density;
+  };
   const auto flower_kick = [&](const ContactBody& flower, const ContactBody& other) {
     if (flower.profile->kind != EntityKind::player) return 0.0;
-    // Sewers fits the base kick to 200 units/s and the exported Rubber +1.5
-    // to an additive 1500 units/s, independently of the reflection term.
-    double kick = 200;
-    if (other.profile->kind == EntityKind::player ||
-        flower.profile->status.undead(elapsed_) || petals_disabled(flower.body->life)) return kick;
+    if (other.profile->kind == EntityKind::player) {
+      return tick_tuning_.player_player_kick;
+    }
+    double kick = tick_tuning_.player_base_kick;
+    if (flower.profile->status.undead(elapsed_) || petals_disabled(flower.body->life)) return kick;
     for (const auto index : petal_indices(flower.body->life)) {
       const auto& slot = petal_slots_[index];
       // Rubber's collision bonus remains active during its reload.
@@ -423,10 +450,8 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
         continue;
       }
       const bool mass_path = left.collider.dynamic && right.collider.dynamic;
-      // Radius-squared weighting is consistent with the recorded separation
-      // and velocity-change samples (docs/recording/sewers-knockback.md).
-      const double effective_a = a.radius * a.radius;
-      const double effective_b = b.radius * b.radius;
+      const double effective_a = effective_mass(a);
+      const double effective_b = effective_mass(b);
       const double total = effective_a + effective_b;
       const double weight_a = effective_b / total;
       const double weight_b = effective_a / total;
@@ -435,8 +460,12 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
       // as other contacts in a crowd keep the bodies overlapping.
       const double normal_velocity = (left.velocity - right.velocity).dot(normal);
       const double incoming = distance > 0 ? std::max(0.0, normal_velocity) : 0;
-      const double response_a = 2 * incoming * (mass_path ? weight_a : 1);
-      const double response_b = 2 * incoming * (mass_path ? weight_b : 1);
+      const bool involves_player =
+          a.kind == EntityKind::player || b.kind == EntityKind::player;
+      const double impulse_factor =
+          involves_player ? (1.0 + tick_tuning_.player_restitution) : 2.0;
+      const double response_a = impulse_factor * incoming * (mass_path ? weight_a : 1);
+      const double response_b = impulse_factor * incoming * (mass_path ? weight_b : 1);
       const double received_a = response_scale(left, right);
       const double received_b = response_scale(right, left);
       // Both impulses use the pair's velocities before either has been updated.
@@ -486,15 +515,70 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
   for (const auto* entry : bodies) {
     if (entry->spatial_dirty) refresh_entity_query_entry(entry->body->id);
   }
+  for (const auto& [entity, brain] : mob_brains_) {
+    if (brain.carrier.valid()) {
+      constrain_carried_mob(brain.carrier, entity);
+    }
+  }
+}
+
+bool WorldInstance::corruption_pvp_enabled(Rarity rarity) const {
+  switch (rarity) {
+    case Rarity::ultra:
+      return tick_tuning_.ultra_corruption_pvp_enabled;
+    case Rarity::super:
+      return tick_tuning_.super_corruption_pvp_enabled;
+    case Rarity::eternal:
+      return tick_tuning_.eternal_corruption_pvp_enabled;
+    case Rarity::unique:
+      return tick_tuning_.unique_corruption_pvp_enabled;
+    default:
+      return false;
+  }
 }
 
 bool WorldInstance::has_unique_corruption(core::LifeId life) const {
-  if (!life.valid()) return false;
+  if (!life.valid() || petals_disabled(life, Petal::corruption)) return false;
   for (const auto index : petal_indices(life)) {
     const auto& slot = petal_slots_[index];
     if (slot.owner_life == life && slot.kind == Petal::corruption &&
-        slot.rarity == Rarity::unique) {
-      return !petals_disabled(life, Petal::corruption);
+        corruption_pvp_enabled(slot.rarity)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool WorldInstance::has_direct_pvp_corruption(core::LifeId life) const {
+  if (!life.valid() ||
+      (!tick_tuning_.ultra_corruption_pvp_enabled && !tick_tuning_.super_corruption_pvp_enabled) ||
+      petals_disabled(life, Petal::corruption)) {
+    return false;
+  }
+  for (const auto index : petal_indices(life)) {
+    const auto& slot = petal_slots_[index];
+    if (slot.owner_life == life && slot.kind == Petal::corruption &&
+        ((slot.rarity == Rarity::ultra && tick_tuning_.ultra_corruption_pvp_enabled) ||
+         (slot.rarity == Rarity::super && tick_tuning_.super_corruption_pvp_enabled))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool WorldInstance::has_aura_pvp_corruption(core::LifeId life) const {
+  if (!life.valid() ||
+      (!tick_tuning_.eternal_corruption_pvp_enabled &&
+       !tick_tuning_.unique_corruption_pvp_enabled) ||
+      petals_disabled(life, Petal::corruption)) {
+    return false;
+  }
+  for (const auto index : petal_indices(life)) {
+    const auto& slot = petal_slots_[index];
+    if (slot.owner_life == life && slot.kind == Petal::corruption &&
+        ((slot.rarity == Rarity::eternal && tick_tuning_.eternal_corruption_pvp_enabled) ||
+         (slot.rarity == Rarity::unique && tick_tuning_.unique_corruption_pvp_enabled))) {
+      return true;
     }
   }
   return false;
@@ -513,6 +597,7 @@ void WorldInstance::refresh_relic_auras() {
     return;
   }
   InteractionRules interactions(*this);
+  const double relic_radius_sq = tick_tuning_.relic_aura_radius * tick_tuning_.relic_aura_radius;
   for (const auto aura_life : relic_sources) {
     const auto* source = players_.find_life(aura_life);
     const auto* source_body = source ? store_.find(source->body) : nullptr;
@@ -532,7 +617,7 @@ void WorldInstance::refresh_relic_auras() {
       if (!body || !candidate || candidate->health <= 0) {
         continue;
       }
-      if ((body->position - source_body->position).squared_length() <= 2000 * 2000 &&
+      if ((body->position - source_body->position).squared_length() <= relic_radius_sq &&
           interactions.shares_damage(*source_profile, *candidate)) {
         relic_aura_lives_.insert(player.life);
       }
@@ -541,24 +626,45 @@ void WorldInstance::refresh_relic_auras() {
 }
 
 void WorldInstance::apply_unique_corruption_aura() {
-  std::vector<core::LifeId> sources;
+  std::vector<core::LifeId> aura_sources;
   for (const auto& slot : petal_slots_) {
-    if (slot.kind == Petal::corruption && slot.rarity == Rarity::unique &&
-        !petals_disabled(slot.owner_life, Petal::corruption)) {
-      sources.push_back(slot.owner_life);
+    if (slot.kind != Petal::corruption || !corruption_pvp_enabled(slot.rarity) ||
+        petals_disabled(slot.owner_life, Petal::corruption)) {
+      continue;
+    }
+    if (tick_tuning_.unique_corruption_cancels_bandage) {
+      if (const auto* wearer = players_.find_life(slot.owner_life);
+          wearer && wearer->phase == sim::PlayerPhase::alive) {
+        if (auto* wearer_profile = profile(wearer->body);
+            wearer_profile && wearer_profile->status.undead(elapsed_)) {
+          wearer_profile->status.undead_until = elapsed_;
+          wearer_profile->health = 0;
+        }
+      }
+    }
+    if (slot.rarity == Rarity::unique || slot.rarity == Rarity::eternal) {
+      aura_sources.push_back(slot.owner_life);
     }
   }
-  if (sources.empty()) {
+  if (aura_sources.empty()) {
     return;
   }
-  constexpr double aura_radius = 1200.0;
+  std::ranges::sort(aura_sources);
+  aura_sources.erase(std::unique(aura_sources.begin(), aura_sources.end()), aura_sources.end());
+  const double aura_radius = tick_tuning_.corruption_aura_radius;
   constexpr double duration = 1.0;
-  for (const auto source_life : sources) {
+  for (const auto source_life : aura_sources) {
     const auto* source = players_.find_life(source_life);
     const auto* source_body = source ? store_.find(source->body) : nullptr;
-    const auto* source_profile = source ? profile(source->body) : nullptr;
+    auto* source_profile = source ? profile(source->body) : nullptr;
     if (!source || source->phase != sim::PlayerPhase::alive || !source_body || !source_profile ||
-        source_profile->health <= 0) {
+        (source_profile->health <= 0 && !source_profile->status.undead(elapsed_))) {
+      continue;
+    }
+    if (tick_tuning_.unique_corruption_cancels_bandage &&
+        source_profile->status.undead(elapsed_)) {
+      source_profile->status.undead_until = elapsed_;
+      source_profile->health = 0;
       continue;
     }
     for (const auto& [account, other] : players_.present()) {
@@ -568,7 +674,8 @@ void WorldInstance::apply_unique_corruption_aura() {
       }
       const auto* other_body = store_.find(other.body);
       auto* other_flower = profile(other.body);
-      if (!other_body || !other_body->alive || !other_flower || other_flower->health <= 0 ||
+      if (!other_body || !other_body->alive || !other_flower ||
+          (other_flower->health <= 0 && !other_flower->status.undead(elapsed_)) ||
           map_->petals_disabled(other_body->position)) {
         continue;
       }
@@ -598,9 +705,11 @@ void WorldInstance::apply_unique_corruption_aura() {
           std::max(other_flower->status.corrupted_until, elapsed_ + duration);
       other_flower->status.corrupted_duration =
           std::max(other_flower->status.corrupted_duration, duration);
-      corrupt_summoned_beetles(other.life);
-      if (other_flower->status.undead(elapsed_)) {
+      sync_summoned_beetles(other.life);
+      if (tick_tuning_.unique_corruption_cancels_bandage &&
+          other_flower->status.undead(elapsed_)) {
         other_flower->status.undead_until = elapsed_;
+        other_flower->health = 0;
       }
     }
   }
@@ -610,7 +719,12 @@ std::uint32_t WorldInstance::flower_appearance(core::LifeId life) const {
   const auto* player = players_.find_life(life);
   const auto* flower = player ? profile(player->body) : nullptr;
   if (player && player->phase == sim::PlayerPhase::dead) {
-    return flower ? flower->death_appearance_flags : 0;
+    std::uint32_t flags = flower ? flower->death_appearance_flags : 0;
+    const auto found = unrevivable_until_.find(player->account);
+    if (found == unrevivable_until_.end() || found->second <= elapsed_) {
+      flags &= ~32768u;
+    }
+    return flags;
   }
   std::uint32_t flags = flower && flower->status.undead_until > 0 ? 32768 : 0;
   if (flower && flower->status.corrupted_until > elapsed_) flags |= 512;

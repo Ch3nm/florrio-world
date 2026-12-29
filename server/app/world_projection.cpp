@@ -1007,7 +1007,7 @@ std::vector<Bytes> world_baseline_records(LogicalSession& state, PhaseDurations&
     }
     state.last_split_handles = std::move(split_handles);
     state.follow_pending = false;
-    state.camera_glide = false;
+    state.camera_glide_steps = 0;
     state.world_baseline = true;
   }
   return records;
@@ -1057,6 +1057,18 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
     }
     const bool known = previous_entity != state.last_entities.end() && previous_entity->first == id;
     auto* last = known ? &previous_entity->second : nullptr;
+    if (last && last->kind == world::EntityKind::mob && entity->kind == world::EntityKind::mob &&
+        last->mob != entity->mob) {
+      // Recreate the wire handle when a mob transforms (e.g. Beetle <-> Hel Beetle)
+      // so client.wasm installs the new mob renderer cleanly on the same frame.
+      if (wire_handle != state.wire_handles.end() && wire_handle->first == id) {
+        deleted.push_back(wire_handle->second);
+        wire_handle = state.wire_handles.erase(wire_handle);
+      }
+      previous_entity = state.last_entities.erase(previous_entity);
+      state.retiring_entities.erase(id);
+      last = nullptr;
+    }
     if (!last) {
       newly_visible.push_back(id);
     }
@@ -1299,16 +1311,17 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
     if (const auto* body = player_body) {
       float next_x = static_cast<float>(body->position.x);
       float next_y = static_cast<float>(body->position.y);
-      if (state.camera_glide) {
+      if (state.camera_glide_steps > 0) {
         const float dx = next_x - state.entity_x;
         const float dy = next_y - state.entity_y;
         const float dist = std::hypot(dx, dy);
-        if (dist <= 2.0f || dist > 4000.0f) {
-          state.camera_glide = false;
+        if (dist <= 2.0f || dist > 4000.0f || state.camera_glide_steps == 1) {
+          state.camera_glide_steps = 0;
         } else {
           constexpr float alpha = 0.45f;
           next_x = state.entity_x + dx * alpha;
           next_y = state.entity_y + dy * alpha;
+          --state.camera_glide_steps;
         }
       }
       const bool x_changed = state.entity_x != next_x;

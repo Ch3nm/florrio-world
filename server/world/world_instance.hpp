@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/gameplay_tuning.hpp"
 #include "core/id.hpp"
 #include "core/rng.hpp"
 #include "core/spatial.hpp"
@@ -25,6 +26,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -41,7 +43,8 @@ class WallClock;
 namespace florr::world {
 
 core::Vec2 advance_orbit_spring(core::Vec2 position, core::Vec2 target, core::Vec2& velocity,
-                                double dt);
+                                double dt, double attraction_scale = 1.0,
+                                double max_factor = 5.0);
 [[nodiscard]] core::Vec2 player_view_extents(double vision_delta, double camera_zoom);
 
 // Deterministic synthetic identities for Soul Splitter secondary flowers (part 1..2).
@@ -132,6 +135,10 @@ struct SpawnAreaStatus {
   std::uint64_t successful_spawns{};
   std::string id;
   std::uint64_t blocked_attempts{}, unsupported_spawns{}, rare_spawns{};
+  std::size_t default_capacity{};
+  double effective_difficulty{};
+  double effective_extra_spawn_delay{};
+  bool has_override{};
 };
 
 struct RareMobPosition {
@@ -169,6 +176,10 @@ struct TransferPlayer {
   // completed Hel run's score into another map or a later return.
   core::WorldInstanceId hel_score_instance;
   std::uint64_t hel_score{};
+  bool dead{};
+  std::uint32_t death_appearance_flags{};
+  std::optional<std::pair<Mob, Rarity>> killer_mob;
+  bool poison_death{};
 };
 
 // Simulation emits these only after a Mark finishes on its corpse. The owner
@@ -276,14 +287,20 @@ class WorldInstance {
   [[nodiscard]] std::optional<TransferPlayer> transfer_snapshot(core::AccountId account) const;
   [[nodiscard]] std::optional<TransferPlayer> mark_transfer_snapshot(
       core::AccountId account, core::LifeId expected_life) const;
+  [[nodiscard]] std::optional<TransferPlayer> dead_transfer_snapshot(
+      core::AccountId account, core::LifeId expected_life) const;
   [[nodiscard]] std::optional<core::Vec2> available_mark_spawn(core::AccountId account);
   bool mark_respawn(core::LifeId life, std::optional<core::Vec2> reserved = {});
-  [[nodiscard]] bool can_receive_transfer(core::AccountId account, core::Vec2 position) const;
+  [[nodiscard]] bool can_receive_transfer(core::AccountId account, core::Vec2 position,
+                                          bool allow_overlap = false) const;
   [[nodiscard]] std::optional<core::Vec2> available_transfer_point(core::AccountId account,
-                                                                  core::Vec2 position);
+                                                                  core::Vec2 position,
+                                                                  bool allow_overlap = false);
   bool detach_transfer(core::AccountId account, core::LifeId expected_life);
   bool detach_mark_transfer(core::AccountId account, core::LifeId expected_life);
-  bool accept_transfer(const TransferPlayer& player, core::Vec2 position);
+  bool detach_dead_transfer(core::AccountId account, core::LifeId expected_life);
+  bool accept_transfer(const TransferPlayer& player, core::Vec2 position,
+                       bool allow_overlap = false);
   [[nodiscard]] const auto& termite_mound_ids() const { return termite_mound_ids_; }
   [[nodiscard]] bool has_living_wild_termite() const;
   bool populate_termite_mound(Rarity rarity);
@@ -371,9 +388,31 @@ class WorldInstance {
   }
   void set_spawn_area_settings(std::uint32_t area_per_mob,
                                std::map<std::string, std::uint32_t> overrides);
+  void set_gameplay_tuning(const core::GameplayTuning& tuning) {
+    if (!tuning.valid()) {
+      throw std::invalid_argument("Invalid gameplay tuning");
+    }
+    {
+      std::lock_guard lock(gameplay_tuning_->mutex);
+      gameplay_tuning_->value = tuning;
+    }
+    tick_tuning_ = tuning;
+    refresh_spawn_capacities();
+  }
+  [[nodiscard]] core::GameplayTuning gameplay_tuning() const {
+    std::lock_guard lock(gameplay_tuning_->mutex);
+    return gameplay_tuning_->value;
+  }
+  [[nodiscard]] std::uint32_t effective_area_per_mob() const {
+    const auto custom = spawn_area_settings_->overrides.find(map_->map_id());
+    return custom == spawn_area_settings_->overrides.end() ? spawn_area_settings_->area_per_mob
+                                                           : custom->second;
+  }
   void share_spawn_settings(const WorldInstance& primary) {
     super_spawn_settings_ = primary.super_spawn_settings_;
     spawn_area_settings_ = primary.spawn_area_settings_;
+    gameplay_tuning_ = primary.gameplay_tuning_;
+    tick_tuning_ = gameplay_tuning();
     refresh_spawn_capacities();
   }
   using PickupHandler = std::function<bool(core::AccountId, const DroppedItem&)>;
@@ -392,6 +431,7 @@ class WorldInstance {
   void set_rift_slots(core::AccountId account, std::size_t slots);
   [[nodiscard]] TalentEffects talent_stats(core::AccountId account) const;
   [[nodiscard]] std::optional<std::size_t> locked_bandage_slot(core::AccountId account) const;
+  [[nodiscard]] std::vector<std::size_t> locked_equipment_slots(core::AccountId account) const;
   [[nodiscard]] const TalentSet& player_talents(core::AccountId account) const;
   [[nodiscard]] std::uint32_t player_level(core::AccountId account) const;
   [[nodiscard]] const Loadout* loadout(core::AccountId account) const;
@@ -477,6 +517,8 @@ class WorldInstance {
                                                       core::Vec2 position, std::size_t count);
   std::size_t despawn_mobs(std::span<const core::EntityId> heads);
   std::size_t clear_wild_mobs(bool include_rare = false);
+  std::size_t trim_excess_spawn_mobs(std::optional<std::string_view> area_id = std::nullopt,
+                                     bool include_rare = false);
   std::size_t clear_drops(bool include_map_pickups = false);
   bool kill_player(core::AccountId account);
   bool heal_or_revive_player(core::AccountId account);
@@ -510,6 +552,9 @@ class WorldInstance {
   [[nodiscard]] std::string digest() const;
   [[nodiscard]] std::size_t spawn_area_count() const { return spawn_slots_.size(); }
   [[nodiscard]] std::vector<SpawnAreaStatus> spawn_area_status() const;
+  [[nodiscard]] const MapSpawnArea* spawn_area_at(std::size_t index) const {
+    return index < spawn_slots_.size() ? spawn_slots_[index].area : nullptr;
+  }
   [[nodiscard]] std::vector<RareMobPosition> rare_mobs() const;
   [[nodiscard]] std::map<Mob, double> super_cooldowns() const;
 
@@ -715,6 +760,9 @@ class WorldInstance {
   void launch_petal(PetalAction& action);
   void summon_from_petal(PetalAction& action);
   void corrupt_summoned_beetles(core::LifeId life);
+  void sync_summoned_beetles(core::LifeId life);
+  void constrain_carried_mob(core::EntityId carrier_id, core::EntityId carried_id,
+                             EntityQuery* query = nullptr);
   void update_contact_petal(PetalAction& action);
   void apply_lasers(const std::vector<core::EntityId>& laser_sources, double dt);
   void apply_monstera_healing(std::vector<core::EntityId>& monstera_sources, double dt);
@@ -795,15 +843,20 @@ class WorldInstance {
   core::EntityId spawn_mob_near(Mob kind, Rarity rarity, core::Vec2 position,
                                 double radius_scale = 1.0);
   [[nodiscard]] std::uint32_t flower_appearance(core::LifeId life) const;
+  [[nodiscard]] bool corruption_pvp_enabled(Rarity rarity) const;
   [[nodiscard]] bool has_unique_corruption(core::LifeId life) const;
+  [[nodiscard]] bool has_direct_pvp_corruption(core::LifeId life) const;
+  [[nodiscard]] bool has_aura_pvp_corruption(core::LifeId life) const;
   void refresh_relic_auras();
   void apply_unique_corruption_aura();
   void apply_fixture(fixtures::Kind kind);
   void rebuild_snapshot();
   std::optional<core::Vec2> available_spawn(core::AccountId account = {});
+  enum class TransferSnapshotMode : std::uint8_t { alive, marked, dead };
   std::optional<TransferPlayer> transfer_snapshot_impl(core::AccountId account,
-      core::LifeId expected_life, bool marked) const;
-  bool detach_transfer_impl(core::AccountId account, core::LifeId expected_life, bool marked);
+      core::LifeId expected_life, TransferSnapshotMode mode) const;
+  bool detach_transfer_impl(core::AccountId account, core::LifeId expected_life,
+                            TransferSnapshotMode mode);
   std::optional<core::Vec2> safe_near(core::Vec2 center, double radius,
                                       const MapShape* region = nullptr,
                                       core::EntityId ignore = {}) const;
@@ -1003,7 +1056,11 @@ class WorldInstance {
     const MapSpawnArea* area{};
     double next_spawn{};
     std::size_t capacity{};
+    std::size_t default_capacity{};
     std::size_t population{};
+    double effective_difficulty{};
+    double effective_extra_spawn_delay{};
+    bool has_override{};
     std::uint64_t attempted_positions{};
     std::uint64_t successful_spawns{};
     std::uint64_t blocked_attempts{}, unsupported_spawns{}, rare_spawns{};
@@ -1029,6 +1086,12 @@ class WorldInstance {
     std::map<std::uint32_t, std::uint32_t> overrides;
   };
   std::shared_ptr<SuperSpawnSettings> super_spawn_settings_ = std::make_shared<SuperSpawnSettings>();
+  struct SharedGameplayTuning {
+    mutable std::mutex mutex;
+    core::GameplayTuning value;
+  };
+  std::shared_ptr<SharedGameplayTuning> gameplay_tuning_ = std::make_shared<SharedGameplayTuning>();
+  core::GameplayTuning tick_tuning_{};
   // A Pyramid shift can reassign spawn areas even to manually placed mobs.
   // Track natural origin by entity identity across those changes.
   std::set<core::EntityId> rare_mob_ids_;

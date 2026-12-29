@@ -494,9 +494,12 @@ void termite_mound_projection(florr::store::Guests& guests,
   const auto* player = garden.players().find_account(account);
   garden.spawn_mob_from_catalog(world::Mob::termite_mound, world::Rarity::legendary,
                                garden.bodies().find(player->body)->position);
-  router.step(0.001);
+  router.step(0.05);
+  check(router.world_for(account) == &garden,
+        "Mound touch must start portal-style charging before transferring authority");
+  router.step(1.0);
   auto* inside = router.world_for(account);
-  check(inside != &garden, "Mound touch did not transfer authority");
+  check(inside != &garden, "Completed mound portal charge did not transfer authority");
   const auto listing = florr::net::public_mobs("/world/mobs", sessions, *catalog);
   check(listing.status == 200, "Mob map listing must remain available during a mound encounter");
   const auto maps = core::parse_json(listing.body);
@@ -548,7 +551,8 @@ void termite_mound_projection(florr::store::Guests& guests,
     garden.bodies().find(outside->body)->position = garden.spawn_point();
     const auto entrance = garden.spawn_mob_from_catalog(
         world::Mob::termite_mound, world::Rarity::legendary, garden.spawn_point());
-    router.step(.001);
+    router.step(.05);
+    router.step(1.0);
     current.tick();
     current.receipt(static_cast<std::uint32_t>(current.state().at("tick").as_integer()));
     if (router.world_for(account) == &garden) {

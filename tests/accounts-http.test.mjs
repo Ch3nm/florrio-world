@@ -169,9 +169,9 @@ test(
         await fetch(host.url + 'world/accounts/talent-presets', { headers: authHeaders })
       ).json();
       assert.equal(initialPresets.activeSlot, -1);
-      assert.equal(initialPresets.slots.length, 5);
+      assert.equal(initialPresets.slots.length, 20);
       assert.ok(initialPresets.slots.every((s) => !s.saved && s.count === 0));
-      assert.equal((await post('talent-presets', { action: 'save', slot: 5 }, authHeaders)).status, 400);
+      assert.equal((await post('talent-presets', { action: 'save', slot: 20 }, authHeaders)).status, 400);
       assert.equal((await post('talent-presets', { action: 'bogus', slot: 0 }, authHeaders)).status, 400);
       assert.equal((await post('talent-presets', { action: 'load', slot: 4 }, authHeaders)).status, 404);
       const savedPreset0 = await post('talent-presets', { action: 'save', slot: 0 }, authHeaders);

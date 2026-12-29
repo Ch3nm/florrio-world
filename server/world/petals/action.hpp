@@ -60,11 +60,15 @@ inline core::Vec2 cluster_offset(std::size_t copy, std::size_t copies, double ra
 }
 
 inline core::Vec2 advance_scaled_orbit(core::Vec2 position, core::Vec2 target,
-                                       core::Vec2& velocity, double dt, double scale) {
-  if (scale == 1) return advance_orbit_spring(position, target, velocity, dt);
+                                       core::Vec2& velocity, double dt, double scale,
+                                       double attraction_scale = 1.0, double max_factor = 5.0) {
+  if (scale == 1) {
+    return advance_orbit_spring(position, target, velocity, dt, attraction_scale, max_factor);
+  }
   // Integrate in unscaled units so Titan's ring can keep up with its angular speed.
   auto local_velocity = velocity * (1 / scale);
-  const auto offset = advance_orbit_spring({}, (target - position) * (1 / scale), local_velocity, dt);
+  const auto offset = advance_orbit_spring({}, (target - position) * (1 / scale), local_velocity,
+                                           dt, attraction_scale, max_factor);
   velocity = local_velocity * scale;
   return position + offset * scale;
 }
@@ -141,6 +145,8 @@ struct WorldInstance::PetalAction {
   double dt;
   bool activate;
   PetalPass& pass;
+  double attraction_scale{1.0};
+  double max_attraction_factor{5.0};
   core::EntityId missile_target{};
 
   [[nodiscard]] core::Vec2 radial_heading() const;
@@ -150,7 +156,8 @@ struct WorldInstance::PetalAction {
     slot.start_reload(slot.reload_seconds * life_stats.reload_multiplier);
   }
   void advance_orbit() const {
-    body->position = advance_orbit_spring(body->position, orbit_target, value->orbit_velocity, dt);
+    body->position = advance_orbit_spring(body->position, orbit_target, value->orbit_velocity, dt,
+                                          attraction_scale, max_attraction_factor);
   }
   bool ready() const { return activate && slot.active_seconds + 1e-9 >= slot.activation_seconds; }
 };
@@ -161,6 +168,10 @@ struct PetalOwnerContext {
   double scale{1};
   const sim::PlayerRecord* player{};
   double self_healing{1}, ally_healing{1};
+  const sim::Body* anchor{nullptr};
+  double anchor_radius{limits::player_radius};
+  double attraction_scale{1.0};
+  double max_attraction_factor{5.0};
 };
 
 struct WorldInstance::SupportAction {
@@ -176,7 +187,9 @@ struct WorldInstance::SupportAction {
   double activation_seconds() const { return rules ? rules->activation_seconds.value_or(0) : 0; }
   double search_radius() const { return behavior.param("searchRadius", 220) * owner.scale; }
   void advance(core::Vec2 target) const {
-    body.position = advance_scaled_orbit(body.position, target, value.orbit_velocity, dt, owner.scale);
+    body.position = advance_scaled_orbit(body.position, target, value.orbit_velocity, dt,
+                                         owner.scale, owner.attraction_scale,
+                                         owner.max_attraction_factor);
   }
   void advance_orbit() const {
     advance(orbit_target);

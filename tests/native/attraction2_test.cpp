@@ -37,6 +37,7 @@ std::unique_ptr<w::WorldInstance> make_world() {
                     "shape":{"kind":"rectangle","points":[[2900,2900],[3100,2900],[3100,3100],[2900,3100]]}}]
   })");
   auto result = std::make_unique<w::WorldInstance>(core::WorldInstanceId(97), std::move(map), 7, catalog());
+  result->set_gameplay_tuning(core::GameplayTuning::recorded_vanilla());
   result->enqueue_loadout(core::AccountId(1), {});
   result->enqueue_talents(core::AccountId(1), {65, 66, 67});
   result->enqueue_join(core::AccountId(1), core::ConnectionId(1));

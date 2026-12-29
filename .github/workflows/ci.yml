@@ -49,7 +49,7 @@ jobs:
       # Share hosts before CTest: failed native tests must not block other suites.
       # Tar preserves executable permissions when the other jobs download it.
       - name: Package test hosts
-        run: tar -czf "$RUNNER_TEMP/native-hosts.tar.gz" -C build/world/native world_host world_host_dev
+        run: tar -czf "$RUNNER_TEMP/native-hosts.tar.gz" -C build/world/native world_host world_host_dev world_account_fixture
 
       - name: Share test hosts
         id: hosts

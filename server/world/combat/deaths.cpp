@@ -345,10 +345,13 @@ void WorldInstance::settle_deaths(const TickTasks& tasks) {
     // threshold; other high rarities cap individual qualifiers at thirty and
     // lower rarities cap at eight.
     const bool unlimited_places = rarity == Rarity::eternal;
-    const std::size_t places = high_rarity ? 30 : 8;
+    const std::size_t places = std::max<std::size_t>(
+        1, static_cast<std::size_t>(
+               std::llround((high_rarity ? 30.0 : 8.0) * tick_tuning_.loot_recipient_scale)));
     const double minimum_damage =
-        value->max_health * (rarity == Rarity::eternal ? (0.01 / 3.0)
-                                                       : (high_rarity ? 0.01 : 0.05));
+        value->max_health *
+        (rarity == Rarity::eternal ? (0.01 / 3.0) : (high_rarity ? 0.01 : 0.05)) *
+        tick_tuning_.loot_damage_threshold_scale;
     std::vector<std::pair<core::AccountId, double>> ranked;
     const auto& contributions = contributions_[id];
     for (const auto& [account, contribution] : contributions) {
@@ -357,24 +360,6 @@ void WorldInstance::settle_deaths(const TickTasks& tasks) {
       record(credit, id, life, position);
       if (contribution > 0 && contribution + 1e-9 >= minimum_damage) {
         ranked.emplace_back(account, contribution);
-      }
-    }
-    if (high_rarity && !value->segment) {
-      // Burrows and mounds are defeated through their inhabitants.
-      const auto& totals = mob == Mob::fire_ant_burrow || mob == Mob::termite_mound
-                               ? contributions : super_damage_[id];
-      core::AccountId top_contributor;
-      double highest{};
-      for (const auto& [account, amount] : totals) {
-        if (amount > highest) {
-          highest = amount;
-          top_contributor = account;
-        }
-      }
-      queue_chat(MobDefeatAnnouncement{{mob, rarity}, top_contributor});
-      for (const auto& [account, amount] : totals) {
-        if (amount <= 0) continue;
-        queue_chat(MobDamageAnnouncement{{mob, rarity}, account, amount});
       }
     }
     // Loot, gallery and XP share the same contribution ranking and squad
@@ -399,6 +384,29 @@ void WorldInstance::settle_deaths(const TickTasks& tasks) {
         if (players_.find_account(member)) recipients.insert(member);
       }
     }
+    const bool illuminated = pyramid_illuminated(position, value->radius);
+    if (high_rarity && !value->segment) {
+      // Burrows and mounds are defeated through their inhabitants.
+      const auto& totals = mob == Mob::fire_ant_burrow || mob == Mob::termite_mound
+                               ? contributions : super_damage_[id];
+      core::AccountId top_contributor;
+      double highest{};
+      for (const auto& [account, amount] : totals) {
+        if (amount > highest) {
+          highest = amount;
+          top_contributor = account;
+        }
+      }
+      queue_chat(MobDefeatAnnouncement{{mob, rarity}, top_contributor});
+      for (const auto& [account, amount] : totals) {
+        if (amount <= 0) continue;
+        queue_chat(MobDamageAnnouncement{{mob, rarity}, account, amount});
+      }
+      if (!totals.empty() || (illuminated && !recipients.empty())) {
+        queue_chat(MobLootSummaryAnnouncement{
+            {mob, rarity}, totals, illuminated ? recipients : std::set<core::AccountId>{}});
+      }
+    }
     // Centipede bodies have no exported stat/drop rows, but each segment earns
     // the same rewards as its head, including a body promoted after a cut.
     const auto reward_mob = [mob] {
@@ -416,7 +424,6 @@ void WorldInstance::settle_deaths(const TickTasks& tasks) {
       }
     }();
     const auto& definition = mob_definition(reward_mob);
-    const bool illuminated = pyramid_illuminated(position, value->radius);
     const auto experience = mob_experience(definition, rarity);
     if (illuminated && (map_->map_id() == "hel" || catalog_->rift_mode())) {
       // Apply once at defeat, independently of durable XP retries. Only this

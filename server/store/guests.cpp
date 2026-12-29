@@ -170,9 +170,11 @@ void insert_equipment(sqlite3* db, const std::string& token, std::uint32_t slot,
 bool Guests::within_talent_budget(const core::TalentSet& talents, std::uint32_t level) const {
   std::uint32_t spent{};
   for (const auto id : talents) {
-    spent += core::talent_definition(id)->cost;
+    if (const auto* def = core::talent_definition(id)) {
+      spent += def->cost;
+    }
   }
-  return spent <= progression_.talent_points(level);
+  return spent <= progression().talent_points(level);
 }
 
 void remap_equipment(sqlite3* db, const std::string& token, std::uint32_t old_slots,
@@ -234,7 +236,7 @@ Guest Guests::identify(const std::string& token, bool allow_create) {
   {
     run(db_, "INSERT INTO guests(token) VALUES(?1)", guest.token);
     run(db_, "INSERT INTO profiles(account,experience) VALUES(?1,?2)", guest.token,
-        initial_experience(db_, progression_.level_cap));
+        initial_experience(db_, progression().level_cap));
   }
   transaction.commit();
   ensure_starter_locked(guest.token);
@@ -262,7 +264,7 @@ AccountResult Guests::register_account(const std::string& value, const std::stri
     }
     run(db_, "INSERT INTO guests(token) VALUES(?1)", token);
     run(db_, "INSERT INTO profiles(account,name,version,experience) VALUES(?1,?2,1,?3)", token,
-        value, initial_experience(db_, progression_.level_cap));
+        value, initial_experience(db_, progression().level_cap));
     run(db_,
         "INSERT INTO account_passwords(account,scheme,salt,digest) "
         "VALUES(?1,'scrypt/1',?2,?3)",

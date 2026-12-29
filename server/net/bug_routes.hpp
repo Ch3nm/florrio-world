@@ -10,6 +10,7 @@ namespace florr::net {
                                                  std::string_view authorization,
                                                  std::string_view content_type,
                                                  std::string_view body, store::Guests& guests,
-                                                 const world::WorldCatalog& catalog);
+                                                 const world::WorldCatalog& catalog,
+                                                 AccountRateLimiter* limiter = nullptr);
 
 }  // namespace florr::net

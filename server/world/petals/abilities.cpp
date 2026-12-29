@@ -31,7 +31,11 @@ void WorldInstance::apply_ability(PetalAction& action) {
   auto* owner = action.owner;
   if (slot.kind == Petal::mark || support_petal(slot.kind, behavior_value)) {
     const PetalOwnerContext context{*owner, action.pass.interactions, 1, player,
-                                    action.life_stats.heal_multiplier, action.talents.medic};
+                                    action.life_stats.heal_multiplier, action.talents.medic,
+                                    action.anchor_body,
+                                    action.anchor_profile ? action.anchor_profile->radius
+                                                          : player_radius,
+                                    action.attraction_scale, action.max_attraction_factor};
     if (const auto cause = update_support_petal({context, slot, *body, *value, behavior_value,
                                                 action.rules, action.orbit_target, action.dt})) {
       consume_petal(action, *cause);
@@ -392,14 +396,21 @@ std::optional<PetalBreakCause> WorldInstance::approach_corpse(SupportAction& act
     fallen = nullptr;
     slot.revive_target = {};
     slot.revive_seconds = 0;
-    double nearest = action.search_radius();
+    const core::Vec2 search_origin =
+        action.owner.anchor ? action.owner.anchor->position : action.owner.body.position;
+    const double anchor_extra = std::max(0.0, action.owner.anchor_radius - player_radius);
+    const double attack_extra =
+        (player && player->attack)
+            ? std::max(0.0, action.value.orbit_radius - combat_rules_.neutral_radius - anchor_extra)
+            : 0.0;
+    double nearest = action.search_radius() + anchor_extra + attack_extra;
     for (const auto& [account, other] : players_.present()) {
       (void)account;
       if (!eligible(&other)) {
         continue;
       }
       const auto* corpse = store_.find(other.body);
-      const double distance = (corpse->position - action.owner.body.position).length();
+      const double distance = (corpse->position - search_origin).length();
       if (distance < nearest) {
         nearest = distance;
         fallen = &other;
@@ -556,13 +567,16 @@ std::optional<PetalBreakCause> WorldInstance::update_support_petal(SupportAction
   const bool player_shell = player && shell;
   if (player_shell || ((shell || !recipient.valid()) && owner.interactions.allows_team_healing() &&
                        (!player || !owner.interactions.corrupted(player->life)))) {
-    const double radius = action.search_radius();
+    const core::Vec2 search_origin =
+        owner.anchor ? owner.anchor->position : owner.body.position;
+    const double anchor_extra = std::max(0.0, owner.anchor_radius - player_radius);
+    const double radius = action.search_radius() + anchor_extra;
     for (const auto& [account, other] : players_.present()) {
       (void)account;
       if (other.phase != sim::PlayerPhase::alive || other.life == owner.body.life) continue;
       const auto* other_body = store_.find(other.body);
       if (!other_body) continue;
-      const double distance_sq = (other_body->position - owner.body.position).squared_length();
+      const double distance_sq = (other_body->position - search_origin).squared_length();
       if (player_shell ? distance_sq >= radius * radius : distance_sq > radius * radius) continue;
       const auto* flower = profile(other.body);
       if (!flower || flower->status.undead(elapsed_) ||

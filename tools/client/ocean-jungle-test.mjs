@@ -240,6 +240,11 @@ try {
     segments: await readSegments(page, later.entities), canvas: await readNativeCanvasProbe(page) });
   assert.ok(later.now - later.lastDraw < 500, 'Original scene remains active after more snapshots');
   await post('fixture?name=termite-mound');
+  await until(async () => {
+    await step(4);
+    return state();
+  }, value => value.transfers.some(operation => operation.destination.startsWith('mound-')),
+  'portal-style mound charge begins the transfer');
   await step(4);
   const mound = await waitMapScene(page, 10);
   const entered = await until(async () => {

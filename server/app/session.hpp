@@ -160,7 +160,10 @@ struct LogicalSession {
   std::vector<SplitPartState> split_parts;
   std::size_t active_split_part{};
   std::vector<std::uint32_t> last_split_handles;
-  bool camera_glide{};
+  std::uint8_t camera_glide_steps{};
+  std::uint8_t last_alive_buttons{};
+  bool revive_input_pending{};
+  std::string language{"en_US"};
   std::optional<sim::PlayerInput> last_input;
   std::uint32_t base_player_handle{limits::first_player_entity_handle};
   [[nodiscard]] bool is_split() const { return split_parts.size() >= 2; }
@@ -205,6 +208,8 @@ struct LogicalSession {
   std::map<core::EntityId, std::uint32_t> wire_handles;
   wire::Equipment equipment{};
   std::uint8_t selected_loadout{};
+  std::optional<std::uint32_t> last_auto_saved_loadout;
+  std::chrono::steady_clock::time_point last_auto_saved_at{};
   bool deferred_equipment_resize{};
   std::map<core::EntityId, wire::Equipment> last_equipment;
   std::map<core::EntityId, wire::TalentBits> last_talents;
@@ -396,11 +401,13 @@ class Sessions {
     if (!world_) throw std::invalid_argument("Sessions require a world instance");
     reload_super_spawn_cooldowns();
     reload_spawn_area_settings();
+    reload_gameplay_tuning();
     configure_marks();
   }
   ~Sessions();
   void configure_marks();
   void reload_spawn_area_settings();
+  void reload_gameplay_tuning();
   void reload_super_spawn_cooldowns() {
     auto settings = guests_.world_settings(true);
     world_->set_super_spawn_cooldowns(settings.super_spawn_cooldown_seconds,
@@ -497,6 +504,8 @@ class Sessions {
   [[nodiscard]] store::PlayerUiPreferences ui_preferences(const std::string& identity) const;
   bool set_ui_preferences(const std::string& identity, std::optional<bool> auto_switch_talents,
                           std::optional<bool> hide_low_rarity_drops);
+  bool set_session_language(const std::string& identity, std::string_view language);
+  [[nodiscard]] static std::string normalize_client_language(std::string_view raw);
   struct TalentPresetsState {
     bool ok{true};
     int active_slot{-1};
@@ -589,6 +598,12 @@ class Sessions {
   std::map<std::string, std::uint64_t> squad_members_;
   std::map<std::string, SquadInvite> squad_invites_;
   std::uint64_t next_squad_{1};
+  struct HttpSocialBucket {
+    double credit{8.0};
+    std::chrono::steady_clock::time_point refilled{};
+  };
+  std::map<std::string, HttpSocialBucket> http_social_credits_;
+  bool consume_http_social_credit(const std::string& identity);
   std::shared_ptr<LogicalSession> online(const std::string& identity) const;
   std::shared_ptr<LogicalSession> present(const std::string& identity) const;
   std::optional<std::string> social_target(std::string_view target) const;
