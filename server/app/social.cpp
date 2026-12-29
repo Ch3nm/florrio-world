@@ -813,22 +813,11 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
   if (message.starts_with('/') && handle_guild_chat_command(state, message)) {
     return;
   }
-  const bool broadcast_prefix = message.starts_with("!all ");
-  const bool broadcast = broadcast_prefix || channel == ChatChannel::global;
-  if ((broadcast || channel == ChatChannel::map) && !guests_.is_admin(state.identity)) {
-    social_notice(state, broadcast ? "Global broadcasts require administrator permission."
-                                   : "Map broadcasts require administrator permission.");
-    return;
-  }
-  if (broadcast) {
-    const auto text = "[ADMIN] " + display_name(state) + ": " +
-                      (broadcast_prefix ? message.substr(5) : message);
-    const auto recipients = broadcast_notice(text, {255, 0, 0});
-    guests_.admin_record_audit(
-        state.identity, "notice",
-        "聊天通告（" + std::to_string(recipients) + " 人在线）：" +
-            (broadcast_prefix ? message.substr(5) : message),
-        "#ff0000", "系统通知", false, "");
+  if ((channel == ChatChannel::global || channel == ChatChannel::map) &&
+      !guests_.is_admin(state.identity)) {
+    social_notice(state, channel == ChatChannel::global
+                             ? "Global broadcasts require administrator permission."
+                             : "Map broadcasts require administrator permission.");
     return;
   }
   if (channel == ChatChannel::whisper && !state.social_settings.whispers) {
@@ -870,7 +859,8 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
     for (const auto& [identity, weak] : by_identity_) {
       (void)identity;
       if (auto recipient = weak.lock(); recipient && !recipient->connections.empty() &&
-          ((channel == ChatChannel::map && recipient->world == state.world) ||
+          (channel == ChatChannel::global ||
+           (channel == ChatChannel::map && recipient->world == state.world) ||
            (channel == ChatChannel::local && nearby(state, *recipient)))) {
         recipients.push_back(std::move(recipient));
       }
@@ -916,6 +906,12 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
       chat.bubble_region = chat.bubble_position ? region_handle : 0;
       queue_social(state, wire::chat_message_command(chat));
     }
+  }
+  if (channel == ChatChannel::global) {
+    guests_.admin_record_audit(
+        state.identity, "notice",
+        "全服聊天（" + std::to_string(delivered) + " 人接收）：" + message,
+        "Global", "全服频道", false, "");
   }
   ++state.chat_messages;
 }

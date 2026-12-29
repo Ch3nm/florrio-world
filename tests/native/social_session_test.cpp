@@ -463,7 +463,7 @@ void channel_delivery(const std::filesystem::path& path) {
 
 world::GardenMap map(std::string_view id);
 
-void slash_text_and_admin_broadcast(const std::filesystem::path& path) {
+void slash_text_and_native_channels(const std::filesystem::path& path) {
   florr::store::Guests guests(path);
   const auto catalog = florr::test::current_catalog();
   world::WorldInstance garden(core::WorldInstanceId(1), map("garden"), 1, catalog);
@@ -520,27 +520,58 @@ void slash_text_and_admin_broadcast(const std::filesystem::path& path) {
   bob->chat("forged-global", 5);
   bob->chat("forged-map", 4);
   drain({alice.get(), bob.get(), eve.get()});
-  require(!alice->consumer.has("ordinary") && !bob->consumer.has("ordinary") &&
-              !eve->consumer.has("ordinary") && !alice->consumer.has("forged-global") &&
+  for (const auto* recipient : {alice.get(), bob.get()}) {
+    const auto& message = recipient->consumer.message("!all ordinary");
+    require(message.chat && message.channel == 0 && message.sender == "Bobby",
+            "The removed broadcast prefix must be literal local chat for non-administrators");
+  }
+  require(!eve->consumer.has("ordinary") && !alice->consumer.has("forged-global") &&
               !bob->consumer.has("forged-global") && !eve->consumer.has("forged-global") &&
               !alice->consumer.has("forged-map") && !bob->consumer.has("forged-map") &&
               !eve->consumer.has("forged-map") &&
               bob->consumer.has("Map broadcasts require administrator permission.") &&
-              bob->consumer.count("Global broadcasts require administrator permission.") == 2 &&
+              bob->consumer.count("Global broadcasts require administrator permission.") == 1 &&
               bob->consumer.ack == bob->sequence && guests.admin_audit_logs(20).empty(),
           "Non-administrator broadcasts must be privately rejected without delivery or audit");
+  clear({alice.get(), bob.get(), eve.get()});
   alice->chat("!all announcement");
+  drain({alice.get(), bob.get(), eve.get()});
+  for (const auto* recipient : {alice.get(), bob.get()}) {
+    const auto& message = recipient->consumer.message("!all announcement");
+    require(message.chat && message.channel == 0 && message.sender == "Alice",
+            "The removed broadcast prefix must be literal local chat for administrators");
+  }
+  require(!eve->consumer.has("announcement") && guests.admin_audit_logs(20).empty(),
+          "The removed broadcast prefix must not broadcast across maps or create a notice audit");
+  clear({alice.get(), bob.get(), eve.get()});
   alice->chat("native-global", 5);
+  alice->chat("native-map", 4);
   drain({alice.get(), bob.get(), eve.get()});
   for (const auto* recipient : {alice.get(), bob.get(), eve.get()}) {
-    for (const auto text : {"[ADMIN] Alice: announcement", "[ADMIN] Alice: native-global"}) {
-      const auto& message = recipient->consumer.message(text);
-      require(!message.chat && message.color == std::array<std::uint8_t, 3>{255, 0, 0},
-              "Administrator broadcasts must send a red notice across maps and chat filters");
-    }
+    const auto& message = recipient->consumer.message("native-global");
+    require(message.chat && message.channel == 5 && message.sender == "Alice" &&
+                message.level == guests.level(alice->identity) &&
+                recipient->consumer.count("native-global") == 1,
+            "Global must send one native channel message with unmodified body and sender across maps");
   }
-  require(guests.admin_audit_logs(20).size() == 2,
-          "Both administrator broadcast paths must be audited");
+  for (const auto* recipient : {alice.get(), bob.get()}) {
+    const auto& message = recipient->consumer.message("native-map");
+    require(message.chat && message.channel == 4 && message.sender == "Alice" &&
+                recipient->consumer.count("native-map") == 1,
+            "Map must send one native channel message with unmodified body and sender");
+  }
+  const auto audits = guests.admin_audit_logs(20);
+  require(!eve->consumer.has("native-map") && audits.size() == 1 &&
+              audits.front().action == "notice" && audits.front().target_id == "Global" &&
+              audits.front().summary.find("native-global") != std::string::npos,
+          "Native Global must retain its audit while Map remains scoped to its world");
+  clear({alice.get(), bob.get(), eve.get()});
+  alice->chat("!help");
+  drain({alice.get(), bob.get(), eve.get()});
+  require(!alice->consumer.has("!all") && alice->consumer.has("/global") &&
+              alice->consumer.has("/map") && bob->consumer.messages.empty() &&
+              eve->consumer.messages.empty(),
+          "Administrator help must advertise only native broadcast channels and stay private");
 }
 
 void squads_and_guilds(const std::filesystem::path& path) {
@@ -736,13 +767,16 @@ void settings_filtering_and_restart(const std::filesystem::path& path) {
     bob->chat("disabled-outgoing-guild", 2);
     administrator(path, eve->identity, true);
     eve->chat("unmuted-map", 4);
-    sessions.broadcast_notice("unmuted-global", {255, 0, 0});
+    eve->chat("unmuted-global", 5);
     drain({alice.get(), bob.get(), eve.get()});
     require(alice->consumer.has("muted-local") && alice->consumer.has("muted-squad") &&
                 alice->consumer.has("muted-guild") && eve->consumer.has("muted-local") &&
                 !bob->consumer.has("muted-local") && !bob->consumer.has("muted-squad") &&
                 !bob->consumer.has("muted-guild") && !bob->consumer.has("muted-whisper") &&
-                bob->consumer.has("unmuted-map") && bob->consumer.has("unmuted-global"),
+                bob->consumer.message("unmuted-map").chat &&
+                bob->consumer.message("unmuted-map").channel == 4 &&
+                bob->consumer.message("unmuted-global").chat &&
+                bob->consumer.message("unmuted-global").channel == 5,
             "Social recipient filters did not follow the native per-channel settings");
     require(bob->consumer.has("Enable whispers in settings") &&
                 !alice->consumer.has("disabled-outgoing-whisper") &&
@@ -1265,19 +1299,22 @@ void cross_map_channels(const std::filesystem::path& path) {
   require(own.sender_id == 32770 && own.bubble_position &&
               own.bubble_flower != 0 && own.bubble_flower != own.sender_id,
           "Own chat uses the view identity and independently attaches its bubble to the flower");
+  const auto& map_message = bob->consumer.message("map-channel-boundary");
+  require(map_message.chat && map_message.channel == 4 && map_message.sender == "Alice" &&
+              map_message.bubble_position && map_message.bubble_region == nearby.bubble_region &&
+              map_message.bubble_flower == nearby.bubble_flower,
+          "Map must preserve native channel fields and the nearby sender's overhead bubble");
   administrator(path, alice->identity, false);
   bob->chat("forged-map-across-maps", 4);
   alice->chat("global-across-maps", 5);
-  alice->chat("!all prefix-across-maps");
   alice->chat("whisper-across-maps", 3, "Remote");
   drain({alice.get(), bob.get(), remote.get()});
   for (const auto* client : {alice.get(), bob.get(), remote.get()}) {
     require(!client->consumer.has("global-across-maps") &&
-                !client->consumer.has("prefix-across-maps") &&
                 !client->consumer.has("forged-map-across-maps"),
             "A non-administrator broadcast leaked across maps or echoed to the sender");
   }
-  require(alice->consumer.count("Global broadcasts require administrator permission.") == 2 &&
+  require(alice->consumer.count("Global broadcasts require administrator permission.") == 1 &&
               alice->consumer.ack == alice->sequence && guests.admin_audit_logs(20).empty() &&
               bob->consumer.has("Map broadcasts require administrator permission.") &&
               remote->consumer.has("whisper-across-maps") &&
@@ -1289,6 +1326,26 @@ void cross_map_channels(const std::filesystem::path& path) {
   require(alice->consumer.message("whisper-across-maps").bubble_position.has_value(),
           "A cross-map whisper's sender echo must retain its local overhead bubble");
   administrator(path, alice->identity, true);
+  clear({alice.get(), bob.get(), remote.get()});
+  alice->chat("native-global-across-maps", 5);
+  drain({alice.get(), bob.get(), remote.get()});
+  for (const auto* recipient : {alice.get(), bob.get(), remote.get()}) {
+    const auto& message = recipient->consumer.message("native-global-across-maps");
+    require(message.chat && message.channel == 5 && message.sender == "Alice",
+            "Global must use the native chat opcode and channel for every map");
+  }
+  const auto& global_nearby = bob->consumer.message("native-global-across-maps");
+  require(global_nearby.bubble_position && global_nearby.bubble_region == 32771 &&
+              global_nearby.bubble_flower != 0,
+          "Native Global must retain the nearby sender's overhead bubble");
+  const auto& global_remote = remote->consumer.message("native-global-across-maps");
+  require(!global_remote.bubble_position && !global_remote.bubble_region &&
+              !global_remote.bubble_flower,
+          "Cross-map Global must not attach a bubble to an unrelated flower");
+  const auto& global_own = alice->consumer.message("native-global-across-maps");
+  require(global_own.sender_id == 32770 && global_own.bubble_position &&
+              global_own.bubble_flower != global_own.sender_id,
+          "Native Global must retain the sender's own view identity and flower bubble");
 
   // The local range follows authoritative flower positions, independently of
   // sharing one map. Move Bob beyond vision and bring him back without a new
@@ -2743,7 +2800,7 @@ int main() {
     TemporaryDirectory temporary;
     native_request_boundaries();
     channel_delivery(temporary.path / "channels.sqlite");
-    slash_text_and_admin_broadcast(temporary.path / "chat-boundary.sqlite");
+    slash_text_and_native_channels(temporary.path / "chat-boundary.sqlite");
     native_admin_channels(temporary.path / "native-admin-channels.sqlite");
     squads_and_guilds(temporary.path / "groups.sqlite");
     singleton_squads(temporary.path / "singletons.sqlite");
