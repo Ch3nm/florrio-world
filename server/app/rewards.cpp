@@ -62,7 +62,7 @@ Sessions::~Sessions() {
 
 void Sessions::configure_marks() {
   if (!router_) return;
-  router_->set_cancel_mark_confinement(guests_.world_settings().cancel_mark_confinement);
+  router_->set_cancel_mark_confinement(guests_.cached_world_settings().value->cancel_mark_confinement);
   router_->set_mark_handler([this](core::AccountId account, double until) {
     const auto identity = known_accounts_.find(account);
     if (identity == known_accounts_.end()) return false;
@@ -185,7 +185,7 @@ void Sessions::configure_rewards(world::WorldInstance& instance) {
   });
   instance.set_base_drop_multiplier_handler([this] {
     CallbackTimer timer{phases.database, "world-settings"};
-    return rewards_.world_settings().base_drop_multiplier;
+    return rewards_.cached_world_settings().value->base_drop_multiplier;
   });
   instance.enable_drop_snapshot();
   instance.set_checkpoint_handler([this](auto account, const auto& progress) {
@@ -214,7 +214,7 @@ void Sessions::configure_rewards(world::WorldInstance& instance) {
 
 void Sessions::prepare_squads() {
   auto rates = std::make_shared<world::WorldInstance::DropRates>();
-  rates->base = std::max(1u, rewards_.world_settings().base_drop_multiplier);
+  rates->base = std::max(1u, rewards_.cached_world_settings().value->base_drop_multiplier);
   const auto active = rewards_.active_bonuses(unix_seconds());
   for (const auto& [identity, multiplier] : active) {
     const auto found = by_identity_.find(identity);

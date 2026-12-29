@@ -140,6 +140,9 @@ class GardenMap {
   [[nodiscard]] bool petals_disabled(core::Vec2 center) const;
   // Shortcut/resting areas are traversable by flowers, but solid to mobs.
   [[nodiscard]] bool mob_blocked(core::Vec2 center, double radius) const;
+  // Fast single-sweep check: true iff `from` and the straight disc sweep to `to`
+  // with mob wall radius stay within bounds and clear of walls/shortcuts/safezones.
+  [[nodiscard]] bool mob_path_clear(core::Vec2 from, core::Vec2 to, double radius) const;
   [[nodiscard]] static double mob_wall_radius(double radius);
   // Populate the shared navigation cache before a map starts serving players.
   void prepare_navigation() const;

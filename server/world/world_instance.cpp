@@ -321,7 +321,12 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
       tick_ == std::numeric_limits<std::uint64_t>::max()) {
     throw std::invalid_argument("World step requires a bounded positive interval and tick");
   }
-  tick_tuning_ = gameplay_tuning();
+  const auto tuning_version = gameplay_tuning_->version.load(std::memory_order_acquire);
+  if (tuning_version != tick_tuning_version_) {
+    std::lock_guard lock(gameplay_tuning_->mutex);
+    tick_tuning_ = gameplay_tuning_->value;
+    tick_tuning_version_ = gameplay_tuning_->version.load(std::memory_order_relaxed);
+  }
   ++tick_;
   // Keep the normal history budget, but do not evict a burst before its
   // publication boundary. No work here on a quiet tick.

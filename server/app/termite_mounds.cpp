@@ -56,7 +56,7 @@ void WorldRouter::update_termite_mounds() {
     core::ConnectionId connection;
     core::LifeId life;
   };
-  const double charge_seconds = primary_.gameplay_tuning().mound_charge_seconds;
+  const double charge_seconds = primary_.current_tuning().mound_charge_seconds;
   std::vector<Entry> entries;
   std::set<core::AccountId> charging_accounts;
   for (const auto& [route, instance] : worlds_) {

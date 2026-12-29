@@ -1221,6 +1221,8 @@ EconomyResult Guests::craft(const std::string& token, const std::string& key, st
   }
   const auto fingerprint = "craft/1:" + std::to_string(type) + ":" + std::to_string(rarity) + ":" +
                            std::to_string(selected) + ":" + std::to_string(observed_count);
+  const auto craft_chances = cached_world_settings().value->gameplay_tuning.craft_chances;
+  static_assert(std::tuple_size_v<decltype(craft_chances)> == limits::maximum_droppable_rarity + 1);
   std::lock_guard lock(mutex_);
   EconomyOperation write{Transaction(db_), *operations_, token, key, fingerprint};
   if (const auto replay = write.replay()) {
@@ -1242,16 +1244,6 @@ EconomyResult Guests::craft(const std::string& token, const std::string& key, st
   // Reuse failed attempts' survivors until fewer than five selected copies remain;
   // command 34 reports the aggregate output and loss (e.g. 36 -> 2 outputs, 35 loss).
   // Each attempt draws independently, after the replay and ownership checks.
-  auto craft_chances = core::GameplayTuning{}.craft_chances;
-  {
-    Statement tuning_query(db_, "SELECT gameplay_tuning FROM world_settings WHERE id=1");
-    if (tuning_query.step() == SQLITE_ROW) {
-      craft_chances =
-          core::GameplayTuning::parse_persisted_json(column_text(tuning_query.value, 0))
-              .craft_chances;
-    }
-  }
-  static_assert(std::tuple_size_v<decltype(craft_chances)> == limits::maximum_droppable_rarity + 1);
   // Square (type 4) crafts with a guaranteed 100% success rate across all rarities.
   const auto chance = type == 4 ? 1.0 : craft_chances[static_cast<std::size_t>(rarity)];
   while (selected - result.consumed >= 5) {

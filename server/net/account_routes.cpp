@@ -27,13 +27,13 @@ AccountResponse handle_account_request(std::string_view method, std::string_view
     if (method != "GET") {
       return error(405, "method-not-allowed");
     }
-    const auto settings = guests.world_settings();
+    const auto settings = guests.cached_world_settings().value;
     return {200, std::string("{\"allowGuests\":") +
-                     (settings.allow_guests ? "true" : "false") +
+                     (settings->allow_guests ? "true" : "false") +
                      ",\"levelCap\":" + std::to_string(guests.progression().level_cap) +
                      ",\"tpMultiplier\":" + std::to_string(guests.progression().tp_multiplier) +
                      ",\"cancelMarkConfinement\":" +
-                     (settings.cancel_mark_confinement ? "true" : "false") +
+                     (settings->cancel_mark_confinement ? "true" : "false") +
                      (catalog ? ",\"catalog\":" + catalog->json() : "") + "}"};
   }
   if (method != "POST") {

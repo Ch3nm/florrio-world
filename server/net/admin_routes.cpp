@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -580,9 +581,11 @@ bool shop_rules_satisfy_counts(const core::ShopRules& rules, const store::ShopSe
 
 std::string admin_shop_json(store::Guests& guests, const app::Sessions& sessions,
                             const world::WorldCatalog& catalog) {
-  const auto settings = guests.world_settings(false);
+  const auto cached_settings = guests.cached_world_settings();
+  const auto& settings = *cached_settings.value;
   const auto& tuning = settings.gameplay_tuning;
-  const auto rules = catalog.effective_shop_rules(tuning);
+  const auto rules_ptr = catalog.cached_effective_shop_rules(cached_settings.cache_id, tuning);
+  const auto& rules = *rules_ptr;
   const double now = sessions.unix_seconds();
   const auto shop = guests.shop({}, rules, now);
   std::string out = "{\"settingsVersion\":" + core::quote_json(std::to_string(settings.version)) +
@@ -681,9 +684,25 @@ std::string admin_shop_json(store::Guests& guests, const app::Sessions& sessions
 }  // namespace
 
 AccountResponse public_shop_pricing(store::Guests& guests, const world::WorldCatalog& catalog) {
-  const auto settings = guests.world_settings(false);
+  const auto cached_settings = guests.cached_world_settings();
+  struct PublicShopPricingCache {
+    std::mutex mutex;
+    std::uint64_t cache_id{};
+    const world::WorldCatalog* catalog{};
+    std::string body;
+  };
+  static PublicShopPricingCache response_cache;
+  if (cached_settings.cache_id != 0) {
+    std::lock_guard lock(response_cache.mutex);
+    if (response_cache.cache_id == cached_settings.cache_id &&
+        response_cache.catalog == &catalog) {
+      return {200, response_cache.body};
+    }
+  }
+  const auto& settings = *cached_settings.value;
   const auto& tuning = settings.gameplay_tuning;
-  const auto rules = catalog.effective_shop_rules(tuning);
+  const auto rules_ptr = catalog.cached_effective_shop_rules(cached_settings.cache_id, tuning);
+  const auto& rules = *rules_ptr;
   std::string out = "{\"version\":" + core::quote_json(std::to_string(settings.version)) +
                     ",\"rarityBasePrices\":[";
   for (std::size_t i = 0; i < tuning.shop_rarity_base_prices.size(); ++i) {
@@ -711,7 +730,14 @@ AccountResponse public_shop_pricing(store::Guests& guests, const world::WorldCat
     first = false;
     out += core::quote_json(std::to_string(type)) + ":" + format_shop_number(*emit);
   }
-  return {200, out + "}}"};
+  out += "}}";
+  if (cached_settings.cache_id != 0) {
+    std::lock_guard lock(response_cache.mutex);
+    response_cache.cache_id = cached_settings.cache_id;
+    response_cache.catalog = &catalog;
+    response_cache.body = out;
+  }
+  return {200, std::move(out)};
 }
 
 AccountResponse public_mobs(std::string_view path, const app::Sessions& sessions,

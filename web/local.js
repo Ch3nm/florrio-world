@@ -4793,8 +4793,8 @@
     const WORLD_SINGLETON_PTR_ADDR = 5440336 + 1396;
     const SINGLETON_OFFERS_OFFSET = 20;
     const SINGLETON_OFFERS_LEN = 30;
-    const REFRESH_INTERVAL_MS = 12000;
-    const FOCUS_MIN_GAP_MS = 1500;
+    const REFRESH_INTERVAL_MS = 120000;
+    const FOCUS_MIN_GAP_MS = 15000;
 
     let originalBasePrices = null;
     let originalPetalMultipliers = null;

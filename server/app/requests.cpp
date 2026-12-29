@@ -447,8 +447,9 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
     case client_command::buy_shop_petal:
     case client_command::lock_shop: {
       const auto& catalog = *sessions_.world_->catalog();
-      const auto shop_rules =
-          catalog.effective_shop_rules(sessions_.guests_.world_settings(false).gameplay_tuning);
+      const auto cached_settings = sessions_.guests_.cached_world_settings();
+      const auto shop_rules = catalog.cached_effective_shop_rules(
+          cached_settings.cache_id, cached_settings.value->gameplay_tuning);
       const auto key = state_->operation_key(request.sequence);
       wire::Reader fields(request.payload);
       store::EconomyResult outcome;
@@ -459,7 +460,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
           break;
         }
         outcome = sessions_.guests_.lock_shop(state_->identity, key, locked != 0,
-                                               shop_rules, sessions_.unix_seconds());
+                                               *shop_rules, sessions_.unix_seconds());
       } else {
         store::ShopOffer offer;
         offer.type = fields.varuint();
@@ -471,7 +472,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
         }
         offer.discount = static_cast<std::uint8_t>(discount);
         outcome = sessions_.guests_.buy_shop_petal(state_->identity, key, offer,
-                                                    shop_rules, sessions_.unix_seconds());
+                                                    *shop_rules, sessions_.unix_seconds());
       }
       feedback.profile_changed = true;
       if (!outcome.committed) feedback.reject(outcome.error);

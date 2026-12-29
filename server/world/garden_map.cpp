@@ -775,6 +775,32 @@ bool GardenMap::mob_blocked(core::Vec2 center, double radius) const {
          std::any_of(disabled_petals_.begin(), disabled_petals_.end(), hits);
 }
 
+bool GardenMap::mob_path_clear(core::Vec2 from, core::Vec2 to, double radius) const {
+  if (!from.finite() || !to.finite() || !std::isfinite(radius) || radius < 0) {
+    return false;
+  }
+  const double r = mob_wall_radius(radius);
+  if (!bounds_.contains(core::aabb_around(from, r)) ||
+      !bounds_.contains(core::aabb_around(to, r))) {
+    return false;
+  }
+  const auto area = swept_bounds(from, to, r);
+  const auto matches = [&](const CollisionShape& shape) {
+    return shape_hits(shape, from, r) || swept_circle_hits(shape, from, to, r);
+  };
+  if (any_collision(area, matches)) {
+    return false;
+  }
+  for (const auto* shapes : {&shortcuts_, &disabled_petals_}) {
+    for (const auto& shape : *shapes) {
+      if (shape.bounds.intersects(area) && matches(shape)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 void GardenMap::build_navigation() const {
   // The original ordinary-map corridors are tile-sized. Eighth-tile samples
   // keep the graph finer than those corridors, and sweeps preserve thin walls.

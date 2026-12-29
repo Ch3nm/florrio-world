@@ -5,6 +5,7 @@
 #include "world/rarity_radius.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace florr::world {
@@ -132,6 +133,7 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
     return candidates.lod_due(body.position, body.id.slot, tick_);
   };
   std::vector<std::vector<core::EntityId>> segments;
+  std::vector<std::pair<core::EntityId, double>> carried_attacks;
   for (auto& [entity, mob] : profiles_) {
     if (mob.kind != EntityKind::mob || mob.map_object != MapObjectKind::none || mob.health <= 0) {
       continue;
@@ -302,12 +304,8 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
       const double exclusion = tick_tuning_.spawn_exclusion_radius;
       const double link_radius = std::min(mob.radius, carried_radius);
       const auto wall_clear = [&](core::Vec2 candidate) {
-        if (!candidate.finite() || map_->mob_blocked(candidate, carried_radius) ||
-            !map_->has_line_of_sight(origin, candidate)) {
-          return false;
-        }
-        const auto resolved = map_->resolve_mob_move(origin, candidate - origin, link_radius);
-        return (resolved - candidate).squared_length() <= 1e-4;
+        return candidate.finite() && !map_->mob_blocked(candidate, carried_radius) &&
+               map_->mob_path_clear(origin, candidate, link_radius);
       };
       const auto min_player_distance = [&](core::Vec2 candidate) {
         double nearest = std::numeric_limits<double>::infinity();
@@ -380,17 +378,19 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
       const auto* carrier = store_.find(brain.carrier);
       if (carrier == nullptr || !carrier->alive) {
         brain.carrier = {};
+        brain.constrained_carrier = {};
         mob.projectile_attached = false;
         mob.projectile_source = {};
         mob.projectile_offset = {};
       } else {
         const double offset = mob.radius + profile(carrier->id)->radius;
-        mob.projectile_attached = true;
-        mob.projectile_source = brain.carrier;
-        mob.projectile_offset = {offset, 0};
+        if (!mob.projectile_attached || mob.projectile_source != brain.carrier) {
+          mob.projectile_attached = true;
+          mob.projectile_source = brain.carrier;
+          mob.projectile_offset = {offset, 0};
+        }
         mob.knockback = {};
-        constrain_carried_mob(brain.carrier, entity, &targets);
-        update_mob_attack(entity, mob, brain, mob_dt);
+        carried_attacks.emplace_back(entity, mob_dt);
         continue;
       }
     }
@@ -440,6 +440,13 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
     }
     constrain_carried_mob(brain.carrier, entity, &targets);
   }
+  for (const auto& [entity, mob_dt] : carried_attacks) {
+    auto* mob = profile(entity);
+    auto* brain = mob_brains_.find(entity);
+    if (mob && brain && mob->health > 0 && brain->carrier.valid()) {
+      update_mob_attack(entity, *mob, *brain, mob_dt);
+    }
+  }
   for (auto& [entity, brain] : mob_brains_) {
     auto* mob = profile(entity);
     if (mob && mob->mob == Mob::mecha_flower && mob->health > 0) {
@@ -458,17 +465,28 @@ void WorldInstance::constrain_carried_mob(core::EntityId carrier_id, core::Entit
       !carrier->alive || !carried->alive) {
     return;
   }
+  auto* carried_brain = mob_brains_.find(carried_id);
+  if (carried_brain && carried_brain->constrained_carrier == carrier_id &&
+      carried_brain->constrained_carrier_pos == carrier->position &&
+      carried_brain->constrained_carrier_facing == carrier->facing &&
+      carried_brain->constrained_carried_pos == carried->position) {
+    return;
+  }
+  const auto record_constrained = [&] {
+    if (carried_brain) {
+      carried_brain->constrained_carrier = carrier_id;
+      carried_brain->constrained_carrier_pos = carrier->position;
+      carried_brain->constrained_carrier_facing = carrier->facing;
+      carried_brain->constrained_carried_pos = carried->position;
+    }
+  };
   const double offset = carried_value->radius + carrier_value->radius;
   const double link_radius = std::min(carrier_value->radius, carried_value->radius);
   const auto facing = core::normalized_or(carrier->facing, {1, 0}, 1e-9);
   const auto is_clear = [&](core::Vec2 base, core::Vec2 dir) {
     const auto target = base + dir * offset;
-    if (!target.finite() || map_->mob_blocked(target, carried_value->radius) ||
-        !map_->has_line_of_sight(base, target)) {
-      return false;
-    }
-    const auto resolved = map_->resolve_mob_move(base, dir * offset, link_radius);
-    return (resolved - target).squared_length() <= 1e-4;
+    return target.finite() && !map_->mob_blocked(target, carried_value->radius) &&
+           map_->mob_path_clear(base, target, link_radius);
   };
   const auto refresh_both = [&] {
     if (query) {
@@ -487,6 +505,7 @@ void WorldInstance::constrain_carried_mob(core::EntityId carrier_id, core::Entit
       if (query) query->refresh(carried_id);
       else refresh_entity_query(carried_id);
     }
+    record_constrained();
     return;
   }
   // Push the carrier away from the blocking wall so the carried body clears it cleanly.
@@ -509,6 +528,7 @@ void WorldInstance::constrain_carried_mob(core::EntityId carrier_id, core::Entit
     carried->position = shifted + facing * offset;
     carried_value->projectile_offset = {offset, 0};
     refresh_both();
+    record_constrained();
     return;
   }
   // Also try backing the carrier straight away from the facing wall.
@@ -520,13 +540,18 @@ void WorldInstance::constrain_carried_mob(core::EntityId carrier_id, core::Entit
       carried->position = backed + facing * offset;
       carried_value->projectile_offset = {offset, 0};
       refresh_both();
+      record_constrained();
       return;
     }
   }
   // If backed into a wall/corner, rotate the carrier to the nearest wall-free heading.
-  for (const auto base : {shifted, carrier->position}) {
-    for (int step = 1; step <= 18; ++step) {
-      const double delta = (tau / 36.0) * static_cast<double>(step);
+  const bool try_original_base = (shifted - carrier->position).squared_length() > 1e-4;
+  const std::array<core::Vec2, 2> bases{shifted, carrier->position};
+  const std::size_t base_count = try_original_base ? 2u : 1u;
+  for (std::size_t b = 0; b < base_count; ++b) {
+    const auto base = bases[b];
+    for (int step = 1; step <= 12; ++step) {
+      const double delta = (tau / 24.0) * static_cast<double>(step);
       for (const double sign : {1.0, -1.0}) {
         const auto dir = core::rotate(facing, delta * sign);
         if (is_clear(base, dir)) {
@@ -535,6 +560,7 @@ void WorldInstance::constrain_carried_mob(core::EntityId carrier_id, core::Entit
           carried->position = base + dir * offset;
           carried_value->projectile_offset = {offset, 0};
           refresh_both();
+          record_constrained();
           return;
         }
       }
@@ -559,6 +585,7 @@ void WorldInstance::constrain_carried_mob(core::EntityId carrier_id, core::Entit
   carried->position = clamped;
   carried_value->projectile_offset = {clamped_len, 0};
   refresh_both();
+  record_constrained();
 }
 
 }  // namespace florr::world

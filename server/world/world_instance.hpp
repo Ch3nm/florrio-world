@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -392,17 +393,21 @@ class WorldInstance {
     if (!tuning.valid()) {
       throw std::invalid_argument("Invalid gameplay tuning");
     }
+    std::uint64_t next_version{};
     {
       std::lock_guard lock(gameplay_tuning_->mutex);
       gameplay_tuning_->value = tuning;
+      next_version = gameplay_tuning_->version.fetch_add(1, std::memory_order_release) + 1;
     }
     tick_tuning_ = tuning;
+    tick_tuning_version_ = next_version;
     refresh_spawn_capacities();
   }
   [[nodiscard]] core::GameplayTuning gameplay_tuning() const {
     std::lock_guard lock(gameplay_tuning_->mutex);
     return gameplay_tuning_->value;
   }
+  [[nodiscard]] const core::GameplayTuning& current_tuning() const { return tick_tuning_; }
   [[nodiscard]] std::uint32_t effective_area_per_mob() const {
     const auto custom = spawn_area_settings_->overrides.find(map_->map_id());
     return custom == spawn_area_settings_->overrides.end() ? spawn_area_settings_->area_per_mob
@@ -412,7 +417,11 @@ class WorldInstance {
     super_spawn_settings_ = primary.super_spawn_settings_;
     spawn_area_settings_ = primary.spawn_area_settings_;
     gameplay_tuning_ = primary.gameplay_tuning_;
-    tick_tuning_ = gameplay_tuning();
+    {
+      std::lock_guard lock(gameplay_tuning_->mutex);
+      tick_tuning_ = gameplay_tuning_->value;
+      tick_tuning_version_ = gameplay_tuning_->version.load(std::memory_order_acquire);
+    }
     refresh_spawn_capacities();
   }
   using PickupHandler = std::function<bool(core::AccountId, const DroppedItem&)>;
@@ -1088,9 +1097,11 @@ class WorldInstance {
   std::shared_ptr<SuperSpawnSettings> super_spawn_settings_ = std::make_shared<SuperSpawnSettings>();
   struct SharedGameplayTuning {
     mutable std::mutex mutex;
+    std::atomic<std::uint64_t> version{0};
     core::GameplayTuning value;
   };
   std::shared_ptr<SharedGameplayTuning> gameplay_tuning_ = std::make_shared<SharedGameplayTuning>();
+  std::uint64_t tick_tuning_version_{0};
   core::GameplayTuning tick_tuning_{};
   // A Pyramid shift can reassign spawn areas even to manually placed mobs.
   // Track natural origin by entity identity across those changes.
