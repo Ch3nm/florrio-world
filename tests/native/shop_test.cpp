@@ -441,6 +441,88 @@ void daily_concurrent_connections(const std::filesystem::path& path) {
               first.profile_version(account) == version + 1,
           "Independent database connections must grant exactly one daily gift atomically");
 }
+
+void custom_pricing_and_live_offers(const std::filesystem::path& path,
+                                    const world::WorldCatalog& catalog) {
+  florr::core::GameplayTuning tuning;
+  tuning.shop_rarity_base_prices = {30, 500, 15000, 750000};
+  tuning.shop_petal_multipliers = {
+      {1, 0.0},    // Basic disabled
+      {4, 50.0},   // Square custom priced (unpriced in original client.wasm)
+      {74, 10.0},  // Coin custom priced (unpriced in original client.wasm)
+      {80, 15.0},  // Corruption custom priced (enables Ultra tier manually)
+  };
+  tuning.custom_priced_petals_in_random_shop = false;
+  const auto rules_manual = catalog.effective_shop_rules(tuning);
+  require(store::shop_price({1, 4, 0}, rules_manual) == 0 &&
+              store::shop_price({1, 7, 0}, rules_manual) == 0,
+          "Multiplier 0 must disable a petal across all shop rarities");
+  require(store::shop_price({4, 4, 0}, rules_manual) == 1500 &&
+              store::shop_price({4, 7, 0}, rules_manual) == 37500000 &&
+              store::shop_price({74, 4, 0}, rules_manual) == 300 &&
+              store::shop_price({74, 5, 0}, rules_manual) == 5000 &&
+              store::shop_price({80, 6, 0}, rules_manual) == 225000 &&
+              store::shop_price({80, 6, 3}, rules_manual) == 112500 &&
+              store::shop_price({2, 4, 0}, rules_manual) == 120,
+          "Custom base prices and petal multipliers must compute exact Stars prices");
+  require(!rules_manual.at(80).random_eligible[2] && rules_manual.at(80).random_eligible[3],
+          "Non-native custom-priced rarity must stay out of random shop until explicitly enabled");
+  tuning.custom_priced_petals_in_random_shop = true;
+  const auto rules_random = catalog.effective_shop_rules(tuning);
+  require(rules_random.at(80).random_eligible[2],
+          "Enabling customPricedPetalsInRandomShop must admit custom-priced non-native tiers");
+
+  store::Guests guests(path);
+  const auto admin = guests.identify("").token;
+  const auto buyer = guests.identify("").token;
+  const auto initial = guests.shop(buyer, rules_manual, 10000);
+  std::vector<store::ShopOffer> custom_offers = {
+      {4, 4, 0},   // Legendary Square (1500 Stars)
+      {74, 4, 0},  // Legendary Coin (300 Stars)
+      {80, 6, 3},  // Ultra Corruption -50% (112500 Stars)
+      {2, 4, 0},   {3, 5, 0},   {5, 5, 1},   {6, 6, 0},   {7, 6, 2},   {8, 7, 0},   {9, 7, 0},
+  };
+  require(guests.admin_set_shop_offers(buyer, custom_offers, rules_manual, 10050).error ==
+              "admin-required",
+          "Non-admins must not be allowed to edit live shop offers");
+  Database fixture(path);
+  fixture.execute("UPDATE guests SET is_admin=1 WHERE token='" + admin + "'");
+  std::vector<store::ShopOffer> short_offers(custom_offers.begin(), custom_offers.begin() + 9);
+  require(guests.admin_set_shop_offers(admin, short_offers, rules_manual, 10050).error ==
+              "invalid-shop-offers",
+          "Live shop edits must require exactly 10 offers");
+  auto disabled_offers = custom_offers;
+  disabled_offers[0] = {1, 4, 0};  // Disabled Basic
+  require(guests.admin_set_shop_offers(admin, disabled_offers, rules_manual, 10050).error ==
+              "invalid-shop-offers",
+          "Live shop edits must reject disabled/unpriced petals");
+  const auto saved = guests.admin_set_shop_offers(admin, custom_offers, rules_manual, 10050, false);
+  require(saved.committed && saved.audit_id > 0, "Admin live shop edit must commit and audit");
+  const auto after_edit = guests.shop(buyer, rules_manual, 10050);
+  require(after_edit.rotation == initial.rotation + 1 &&
+              after_edit.next_refresh_at == initial.next_refresh_at &&
+              after_edit.offers == custom_offers,
+          "Live shop edit without resetTimer must preserve deadline and update all 10 offers");
+  const auto saved_reset =
+      guests.admin_set_shop_offers(admin, custom_offers, rules_manual, 10500, true);
+  require(saved_reset.committed &&
+              guests.shop(buyer, rules_manual, 10500).next_refresh_at == 10500 + 72000,
+          "Live shop edit with resetTimer must reset the refresh countdown");
+
+  fixture.execute("UPDATE profiles SET stars=2000 WHERE account='" + buyer + "'");
+  const auto sq_before = count(guests, buyer, {4, 4, 0});
+  const auto coin_before = count(guests, buyer, {74, 4, 0});
+  const auto bought_sq =
+      guests.buy_shop_petal(buyer, "buy-square", {4, 4, 0}, rules_manual, 10500);
+  const auto bought_coin =
+      guests.buy_shop_petal(buyer, "buy-coin", {74, 4, 0}, rules_manual, 10500);
+  require(bought_sq.success && bought_sq.consumed == 1500 &&
+              bought_coin.success && bought_coin.consumed == 300 &&
+              guests.stars(buyer) == 200 &&
+              count(guests, buyer, {4, 4, 0}) == sq_before + 1 &&
+              count(guests, buyer, {74, 4, 0}) == coin_before + 1,
+          "Buying custom-priced Square and Coin must deduct exact Stars and grant petals");
+}
 }  // namespace
 
 int main() {
@@ -456,6 +538,7 @@ int main() {
     migrate_rotation(temporary.path / "migration.sqlite", catalog);
     prices_and_atomic_purchase(temporary.path / "purchase.sqlite", catalog);
     concurrent_purchases(temporary.path / "purchase-concurrent.sqlite", catalog);
+    custom_pricing_and_live_offers(temporary.path / "custom-pricing.sqlite", catalog);
     std::cout << "shop tests passed\n";
     return 0;
   } catch (const std::exception& error) {

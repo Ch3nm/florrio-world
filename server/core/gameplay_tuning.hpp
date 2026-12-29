@@ -3,6 +3,7 @@
 #include "core/json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -63,10 +64,35 @@ struct GameplayTuning {
   double loot_recipient_scale{1.0};
   // Multiplier applied to mob loot minimum damage thresholds (1.0 = current tuned default).
   double loot_damage_threshold_scale{1.0};
-  // Whether equipping Unique Corruption locks its slot while alive.
+  // Whether equipping Unique Corruption (or enabled PvP Corruption) locks its slot while alive.
   bool unique_corruption_locks_slot{true};
-  // Whether equipping Unique Corruption immediately cancels active Bandage Undead state.
+  // Whether equipping enabled PvP Corruption or entering a corruption aura immediately cancels Bandage Undead.
   bool unique_corruption_cancels_bandage{true};
+  // Per-rarity Corruption PvP enablement outside Hel/Rift (Ultra/Super = direct PvP vs Lv>=min_level;
+  // Eternal/Unique = aura + PvP). Defaults preserve historical Unique-only behavior.
+  bool ultra_corruption_pvp_enabled{false};
+  bool super_corruption_pvp_enabled{false};
+  bool eternal_corruption_pvp_enabled{false};
+  bool unique_corruption_pvp_enabled{true};
+  // Minimum victim level for Ultra/Super direct Corruption PvP outside Hel (vanilla = 20).
+  std::uint32_t corruption_pvp_min_level{20};
+  // Corruption aura radius for Eternal/Unique Corruption (units).
+  double corruption_aura_radius{1200.0};
+  // Relic damage-sharing aura radius (units).
+  double relic_aura_radius{2000.0};
+  // Global size (radius) multiplier for player-summoned mobs (1.0 = vanilla scaling).
+  double summon_size_multiplier{1.0};
+  // Extra size multiplier for Pharaoh Crown's Mummy Beetles (1.5 = current default).
+  double crown_summon_size_multiplier{1.5};
+  // Per-tier crafting success probabilities for Common->Unusual (0) through Super->Eternal (7).
+  std::array<double, 8> craft_chances{0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001};
+  // Custom shop rarity base prices for Legendary(4), Mythic(5), Ultra(6), Super(7).
+  std::array<std::uint32_t, 4> shop_rarity_base_prices{20, 400, 12000, 600000};
+  // Custom per-petal shop price multipliers (client petal id 1..118 -> f32 multiplier;
+  // 0 disables petal in shop, >0 enables and prices all existing L/M/U/S rarities).
+  std::map<std::uint32_t, double> shop_petal_multipliers;
+  // Whether non-natively-shoppable petals with custom prices also enter random shop rotations.
+  bool custom_priced_petals_in_random_shop{false};
   // Natural spawn anti-face-spawn exclusion radius (units) around living players.
   double spawn_exclusion_radius{500.0};
   // Per-zone spawn overrides keyed by stable spawn area id (e.g. "ant_hell/4/72").
@@ -92,6 +118,19 @@ struct GameplayTuning {
     tuning.loot_damage_threshold_scale = 1.0;
     tuning.unique_corruption_locks_slot = true;
     tuning.unique_corruption_cancels_bandage = true;
+    tuning.ultra_corruption_pvp_enabled = false;
+    tuning.super_corruption_pvp_enabled = false;
+    tuning.eternal_corruption_pvp_enabled = false;
+    tuning.unique_corruption_pvp_enabled = true;
+    tuning.corruption_pvp_min_level = 20;
+    tuning.corruption_aura_radius = 1200.0;
+    tuning.relic_aura_radius = 2000.0;
+    tuning.summon_size_multiplier = 1.0;
+    tuning.crown_summon_size_multiplier = 1.5;
+    tuning.craft_chances = {0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001};
+    tuning.shop_rarity_base_prices = {20, 400, 12000, 600000};
+    tuning.shop_petal_multipliers.clear();
+    tuning.custom_priced_petals_in_random_shop = false;
     tuning.spawn_exclusion_radius = 500.0;
     return tuning;
   }
@@ -104,7 +143,22 @@ struct GameplayTuning {
     for (const auto& [id, zone] : spawn_zone_overrides) {
       if (id.empty() || id.size() > 128 || zone.empty() || !zone.valid()) return false;
     }
+    for (const double chance : craft_chances) {
+      if (!finite_in(chance, 0.0, 1.0)) return false;
+    }
+    for (const std::uint32_t base_price : shop_rarity_base_prices) {
+      if (base_price < 1 || base_price > 100000000u) return false;
+    }
+    if (shop_petal_multipliers.size() > 128) return false;
+    for (const auto& [type, mult] : shop_petal_multipliers) {
+      if (type < 1 || type > 118 || !finite_in(mult, 0.0, 100000.0)) return false;
+    }
     return crown_summon_rarity <= 9 &&
+           corruption_pvp_min_level >= 1 && corruption_pvp_min_level <= 320 &&
+           finite_in(corruption_aura_radius, 100.0, 5000.0) &&
+           finite_in(relic_aura_radius, 100.0, 5000.0) &&
+           finite_in(summon_size_multiplier, 0.1, 5.0) &&
+           finite_in(crown_summon_size_multiplier, 0.1, 5.0) &&
            finite_in(player_restitution, 0.0, 1.5) &&
            finite_in(player_base_kick, 0.0, 1000.0) &&
            finite_in(player_player_kick, 0.0, 1000.0) &&
@@ -186,6 +240,24 @@ struct GameplayTuning {
       zones += quote_json(id) + ":" + zone_override_json(zone);
     }
     zones += "}";
+    std::string craft_json = "[";
+    for (std::size_t i = 0; i < craft_chances.size(); ++i) {
+      if (i) craft_json += ',';
+      craft_json += num(craft_chances[i]);
+    }
+    craft_json += "]";
+    std::string shop_base_json = "[";
+    for (std::size_t i = 0; i < shop_rarity_base_prices.size(); ++i) {
+      if (i) shop_base_json += ',';
+      shop_base_json += std::to_string(shop_rarity_base_prices[i]);
+    }
+    shop_base_json += "]";
+    std::string shop_mult_json = "{";
+    for (const auto& [type, mult] : shop_petal_multipliers) {
+      if (shop_mult_json.size() > 1) shop_mult_json += ',';
+      shop_mult_json += quote_json(std::to_string(type)) + ":" + num(mult);
+    }
+    shop_mult_json += "}";
     return std::string{"{\"crownSummonRarity\":"} + std::to_string(crown_summon_rarity) +
            ",\"playerRestitution\":" + num(player_restitution) +
            ",\"playerBaseKick\":" + num(player_base_kick) +
@@ -202,6 +274,24 @@ struct GameplayTuning {
            ",\"uniqueCorruptionLocksSlot\":" + (unique_corruption_locks_slot ? "true" : "false") +
            ",\"uniqueCorruptionCancelsBandage\":" +
            (unique_corruption_cancels_bandage ? "true" : "false") +
+           ",\"ultraCorruptionPvpEnabled\":" +
+           (ultra_corruption_pvp_enabled ? "true" : "false") +
+           ",\"superCorruptionPvpEnabled\":" +
+           (super_corruption_pvp_enabled ? "true" : "false") +
+           ",\"eternalCorruptionPvpEnabled\":" +
+           (eternal_corruption_pvp_enabled ? "true" : "false") +
+           ",\"uniqueCorruptionPvpEnabled\":" +
+           (unique_corruption_pvp_enabled ? "true" : "false") +
+           ",\"corruptionPvpMinLevel\":" + std::to_string(corruption_pvp_min_level) +
+           ",\"corruptionAuraRadius\":" + num(corruption_aura_radius) +
+           ",\"relicAuraRadius\":" + num(relic_aura_radius) +
+           ",\"summonSizeMultiplier\":" + num(summon_size_multiplier) +
+           ",\"crownSummonSizeMultiplier\":" + num(crown_summon_size_multiplier) +
+           ",\"craftChances\":" + craft_json +
+           ",\"shopRarityBasePrices\":" + shop_base_json +
+           ",\"shopPetalMultipliers\":" + shop_mult_json +
+           ",\"customPricedPetalsInRandomShop\":" +
+           (custom_priced_petals_in_random_shop ? "true" : "false") +
            ",\"spawnExclusionRadius\":" + num(spawn_exclusion_radius) +
            ",\"spawnZoneOverrides\":" + zones + "}";
   }
@@ -250,6 +340,73 @@ struct GameplayTuning {
       }
       if (const auto* v = object.find("uniqueCorruptionCancelsBandage")) {
         base.unique_corruption_cancels_bandage = v->as_bool();
+      }
+      if (const auto* v = object.find("ultraCorruptionPvpEnabled")) {
+        base.ultra_corruption_pvp_enabled = v->as_bool();
+      }
+      if (const auto* v = object.find("superCorruptionPvpEnabled")) {
+        base.super_corruption_pvp_enabled = v->as_bool();
+      }
+      if (const auto* v = object.find("eternalCorruptionPvpEnabled")) {
+        base.eternal_corruption_pvp_enabled = v->as_bool();
+      }
+      if (const auto* v = object.find("uniqueCorruptionPvpEnabled")) {
+        base.unique_corruption_pvp_enabled = v->as_bool();
+      }
+      if (const auto* v = object.find("corruptionPvpMinLevel")) {
+        const auto raw = v->as_integer();
+        if (raw < 1 || raw > 320) return std::nullopt;
+        base.corruption_pvp_min_level = static_cast<std::uint32_t>(raw);
+      }
+      if (const auto* v = object.find("corruptionAuraRadius")) {
+        base.corruption_aura_radius = v->as_number();
+      }
+      if (const auto* v = object.find("relicAuraRadius")) {
+        base.relic_aura_radius = v->as_number();
+      }
+      if (const auto* v = object.find("summonSizeMultiplier")) {
+        base.summon_size_multiplier = v->as_number();
+      }
+      if (const auto* v = object.find("crownSummonSizeMultiplier")) {
+        base.crown_summon_size_multiplier = v->as_number();
+      }
+      if (const auto* v = object.find("craftChances")) {
+        if (!v->is_array() || v->items().size() != base.craft_chances.size()) return std::nullopt;
+        for (std::size_t i = 0; i < base.craft_chances.size(); ++i) {
+          base.craft_chances[i] = v->items()[i].as_number();
+        }
+      }
+      if (const auto* v = object.find("shopRarityBasePrices")) {
+        if (!v->is_array() || v->items().size() != base.shop_rarity_base_prices.size()) {
+          return std::nullopt;
+        }
+        for (std::size_t i = 0; i < base.shop_rarity_base_prices.size(); ++i) {
+          const auto raw = v->items()[i].as_integer();
+          if (raw < 1 || raw > 100000000) return std::nullopt;
+          base.shop_rarity_base_prices[i] = static_cast<std::uint32_t>(raw);
+        }
+      }
+      if (const auto* v = object.find("shopPetalMultipliers")) {
+        if (!v->is_object()) return std::nullopt;
+        std::map<std::uint32_t, double> parsed;
+        for (const auto& [key, val] : v->members()) {
+          if (key.empty() || key.size() > 8) return std::nullopt;
+          std::uint64_t type{};
+          for (const char ch : key) {
+            if (ch < '0' || ch > '9') return std::nullopt;
+            type = type * 10 + static_cast<std::uint64_t>(ch - '0');
+          }
+          if (type < 1 || type > 118) return std::nullopt;
+          const double raw = val.as_number();
+          if (!std::isfinite(raw) || raw < 0.0 || raw > 100000.0) return std::nullopt;
+          // Store float32-rounded value so server and native client f2092/f1036 match bit-for-bit.
+          parsed[static_cast<std::uint32_t>(type)] =
+              static_cast<double>(static_cast<float>(raw));
+        }
+        base.shop_petal_multipliers = std::move(parsed);
+      }
+      if (const auto* v = object.find("customPricedPetalsInRandomShop")) {
+        base.custom_priced_petals_in_random_shop = v->as_bool();
       }
       if (const auto* v = object.find("spawnExclusionRadius")) {
         base.spawn_exclusion_radius = v->as_number();

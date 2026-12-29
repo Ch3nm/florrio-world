@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 
 namespace florr::net {
@@ -549,7 +551,167 @@ std::string server_status_json(const app::ServerRuntimeStatus& status) {
   return result + "]}";
 }
 
+std::string format_shop_number(double value) {
+  std::ostringstream out;
+  out << std::setprecision(9) << value;
+  return out.str();
+}
+
+bool shop_rules_satisfy_counts(const core::ShopRules& rules, const store::ShopSettings& shop) {
+  std::int64_t total = 0;
+  for (const auto count : shop.rarity_counts) {
+    if (count < 0) return true;  // Let admin_update_settings report invalid-shop-settings.
+    total += count;
+  }
+  if (total != 10) return true;  // Let admin_update_settings report invalid-shop-settings.
+  for (std::size_t tier = 0; tier < shop.rarity_counts.size(); ++tier) {
+    const auto required = shop.rarity_counts[tier];
+    if (required <= 0) continue;
+    std::int64_t available = 0;
+    for (const auto& [type, petal] : rules) {
+      (void)type;
+      if (petal.prices[tier] > 0 && petal.random_eligible[tier]) ++available;
+    }
+    if (available < required) return false;
+  }
+  return true;
+}
+
+std::string admin_shop_json(store::Guests& guests, const app::Sessions& sessions,
+                            const world::WorldCatalog& catalog) {
+  const auto settings = guests.world_settings(false);
+  const auto& tuning = settings.gameplay_tuning;
+  const auto rules = catalog.effective_shop_rules(tuning);
+  const double now = sessions.unix_seconds();
+  const auto shop = guests.shop({}, rules, now);
+  std::string out = "{\"settingsVersion\":" + core::quote_json(std::to_string(settings.version)) +
+                    ",\"rotation\":" + std::to_string(shop.rotation) +
+                    ",\"nextRefreshAt\":" + format_shop_number(shop.next_refresh_at) +
+                    ",\"now\":" + format_shop_number(now) +
+                    ",\"rarityBasePrices\":[";
+  for (std::size_t i = 0; i < tuning.shop_rarity_base_prices.size(); ++i) {
+    if (i) out += ',';
+    out += std::to_string(tuning.shop_rarity_base_prices[i]);
+  }
+  out += "],\"customPricedPetalsInRandomShop\":" +
+         std::string(tuning.custom_priced_petals_in_random_shop ? "true" : "false") +
+         ",\"petalMultipliers\":{";
+  bool first_mult = true;
+  for (const auto& [type, mult] : tuning.shop_petal_multipliers) {
+    if (!first_mult) out += ',';
+    first_mult = false;
+    out += core::quote_json(std::to_string(type)) + ":" + format_shop_number(mult);
+  }
+  out += "},\"offers\":[";
+  for (std::size_t i = 0; i < shop.offers.size(); ++i) {
+    if (i) out += ',';
+    const auto& offer = shop.offers[i];
+    const auto kind = world::petal_from_client(offer.type);
+    const auto* def = kind ? catalog.find_petal(*kind) : nullptr;
+    const auto price = store::shop_price(offer, rules);
+    const store::ShopOffer undiscounted{offer.type, offer.rarity, 0};
+    const auto base_price = store::shop_price(undiscounted, rules);
+    out += "{\"slot\":" + std::to_string(i) +
+           ",\"type\":" + std::to_string(offer.type) +
+           ",\"name\":" + core::quote_json(def ? def->name : ("#" + std::to_string(offer.type))) +
+           ",\"rarity\":" + std::to_string(offer.rarity) +
+           ",\"discount\":" + std::to_string(offer.discount) +
+           ",\"basePrice\":" + std::to_string(base_price) +
+           ",\"price\":" + std::to_string(price) +
+           ",\"magic\":" + std::string(def && def->magic ? "true" : "false") + "}";
+  }
+  out += "],\"petals\":[";
+  for (std::size_t idx = 0; idx < catalog.petals().size(); ++idx) {
+    if (idx) out += ',';
+    const auto& petal = catalog.petals()[idx];
+    const auto type = world::client_petal(petal.kind);
+    const auto custom = tuning.shop_petal_multipliers.find(type);
+    const auto rule_it = rules.find(type);
+    std::array<bool, 4> native_shoppable{};
+    std::array<bool, 4> existing{};
+    bool running_shoppable{};
+    for (int tier = 0; tier <= 7; ++tier) {
+      const auto& row = petal.rarities[static_cast<world::Rarity>(tier)];
+      if (row && row->has_shoppable) running_shoppable = row->shoppable;
+      if (tier >= 4 && row) {
+        const auto slot = static_cast<std::size_t>(tier - 4);
+        existing[slot] = true;
+        native_shoppable[slot] = running_shoppable;
+      }
+    }
+    const double eff_mult =
+        custom != tuning.shop_petal_multipliers.end()
+            ? static_cast<double>(static_cast<float>(custom->second))
+            : static_cast<double>(static_cast<float>(petal.premium_price.value_or(1.0)));
+    out += "{\"type\":" + std::to_string(type) +
+           ",\"name\":" + core::quote_json(petal.name) +
+           ",\"magic\":" + std::string(petal.magic ? "true" : "false") +
+           ",\"defaultMultiplier\":" +
+           (petal.premium_price ? format_shop_number(*petal.premium_price) : std::string("null")) +
+           ",\"customMultiplier\":" +
+           (custom != tuning.shop_petal_multipliers.end() ? format_shop_number(custom->second)
+                                                          : std::string("null")) +
+           ",\"effectiveMultiplier\":" + format_shop_number(eff_mult) +
+           ",\"existingRarities\":[";
+    for (std::size_t s = 0; s < 4; ++s) {
+      if (s) out += ',';
+      out += existing[s] ? "true" : "false";
+    }
+    out += "],\"nativeShoppable\":[";
+    for (std::size_t s = 0; s < 4; ++s) {
+      if (s) out += ',';
+      out += native_shoppable[s] ? "true" : "false";
+    }
+    out += "],\"prices\":[";
+    for (std::size_t s = 0; s < 4; ++s) {
+      if (s) out += ',';
+      out += std::to_string(rule_it != rules.end() ? rule_it->second.prices[s] : 0u);
+    }
+    out += "],\"randomEligible\":[";
+    for (std::size_t s = 0; s < 4; ++s) {
+      if (s) out += ',';
+      out += (rule_it != rules.end() && rule_it->second.random_eligible[s]) ? "true" : "false";
+    }
+    out += "]}";
+  }
+  return out + "]}";
+}
+
 }  // namespace
+
+AccountResponse public_shop_pricing(store::Guests& guests, const world::WorldCatalog& catalog) {
+  const auto settings = guests.world_settings(false);
+  const auto& tuning = settings.gameplay_tuning;
+  const auto rules = catalog.effective_shop_rules(tuning);
+  std::string out = "{\"version\":" + core::quote_json(std::to_string(settings.version)) +
+                    ",\"rarityBasePrices\":[";
+  for (std::size_t i = 0; i < tuning.shop_rarity_base_prices.size(); ++i) {
+    if (i) out += ',';
+    out += std::to_string(tuning.shop_rarity_base_prices[i]);
+  }
+  out += "],\"petalMultipliers\":{";
+  bool first = true;
+  for (const auto& petal : catalog.petals()) {
+    const auto type = world::client_petal(petal.kind);
+    const auto custom = tuning.shop_petal_multipliers.find(type);
+    std::optional<double> emit;
+    if (custom != tuning.shop_petal_multipliers.end()) {
+      emit = static_cast<double>(static_cast<float>(custom->second));
+    } else if (!petal.premium_price.has_value()) {
+      const auto found = rules.find(type);
+      if (found != rules.end() &&
+          std::any_of(found->second.prices.begin(), found->second.prices.end(),
+                      [](std::uint32_t price) { return price > 0; })) {
+        emit = 1.0;
+      }
+    }
+    if (!emit) continue;
+    if (!first) out += ',';
+    first = false;
+    out += core::quote_json(std::to_string(type)) + ":" + format_shop_number(*emit);
+  }
+  return {200, out + "}}"};
+}
 
 AccountResponse public_mobs(std::string_view path, const app::Sessions& sessions,
                             const world::WorldCatalog& catalog) {
@@ -642,6 +804,9 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   if (!guests.is_admin(actor)) {
     return error(403, "admin-required");
   }
+  if (is_account_banned(actor, guests, sessions.unix_seconds())) {
+    return error(403, "account-banned");
+  }
   const auto route = route_path(target);
   if (route == "/world/admin/performance") {
     return method == "GET" ? AccountResponse{200, performance()} : error(405, "method-not-allowed");
@@ -649,6 +814,9 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   if (method == "GET") {
     if (route == "/world/admin/server/status") {
       return {200, server_status_json(sessions.server_runtime_status())};
+    }
+    if (route == "/world/admin/shop") {
+      return {200, admin_shop_json(guests, sessions, catalog)};
     }
     if (route == "/world/admin/maps") {
       return {200, maps_json(sessions, true)};
@@ -929,13 +1097,106 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   try {
     const auto input = core::parse_json(body);
     if (refresh_shop) {
-      const auto result =
-          guests.admin_refresh_shop(actor, catalog.shop_rules(), sessions.unix_seconds());
+      const auto rules =
+          catalog.effective_shop_rules(guests.world_settings(false).gameplay_tuning);
+      const auto result = guests.admin_refresh_shop(actor, rules, sessions.unix_seconds());
       if (result.committed) {
         sessions.invalidate_shop_projection();
         sessions.refresh_shop_projection(catalog);
       }
       return mutation_result(result);
+    }
+    if (route == "/world/admin/shop" && method == "PUT") {
+      const auto& raw_offers = input.at("offers");
+      if (!raw_offers.is_array() || raw_offers.items().size() != 10) {
+        return error(400, "invalid-shop-offers");
+      }
+      std::vector<store::ShopOffer> offers;
+      offers.reserve(10);
+      for (const auto& entry : raw_offers.items()) {
+        if (!entry.is_object()) return error(400, "invalid-shop-offers");
+        const auto raw_type = entry.at("type").as_integer();
+        const auto raw_rarity = entry.at("rarity").as_integer();
+        const auto raw_discount =
+            entry.find("discount") ? entry.at("discount").as_integer() : std::int64_t{0};
+        if (raw_type < 1 || raw_type > 118 || raw_rarity < 4 || raw_rarity > 7 ||
+            raw_discount < 0 || raw_discount > 3) {
+          return error(400, "invalid-shop-offers");
+        }
+        offers.push_back({static_cast<std::uint32_t>(raw_type), static_cast<int>(raw_rarity),
+                          static_cast<std::uint8_t>(raw_discount)});
+      }
+      bool reset_timer = false;
+      if (const auto* raw_reset = input.find("resetTimer")) {
+        reset_timer = raw_reset->as_bool();
+      }
+      const auto rules =
+          catalog.effective_shop_rules(guests.world_settings(false).gameplay_tuning);
+      const auto result = guests.admin_set_shop_offers(actor, offers, rules,
+                                                       sessions.unix_seconds(), reset_timer);
+      if (!result.committed) return mutation_result(result);
+      sessions.invalidate_shop_projection();
+      sessions.refresh_shop_projection(catalog);
+      auto payload = admin_shop_json(guests, sessions, catalog);
+      payload.pop_back();
+      return {200, payload + ",\"saved\":true,\"auditId\":" +
+                       std::to_string(result.audit_id) + "}"};
+    }
+    if (route == "/world/admin/shop/pricing" && method == "PUT") {
+      const auto current = guests.world_settings(false);
+      const auto version = input.find("version") ? version_of(input) : current.version;
+      auto tuning = current.gameplay_tuning;
+      if (const auto* raw_bases = input.find("rarityBasePrices")) {
+        if (!raw_bases->is_array() ||
+            raw_bases->items().size() != tuning.shop_rarity_base_prices.size()) {
+          return error(400, "invalid-shop-pricing");
+        }
+        for (std::size_t i = 0; i < tuning.shop_rarity_base_prices.size(); ++i) {
+          const auto raw = raw_bases->items()[i].as_integer();
+          if (raw < 1 || raw > 100000000) return error(400, "invalid-shop-pricing");
+          tuning.shop_rarity_base_prices[i] = static_cast<std::uint32_t>(raw);
+        }
+      }
+      if (const auto* raw_mults = input.find("petalMultipliers")) {
+        if (!raw_mults->is_object()) return error(400, "invalid-shop-pricing");
+        std::map<std::uint32_t, double> parsed;
+        for (const auto& [key, val] : raw_mults->members()) {
+          if (key.empty() || key.size() > 8) return error(400, "invalid-shop-pricing");
+          std::uint64_t type{};
+          for (const char ch : key) {
+            if (ch < '0' || ch > '9') return error(400, "invalid-shop-pricing");
+            type = type * 10 + static_cast<std::uint64_t>(ch - '0');
+          }
+          if (type < 1 || type > 118) return error(400, "invalid-shop-pricing");
+          if (val.is_null()) continue;
+          const double raw = val.as_number();
+          if (!std::isfinite(raw) || raw < 0.0 || raw > 100000.0) {
+            return error(400, "invalid-shop-pricing");
+          }
+          parsed[static_cast<std::uint32_t>(type)] =
+              static_cast<double>(static_cast<float>(raw));
+        }
+        tuning.shop_petal_multipliers = std::move(parsed);
+      }
+      if (const auto* raw_rand = input.find("customPricedPetalsInRandomShop")) {
+        tuning.custom_priced_petals_in_random_shop = raw_rand->as_bool();
+      }
+      if (!tuning.valid()) return error(400, "invalid-shop-pricing");
+      if (!shop_rules_satisfy_counts(catalog.effective_shop_rules(tuning), current.shop)) {
+        return error(400, "insufficient-shoppable-petals");
+      }
+      const auto result = guests.admin_update_settings(
+          actor, version, current.allow_guests, current.base_drop_multiplier, std::nullopt,
+          std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+          std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, tuning);
+      if (!result.committed) return mutation_result(result);
+      sessions.reload_gameplay_tuning();
+      sessions.invalidate_shop_projection();
+      sessions.refresh_shop_projection(catalog);
+      auto payload = admin_shop_json(guests, sessions, catalog);
+      payload.pop_back();
+      return {200, payload + ",\"saved\":true,\"auditId\":" +
+                       std::to_string(result.audit_id) + "}"};
     }
     if (server_restart || server_shutdown) {
       std::int64_t delay = 10;
@@ -1747,11 +2008,24 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
         tp_multiplier = static_cast<std::uint32_t>(parsed);
       }
       std::optional<core::GameplayTuning> gameplay_tuning;
+      const auto current_settings = (shop || input.find("gameplayTuning"))
+                                        ? std::optional<store::WorldSettings>(
+                                              guests.world_settings(false))
+                                        : std::nullopt;
       if (const auto* raw_tuning = input.find("gameplayTuning")) {
-        const auto current_tuning = guests.world_settings(false).gameplay_tuning;
-        gameplay_tuning = core::GameplayTuning::from_json_object(*raw_tuning, current_tuning);
+        gameplay_tuning = core::GameplayTuning::from_json_object(
+            *raw_tuning, current_settings->gameplay_tuning);
         if (!gameplay_tuning) {
           return error(400, "invalid-gameplay-tuning");
+        }
+      }
+      if (current_settings) {
+        const auto& effective_tuning =
+            gameplay_tuning ? *gameplay_tuning : current_settings->gameplay_tuning;
+        const auto& effective_shop = shop ? *shop : current_settings->shop;
+        if (!shop_rules_satisfy_counts(catalog.effective_shop_rules(effective_tuning),
+                                       effective_shop)) {
+          return error(400, "insufficient-shoppable-petals");
         }
       }
       const auto result = guests.admin_update_settings(
@@ -1775,7 +2049,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
         }
       }
       if (result.committed && cancel_mark_confinement) sessions.configure_marks();
-      if (result.committed && shop) {
+      if (result.committed && (shop || gameplay_tuning)) {
         sessions.invalidate_shop_projection();
       }
       return mutation_result(result);

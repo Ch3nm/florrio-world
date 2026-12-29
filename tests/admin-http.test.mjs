@@ -103,6 +103,9 @@ test(
       }
       assert.equal((await request('starter-grant', { method: 'PUT', body: {} })).status, 403);
       assert.equal((await request('spawn', { method: 'POST', body: {} })).status, 403);
+      assert.equal((await request('shop', { method: 'GET' })).status, 403);
+      assert.equal((await request('shop', { method: 'PUT', body: {} })).status, 403);
+      assert.equal((await request('shop/pricing', { method: 'PUT', body: {} })).status, 403);
       assert.equal((await request('shop/refresh', { method: 'POST', body: {} })).status, 403);
       assert.equal((await request('shop/refresh', { method: 'POST', body: {}, token: '' })).status, 401);
       assert.equal(
@@ -186,6 +189,41 @@ test(
         forgeMinSeconds: 3600,
         forgeMaxSeconds: 1209600,
         uniqueFixedCooldowns: [],
+        levelCap: 320,
+        tpMultiplier: 1,
+        maxLevelCap: 320,
+        gameplayTuning: {
+          crownSummonRarity: 6,
+          playerRestitution: 0.2,
+          playerBaseKick: 60,
+          playerPlayerKick: 0,
+          petalAttractionScale: 1.8,
+          petalMaxAttractionFactor: 18,
+          petalMassMultiplier: 3,
+          moonMassMultiplier: 16,
+          heavyMassMultiplier: 12,
+          mobMassMultiplier: 1.5,
+          moundChargeSeconds: 1,
+          lootRecipientScale: 1,
+          lootDamageThresholdScale: 1,
+          uniqueCorruptionLocksSlot: true,
+          uniqueCorruptionCancelsBandage: true,
+          ultraCorruptionPvpEnabled: false,
+          superCorruptionPvpEnabled: false,
+          eternalCorruptionPvpEnabled: false,
+          uniqueCorruptionPvpEnabled: true,
+          corruptionPvpMinLevel: 20,
+          corruptionAuraRadius: 1200,
+          relicAuraRadius: 2000,
+          summonSizeMultiplier: 1,
+          crownSummonSizeMultiplier: 1.5,
+          craftChances: [0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001],
+          shopRarityBasePrices: [20, 400, 12000, 600000],
+          shopPetalMultipliers: {},
+          customPricedPetalsInRandomShop: false,
+          spawnExclusionRadius: 500,
+          spawnZoneOverrides: {},
+        },
         bugRewardPool: [],
       });
       assert.equal(
@@ -309,6 +347,85 @@ test(
       assert.equal(secondShop[0], firstShop[0] + 1);
       assert.ok(secondShop[1] >= firstShop[1]);
       assert.equal(sql(database, "SELECT count(*) FROM admin_audit_logs WHERE action='shop_refresh'")[0][0], 2);
+      const defaultPricingRes = await fetch(host.url + 'world/shop/pricing');
+      assert.equal(defaultPricingRes.status, 200);
+      const defaultPricing = await defaultPricingRes.json();
+      assert.deepEqual(defaultPricing.rarityBasePrices, [20, 400, 12000, 600000]);
+      assert.equal(defaultPricing.petalMultipliers['4'], 1);
+      assert.equal(defaultPricing.petalMultipliers['74'], 1);
+      const adminShopRes = await request('shop');
+      assert.equal(adminShopRes.status, 200);
+      const adminShop = await adminShopRes.json();
+      assert.equal(adminShop.offers.length, 10);
+      assert.equal(adminShop.petals.length, 118);
+      const pricingSave = await request('shop/pricing', {
+        method: 'PUT',
+        body: {
+          rarityBasePrices: [25, 500, 15000, 700000],
+          petalMultipliers: { 1: 0, 4: 40, 74: 10, 80: 12 },
+          customPricedPetalsInRandomShop: true,
+        },
+      });
+      assert.equal(pricingSave.status, 200);
+      const pricingData = await pricingSave.json();
+      assert.equal(pricingData.saved, true);
+      assert.deepEqual(pricingData.rarityBasePrices, [25, 500, 15000, 700000]);
+      assert.equal(pricingData.petals.find((p) => p.type === 4).prices[0], 1000);
+      assert.equal(pricingData.petals.find((p) => p.type === 74).prices[1], 5000);
+      assert.equal(pricingData.petals.find((p) => p.type === 80).prices[2], 180000);
+      assert.equal(pricingData.petals.find((p) => p.type === 1).prices[0], 0);
+      const livePricing = await (await fetch(host.url + 'world/shop/pricing')).json();
+      assert.deepEqual(livePricing.rarityBasePrices, [25, 500, 15000, 700000]);
+      assert.equal(livePricing.petalMultipliers['4'], 40);
+      assert.equal(livePricing.petalMultipliers['74'], 10);
+      assert.equal(livePricing.petalMultipliers['1'], 0);
+      const liveOffers = [
+        { type: 4, rarity: 4, discount: 0 },
+        { type: 74, rarity: 5, discount: 1 },
+        { type: 80, rarity: 6, discount: 3 },
+        { type: 2, rarity: 4, discount: 0 },
+        { type: 3, rarity: 5, discount: 0 },
+        { type: 5, rarity: 6, discount: 0 },
+        { type: 6, rarity: 6, discount: 0 },
+        { type: 7, rarity: 7, discount: 0 },
+        { type: 8, rarity: 7, discount: 0 },
+        { type: 9, rarity: 7, discount: 2 },
+      ];
+      assert.equal(
+        (await request('shop', { method: 'PUT', body: { offers: liveOffers.slice(0, 9) } })).status,
+        400,
+      );
+      assert.equal(
+        (
+          await request('shop', {
+            method: 'PUT',
+            body: { offers: [{ type: 1, rarity: 4, discount: 0 }, ...liveOffers.slice(1)] },
+          })
+        ).status,
+        400,
+      );
+      const editShopRes = await request('shop', {
+        method: 'PUT',
+        body: { offers: liveOffers, resetTimer: false },
+      });
+      assert.equal(editShopRes.status, 200);
+      const editShop = await editShopRes.json();
+      assert.equal(editShop.saved, true);
+      assert.equal(editShop.offers[0].type, 4);
+      assert.equal(editShop.offers[0].price, 1000);
+      assert.equal(editShop.offers[1].type, 74);
+      assert.equal(editShop.offers[1].price, 4500);
+      assert.equal(editShop.offers[2].type, 80);
+      assert.equal(editShop.offers[2].price, 90000);
+      assert.equal(sql(database, "SELECT count(*) FROM admin_audit_logs WHERE action='shop_edit'")[0][0], 1);
+      // Sync expected settings snapshot so the post-restart assertion verifies shop pricing persistence too.
+      settings.version = pricingData.settingsVersion;
+      settings.gameplayTuning = {
+        ...settings.gameplayTuning,
+        shopRarityBasePrices: [25, 500, 15000, 700000],
+        shopPetalMultipliers: { 1: 0, 4: 40, 74: 10, 80: 12 },
+        customPricedPetalsInRandomShop: true,
+      };
       sql(database, 'INSERT INTO guilds(id,name,tag,leader) VALUES(?,?,?,?)', [
         'test-guild',
         'Flowers',

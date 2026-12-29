@@ -100,16 +100,6 @@ std::size_t split_part_count(std::uint8_t rarity) {
   return rarity >= world::client_rarity(world::Rarity::eternal) ? 3u : 2u;
 }
 
-bool within_split_talent_budget(const core::TalentSet& talents, std::uint32_t level) {
-  std::uint32_t spent{};
-  for (const auto id : talents) {
-    if (const auto* def = core::talent_definition(id)) {
-      spent += def->cost;
-    }
-  }
-  return spent <= level - 1 + level / 5 + 8 * (level / 10);
-}
-
 wire::Equipment remap_split_equipment(const wire::Equipment& before, std::size_t old_slots,
                                       std::size_t new_slots) {
   if (old_slots == new_slots) return before;
@@ -457,6 +447,8 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
     case client_command::buy_shop_petal:
     case client_command::lock_shop: {
       const auto& catalog = *sessions_.world_->catalog();
+      const auto shop_rules =
+          catalog.effective_shop_rules(sessions_.guests_.world_settings(false).gameplay_tuning);
       const auto key = state_->operation_key(request.sequence);
       wire::Reader fields(request.payload);
       store::EconomyResult outcome;
@@ -467,7 +459,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
           break;
         }
         outcome = sessions_.guests_.lock_shop(state_->identity, key, locked != 0,
-                                               catalog.shop_rules(), sessions_.unix_seconds());
+                                               shop_rules, sessions_.unix_seconds());
       } else {
         store::ShopOffer offer;
         offer.type = fields.varuint();
@@ -479,7 +471,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
         }
         offer.discount = static_cast<std::uint8_t>(discount);
         outcome = sessions_.guests_.buy_shop_petal(state_->identity, key, offer,
-                                                    catalog.shop_rules(), sessions_.unix_seconds());
+                                                    shop_rules, sessions_.unix_seconds());
       }
       feedback.profile_changed = true;
       if (!outcome.committed) feedback.reject(outcome.error);
@@ -1138,8 +1130,8 @@ bool Session::handle_split_talents(const wire::ClientRequest& request,
       }
     }
     after.insert(*talent);
-    const auto level = core::level_from_experience(sessions_.guests_.experience(state_->identity));
-    if (!within_split_talent_budget(after, level)) {
+    const auto level = sessions_.guests_.level(state_->identity);
+    if (!sessions_.guests_.within_talent_budget(after, level)) {
       feedback.reject("insufficient-talent-points");
       feedback.profile_changed = true;
       return true;

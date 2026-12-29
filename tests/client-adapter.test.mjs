@@ -643,3 +643,74 @@ test('Super Craft chat toggle matches native checkbox behavior, filters live cha
   }
   assert.equal(window.__worldSuperCraftChatToggle.isEnabled(), false);
 });
+
+test('shop pricing sync patches native WASM rarity base prices and per-petal multipliers (including Square/Coin)', async () => {
+  const heap = new ArrayBuffer(6 * 1024 * 1024);
+  const HEAPU8 = new Uint8Array(heap);
+  const HEAPU32 = new Uint32Array(heap);
+  const HEAPF32 = new Float32Array(heap);
+  const HEAPF64 = new Float64Array(heap);
+  // Seed vanilla defaults as f429 initializes them (Square=4 and Coin=74 are 0.0f in unmodified client.wasm).
+  HEAPF64[(444272 + 4 * 8) >>> 3] = 20;
+  HEAPF64[(444272 + 5 * 8) >>> 3] = 400;
+  HEAPF64[(444272 + 6 * 8) >>> 3] = 12000;
+  HEAPF64[(444272 + 7 * 8) >>> 3] = 600000;
+  HEAPF32[(5716272 + 2 * 40) >>> 2] = 4.0;
+  HEAPF32[(5716272 + 4 * 40) >>> 2] = 0.0;
+  HEAPF32[(5716272 + 74 * 40) >>> 2] = 0.0;
+  HEAPU8[5721016] = 0; // f429 not yet initialized
+  // Active world with singleton at 6000000
+  HEAPU8[5440332] = 1;
+  HEAPU32[(5440336 + 1396) >>> 2] = 5800000;
+
+  let currentPricing = {
+    version: '10',
+    rarityBasePrices: [25, 500, 15000, 750000],
+    petalMultipliers: { 2: 8.5, 4: 50, 74: 10 },
+  };
+  const runtime = { HEAPU8, HEAPU32, HEAPF32, HEAPF64 };
+  const window = {
+    location: { href: 'http://localhost:8490/' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    Module: runtime,
+    async fetch(url) {
+      if (url === '/world/shop/pricing') {
+        return { ok: true, status: 200, json: async () => currentPricing };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+  vm.runInNewContext(localSource, { window, URL, performance, document: {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  // Must not overwrite before f429 sets init flag 5721016.
+  runtime.preMainLoop();
+  assert.equal(HEAPF32[(5716272 + 4 * 40) >>> 2], 0.0);
+
+  // Once f429 finishes, preMainLoop snapshots originals and applies server pricing.
+  HEAPU8[5721016] = 1;
+  runtime.preMainLoop();
+  assert.equal(HEAPF64[(444272 + 4 * 8) >>> 3], 25);
+  assert.equal(HEAPF64[(444272 + 5 * 8) >>> 3], 500);
+  assert.equal(HEAPF64[(444272 + 6 * 8) >>> 3], 15000);
+  assert.equal(HEAPF64[(444272 + 7 * 8) >>> 3], 750000);
+  assert.equal(HEAPF32[(5716272 + 2 * 40) >>> 2], 8.5);
+  assert.equal(HEAPF32[(5716272 + 4 * 40) >>> 2], 50);
+  assert.equal(HEAPF32[(5716272 + 74 * 40) >>> 2], 10);
+
+  // When server pushes new shop offers (mutating singleton+20..50) and removes custom Light override,
+  // syncShopPricing immediately re-fetches and restores Light back to its snapshotted vanilla 4.0f.
+  currentPricing = {
+    version: '11',
+    rarityBasePrices: [20, 400, 12000, 600000],
+    petalMultipliers: { 4: 1 },
+  };
+  HEAPU8[5800000 + 20] = 4;
+  runtime.preMainLoop();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  runtime.preMainLoop();
+  assert.equal(HEAPF64[(444272 + 4 * 8) >>> 3], 20);
+  assert.equal(HEAPF32[(5716272 + 2 * 40) >>> 2], 4.0);
+  assert.equal(HEAPF32[(5716272 + 4 * 40) >>> 2], 1.0);
+  assert.equal(HEAPF32[(5716272 + 74 * 40) >>> 2], 0.0);
+});

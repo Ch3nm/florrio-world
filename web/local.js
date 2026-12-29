@@ -4778,11 +4778,181 @@
       }
     }
   }
+  // Build 52618cae. Synchronize server-configured shop rarity base prices
+  // (f64[10] at 444272, indices 4..7) and per-petal price multipliers
+  // (f32 at 5716272 + type * 40, initialized once when u8[5721016] becomes 1)
+  // directly into native WASM memory so the original Shop UI displays and
+  // validates custom prices and unpriced petals (e.g. Square, Coin) natively.
+  const syncShopPricing = (() => {
+    const RARITY_BASE_ADDR = 444272;
+    const PETAL_PRICE_BASE_ADDR = 5716272;
+    const PETAL_PRICE_STRIDE = 40;
+    const PETAL_PRICE_INIT_FLAG = 5721016;
+    const PETAL_MAX_TYPE = 118;
+    const WORLD_ACTIVE_ADDR = 5440332;
+    const WORLD_SINGLETON_PTR_ADDR = 5440336 + 1396;
+    const SINGLETON_OFFERS_OFFSET = 20;
+    const SINGLETON_OFFERS_LEN = 30;
+    const REFRESH_INTERVAL_MS = 12000;
+    const FOCUS_MIN_GAP_MS = 1500;
+
+    let originalBasePrices = null;
+    let originalPetalMultipliers = null;
+    let latestData = null;
+    let appliedVersion = '';
+    let appliedBuffer = null;
+    let inFlight = false;
+    let disabled = false;
+    let lastFetchAt = 0;
+    let lastOffersHash = 0;
+    let hasOffersHash = false;
+
+    const snapshotOriginals = (floats, doubles) => {
+      if (!originalBasePrices) {
+        originalBasePrices = [
+          doubles[(RARITY_BASE_ADDR + 4 * 8) >>> 3],
+          doubles[(RARITY_BASE_ADDR + 5 * 8) >>> 3],
+          doubles[(RARITY_BASE_ADDR + 6 * 8) >>> 3],
+          doubles[(RARITY_BASE_ADDR + 7 * 8) >>> 3],
+        ];
+      }
+      if (!originalPetalMultipliers) {
+        originalPetalMultipliers = new Float32Array(PETAL_MAX_TYPE + 1);
+        for (let type = 1; type <= PETAL_MAX_TYPE; ++type) {
+          originalPetalMultipliers[type] =
+            floats[(PETAL_PRICE_BASE_ADDR + type * PETAL_PRICE_STRIDE) >>> 2];
+        }
+      }
+    };
+
+    const applyIfReady = () => {
+      const { HEAPU8: bytes, HEAPF32: floats, HEAPF64: doubles } = runtime;
+      if (!bytes || !floats || !doubles || !latestData) return;
+      if (bytes.length <= PETAL_PRICE_INIT_FLAG || bytes[PETAL_PRICE_INIT_FLAG] === 0) return;
+      if (appliedVersion === latestData.version && appliedBuffer === bytes.buffer) return;
+      snapshotOriginals(floats, doubles);
+      const bases =
+        Array.isArray(latestData.rarityBasePrices) && latestData.rarityBasePrices.length === 4
+          ? latestData.rarityBasePrices
+          : originalBasePrices;
+      for (let i = 0; i < 4; ++i) {
+        const val = Number(bases[i]);
+        if (Number.isFinite(val) && val >= 0) {
+          doubles[(RARITY_BASE_ADDR + (4 + i) * 8) >>> 3] = val;
+        }
+      }
+      const mults =
+        latestData.petalMultipliers && typeof latestData.petalMultipliers === 'object'
+          ? latestData.petalMultipliers
+          : null;
+      for (let type = 1; type <= PETAL_MAX_TYPE; ++type) {
+        const key = String(type);
+        let value = originalPetalMultipliers[type];
+        if (mults && Object.prototype.hasOwnProperty.call(mults, key)) {
+          const parsed = Number(mults[key]);
+          if (Number.isFinite(parsed) && parsed >= 0) value = Math.fround(parsed);
+        }
+        floats[(PETAL_PRICE_BASE_ADDR + type * PETAL_PRICE_STRIDE) >>> 2] = value;
+      }
+      appliedVersion = latestData.version;
+      appliedBuffer = bytes.buffer;
+    };
+
+    const fetchPricing = (force = false, minGap = 0) => {
+      const fetchFn =
+        typeof window !== 'undefined' && typeof window.fetch === 'function'
+          ? window.fetch.bind(window)
+          : typeof fetch === 'function'
+            ? fetch
+            : null;
+      if (disabled || inFlight || !fetchFn) return;
+      const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+      if (minGap > 0 && lastFetchAt > 0 && now - lastFetchAt < minGap) return;
+      if (!force && lastFetchAt > 0 && now - lastFetchAt < REFRESH_INTERVAL_MS) return;
+      if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlight = true;
+      lastFetchAt = now;
+      fetchFn('/world/shop/pricing', { cache: 'no-store' })
+        .then((response) => {
+          if (response.status === 404) {
+            disabled = true;
+            return null;
+          }
+          if (!response.ok) return null;
+          return response.json();
+        })
+        .then((payload) => {
+          if (!payload || typeof payload !== 'object') return;
+          const version = String(payload.version ?? '') + '|' +
+            JSON.stringify(payload.rarityBasePrices ?? []) + '|' +
+            JSON.stringify(payload.petalMultipliers ?? {});
+          latestData = {
+            version,
+            rarityBasePrices: payload.rarityBasePrices,
+            petalMultipliers: payload.petalMultipliers,
+          };
+          applyIfReady();
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const pollOffersChanged = () => {
+      const { HEAPU8: bytes, HEAPU32: words } = runtime;
+      if (!bytes || !words || bytes.length <= WORLD_SINGLETON_PTR_ADDR + 4) return false;
+      if (!bytes[WORLD_ACTIVE_ADDR]) return false;
+      const singleton = words[WORLD_SINGLETON_PTR_ADDR >>> 2];
+      if (!singleton || singleton + SINGLETON_OFFERS_OFFSET + SINGLETON_OFFERS_LEN > bytes.length) {
+        return false;
+      }
+      let hash = 2166136261;
+      const start = singleton + SINGLETON_OFFERS_OFFSET;
+      for (let i = 0; i < SINGLETON_OFFERS_LEN; ++i) {
+        hash = Math.imul(hash ^ bytes[start + i], 16777619);
+      }
+      if (!hasOffersHash) {
+        hasOffersHash = true;
+        lastOffersHash = hash;
+        return false;
+      }
+      if (hash !== lastOffersHash) {
+        lastOffersHash = hash;
+        return true;
+      }
+      return false;
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') fetchPricing(true, FOCUS_MIN_GAP_MS);
+      });
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', () => fetchPricing(true, FOCUS_MIN_GAP_MS));
+    }
+    fetchPricing(true);
+
+    return function tick() {
+      if (disabled) return;
+      applyIfReady();
+      if (pollOffersChanged()) {
+        fetchPricing(true);
+      } else {
+        fetchPricing(false);
+      }
+    };
+  })();
+
   const preMainLoop = runtime.preMainLoop;
   runtime.preMainLoop = function (...args) {
     // f665/f3618 read this native Skip flag; f1535 clears it on account reset.
     runtime.HEAPU8[4663825] = 1;
     syncPassiveMimics();
+    syncShopPricing();
     syncSuperCraftChatEntries();
     return preMainLoop?.apply(this, args);
   };

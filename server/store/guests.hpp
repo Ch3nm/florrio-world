@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace florr::store {
@@ -475,6 +476,8 @@ class Guests {
   [[nodiscard]] std::uint32_t level(const std::string& token) const {
     return progression().level(experience(token));
   }
+  [[nodiscard]] bool within_talent_budget(const core::TalentSet& talents,
+                                          std::uint32_t level) const;
   ~Guests();
   Guests(const Guests&) = delete;
   Guests& operator=(const Guests&) = delete;
@@ -502,6 +505,10 @@ class Guests {
   [[nodiscard]] ShopState shop(const std::string& token, const core::ShopRules& rules, double now);
   AdminResult admin_refresh_shop(const std::string& actor, const core::ShopRules& rules,
                                  double now);
+  AdminResult admin_set_shop_offers(const std::string& actor,
+                                    const std::vector<ShopOffer>& offers,
+                                    const core::ShopRules& rules, double now,
+                                    bool reset_timer = false);
   EconomyResult lock_shop(const std::string& token, const std::string& key, bool locked,
                           const core::ShopRules& rules, double now);
   EconomyResult buy_shop_petal(const std::string& token, const std::string& key,
@@ -758,7 +765,6 @@ class Guests {
   };
   explicit Guests(core::Progression progression);
   std::shared_ptr<SharedProgression> progression_;
-  bool within_talent_budget(const core::TalentSet& talents, std::uint32_t level) const;
   class WalCheckpointer;
   std::unique_ptr<WalCheckpointer> checkpointer_;
   std::unique_ptr<Guests> simulation_;
@@ -766,6 +772,8 @@ class Guests {
   sqlite3* db_{};
   bool nonblocking_writes_{};
   mutable std::mutex mutex_;
+  mutable std::int64_t public_id_indexed_rowid_{};
+  mutable std::unordered_map<std::string, std::string> public_id_index_;
   mutable std::uint64_t bonus_revision_{};
   mutable double bonus_read_time_{-1};
   mutable std::map<std::string, Bonus> recent_bonuses_;

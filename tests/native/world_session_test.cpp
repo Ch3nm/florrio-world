@@ -5502,6 +5502,58 @@ void auto_switch_talents_and_hide_low_rarity_drops(const std::filesystem::path& 
           "Switching to K+0 (slot 19) must auto-switch to Talent Preset 19");
 }
 
+void soul_splitter_progression_budget(const std::filesystem::path& database) {
+  const auto run_case = [&](const std::filesystem::path& db_path, std::uint32_t level_cap,
+                            std::uint32_t tp_multiplier, bool expect_cost2_allowed) {
+    florr::store::Guests guests(db_path, false, florr::core::Progression{level_cap, tp_multiplier});
+    w::WorldInstance world(core::WorldInstanceId(709), garden(), 709, content_catalog());
+    world.enqueue_fixture("empty");
+    world.step(0.05);
+    app::Sessions sessions(guests, &world);
+    Client client(sessions);
+    client.identify();
+    const auto splitter_type = w::client_petal(w::Petal::splitter);
+    // Grant raw XP well beyond level 2 (~Lv 34 uncapped) to ensure level_cap is enforced.
+    guests.record_mob_defeat(client.identity, "split-cap-xp", 1, 0, 500000);
+    require(guests.pickup(client.identity, "split-cap-petal", splitter_type, 7, 1).committed,
+            "Grant Super Soul Splitter");
+    sessions.refresh_admin_profile(client.identity);
+    std::uint32_t sequence = 1;
+    client.send(requests({
+        {sequence++, client_command::equip_from_inventory,
+         wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
+        {sequence++, client_command::ready, {1}},
+    }));
+    advance(world, client);
+    advance(world, client);
+    const auto parts = world.split_parts(client.session.account());
+    require(parts.size() == 2, "Super Soul Splitter must spawn two flowers");
+    // Switch control to sibling part 1.
+    client.send(requests({{sequence++, client_command::assign_secondary,
+                           wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
+    advance(world, client);
+    // Talent 12 (health1) costs 2 TP; base_talent_points(2) == 1.
+    client.send(requests({{sequence++, client_command::buy_talent,
+                           wire::Writer{}.varuint(12).bytes}}));
+    advance(world, client);
+    if (expect_cost2_allowed) {
+      require(world.player_talents(parts[1]) == core::TalentSet{12},
+              "Soul Splitter sibling must respect multiplied talent points (tp_multiplier=2)");
+    } else {
+      require(world.player_talents(parts[1]).empty(),
+              "Soul Splitter sibling must not exceed capped level talent budget despite higher raw XP");
+      // Talent 52 (petal_rotation1) costs 1 TP and must still be allowed at level_cap=2.
+      client.send(requests({{sequence++, client_command::buy_talent,
+                             wire::Writer{}.varuint(52).bytes}}));
+      advance(world, client);
+      require(world.player_talents(parts[1]) == core::TalentSet{52},
+              "Soul Splitter sibling must allow talents within capped level budget");
+    }
+  };
+  run_case(database.string() + ".capped", 2, 1, false);
+  run_case(database.string() + ".multiplied", 2, 2, true);
+}
+
 void soul_splitter_talent_preset(const std::filesystem::path& database) {
   florr::store::Guests guests(database);
   w::WorldInstance world(core::WorldInstanceId(702), garden(), 702, content_catalog());
@@ -6044,6 +6096,7 @@ int main(int argc, char** argv) {
     crown_virtual_petals(temporary.path / "crown-virtual-petals.sqlite");
     camera_axis_sparse_projection(temporary.path / "camera-axis-sparse.sqlite");
     ankh_teleport_camera_sync(temporary.path / "ankh-teleport-camera.sqlite");
+    soul_splitter_progression_budget(temporary.path / "soul-splitter-budget.sqlite");
     soul_splitter_talent_preset(temporary.path / "soul-splitter-preset.sqlite");
     soul_splitter_mechanics(temporary.path / "soul-splitter.sqlite");
     mob_gallery_and_progression(temporary.path / "gallery.sqlite");

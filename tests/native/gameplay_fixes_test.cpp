@@ -1,4 +1,5 @@
 #include "world/world_instance.hpp"
+#include "world/interactions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2571,6 +2572,121 @@ void silverfish_carried_garbage_respects_walls() {
   }
 }
 
+void configurable_summon_size_and_corruption_pvp() {
+  // 1. Summon size multiplier scales egg hatchlings & Pharaoh Crown Mummy Beetles.
+  {
+    w::Loadout eq{};
+    eq[0] = {w::Petal::beetle_egg, w::Rarity::common};
+    auto base_world = world(eq);
+    auto base_tuning = base_world->gameplay_tuning();
+    base_tuning.summon_size_multiplier = 1.0;
+    base_world->set_gameplay_tuning(base_tuning);
+    steps(*base_world, 8);
+    const auto egg1 = base_world->petal_slot_status(player(*base_world).life)[0].petals[0];
+    base_world->profile(egg1)->health = 0;
+    base_world->step(.05);
+    double radius_1x = 0;
+    for (const auto& body : base_world->bodies().snapshot()) {
+      const auto* p = base_world->profile(body.id);
+      if (p && p->kind == w::EntityKind::mob && p->mob == w::Mob::beetle && p->owner.valid()) {
+        radius_1x = p->radius;
+      }
+    }
+
+    auto big_world = world(eq);
+    auto big_tuning = big_world->gameplay_tuning();
+    big_tuning.summon_size_multiplier = 2.5;
+    big_world->set_gameplay_tuning(big_tuning);
+    steps(*big_world, 8);
+    const auto egg2 = big_world->petal_slot_status(player(*big_world).life)[0].petals[0];
+    big_world->profile(egg2)->health = 0;
+    big_world->step(.05);
+    double radius_25x = 0;
+    for (const auto& body : big_world->bodies().snapshot()) {
+      const auto* p = big_world->profile(body.id);
+      if (p && p->kind == w::EntityKind::mob && p->mob == w::Mob::beetle && p->owner.valid()) {
+        radius_25x = p->radius;
+      }
+    }
+    check(radius_1x > 0 && radius_25x > radius_1x * 2.0,
+          "summon_size_multiplier must scale summoned mob radius");
+  }
+
+  // 2. Ultra/Super direct Corruption PvP toggle & min-level gate + Eternal aura radius.
+  {
+    w::Loadout corr_eq{};
+    corr_eq[0] = {w::Petal::corruption, w::Rarity::ultra};
+    corr_eq[1] = {w::Petal::basic, w::Rarity::common};
+    auto instance = world(corr_eq);
+    instance->enqueue_level(core::AccountId(1), 30);
+    instance->enqueue_level(core::AccountId(2), 25);
+    instance->enqueue_level(core::AccountId(3), 10);
+    instance->enqueue_loadout(core::AccountId(2), {});
+    instance->enqueue_loadout(core::AccountId(3), {});
+    instance->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+    instance->enqueue_join(core::AccountId(3), core::ConnectionId(3));
+    steps(*instance, 2);
+
+    const auto p1 = instance->players().find_account(core::AccountId(1))->body;
+    const auto p2 = instance->players().find_account(core::AccountId(2))->body;
+    const auto p3 = instance->players().find_account(core::AccountId(3))->body;
+    const auto center = instance->bodies().find(p1)->position;
+    instance->bodies().find(p2)->position = center + core::Vec2{400, 0};
+    instance->bodies().find(p3)->position = center + core::Vec2{800, 0};
+
+    // Default: Ultra Corruption PvP is OFF.
+    {
+      w::InteractionRules rules(*instance);
+      check(!rules.pvp_target(core::AccountId(1), *instance->profile(p2)) &&
+                !rules.pvp_target(core::AccountId(2), *instance->profile(p1)) &&
+                instance->locked_equipment_slots(core::AccountId(1)).empty(),
+            "Ultra Corruption PvP must remain disabled by default");
+    }
+
+    // Turn ON Ultra Corruption PvP with min level 20.
+    auto tuning = instance->gameplay_tuning();
+    tuning.ultra_corruption_pvp_enabled = true;
+    tuning.corruption_pvp_min_level = 20;
+    instance->set_gameplay_tuning(tuning);
+    steps(*instance, 1);
+    {
+      w::InteractionRules rules(*instance);
+      check(rules.pvp_target(core::AccountId(1), *instance->profile(p2)) &&
+                rules.pvp_target(core::AccountId(2), *instance->profile(p1)),
+            "Enabled Ultra Corruption must allow bidirectional PvP against Lv>=20 players");
+      check(!rules.pvp_target(core::AccountId(1), *instance->profile(p3)) &&
+                !rules.pvp_target(core::AccountId(3), *instance->profile(p1)),
+            "Enabled Ultra Corruption must respect corruption_pvp_min_level");
+      check(!instance->locked_equipment_slots(core::AccountId(1)).empty(),
+            "Enabled Ultra Corruption must lock its slot when unique_corruption_locks_slot is on");
+    }
+
+    // Eternal Corruption aura toggle & custom aura radius (600 units).
+    w::Loadout et_eq{};
+    et_eq[0] = {w::Petal::corruption, w::Rarity::eternal};
+    auto et_world = world(et_eq);
+    et_world->enqueue_loadout(core::AccountId(2), {});
+    et_world->enqueue_loadout(core::AccountId(3), {});
+    et_world->enqueue_join(core::AccountId(2), core::ConnectionId(2));
+    et_world->enqueue_join(core::AccountId(3), core::ConnectionId(3));
+    steps(*et_world, 2);
+    const auto e1 = et_world->players().find_account(core::AccountId(1))->body;
+    const auto e2 = et_world->players().find_account(core::AccountId(2))->body;
+    const auto e3 = et_world->players().find_account(core::AccountId(3))->body;
+    const auto ec = et_world->bodies().find(e1)->position;
+    et_world->bodies().find(e2)->position = ec + core::Vec2{450, 0};
+    et_world->bodies().find(e3)->position = ec + core::Vec2{900, 0};
+    auto et_tuning = et_world->gameplay_tuning();
+    et_tuning.eternal_corruption_pvp_enabled = true;
+    et_tuning.corruption_aura_radius = 600.0;
+    et_world->set_gameplay_tuning(et_tuning);
+    steps(*et_world, 2);
+    check(et_world->profile(e2)->status.corrupted_until > et_world->elapsed() &&
+              et_world->profile(e3)->status.corrupted_until <= et_world->elapsed(),
+          "Enabled Eternal Corruption must apply corruption aura within configurable aura radius");
+  }
+}
+
 int main() {
   florr::world::WorldInstance::enable_event_diagnostics();
   try {
@@ -2620,6 +2736,7 @@ int main() {
     square_and_crown_summon_caps_prevent_infinite_summon();
     physics_orbit_moon_mass_and_moon_ygg_distant_revive();
     silverfish_carried_garbage_respects_walls();
+    configurable_summon_size_and_corruption_pvp();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -154,6 +154,10 @@ add_executable(
 )
 target_compile_definitions(world_host_dev PRIVATE WORLD_DEVELOPMENT=1)
 target_link_libraries(world_host_dev PRIVATE world_server world_boost_headers)
+if(MSVC)
+  target_compile_options(world_host PRIVATE /bigobj)
+  target_compile_options(world_host_dev PRIVATE /bigobj)
+endif()
 
 option(WORLD_BUILD_BENCHMARKS "Build the native world performance benchmark" OFF)
 if(WORLD_BUILD_BENCHMARKS)

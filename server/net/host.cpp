@@ -123,6 +123,7 @@ struct Host {
   std::size_t maximum_queued_bytes{}, maximum_queued_frames{};
   std::size_t account_requests{};
   florr::net::RegistrationGuard registration_guard;
+  florr::net::AccountRateLimiter bug_rate_limiter{6.0, 0.1};
   std::unique_ptr<florr::store::Guests> account_store;
   asio::thread_pool account_workers{2};
   std::unique_ptr<florr::store::Guests> reward_writer;
@@ -871,10 +872,15 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
                 : "{\"error\":\"method-not-allowed\"}");
     return;
   }
+  const bool guild_ui_route = path == "/world/accounts/guild-ui";
+  const bool chat_preferences_route = path == "/world/accounts/chat-preferences";
+  const bool preferences_route = path == "/world/accounts/preferences";
+  const bool talent_presets_route = path == "/world/accounts/talent-presets";
   if (self->host.startup.rift &&
       (florr::net::is_account_route(target) || florr::net::is_admin_route(target) ||
-       florr::net::is_bug_route(target) || path == "/world/unique" ||
-       path.starts_with("/world/mobs"))) {
+       florr::net::is_bug_route(target) || guild_ui_route || chat_preferences_route ||
+       preferences_route || talent_presets_route || path == "/world/unique" ||
+       path == "/world/shop/pricing" || path.starts_with("/world/mobs"))) {
     respond(404, "{\"error\":\"unknown-route\"}");
     return;
   }
@@ -913,23 +919,22 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
     }
     return;
   }
-  if (path == "/world/accounts/guild-ui") {
+  if (path == "/world/shop/pricing") {
     try {
-      auto result = florr::net::handle_guild_ui_request(
-          method, authorization, type, request.body(), self->host.guests, self->host.sessions);
+      auto result = method == "GET"
+                        ? florr::net::public_shop_pricing(self->host.guests,
+                                                          *self->host.startup.content)
+                        : florr::net::error(405, "method-not-allowed");
       self->respond(result.status, std::move(result.body));
     } catch (const std::exception&) {
-      self->respond(503, "{\"error\":\"guild-ui-unavailable\"}");
+      self->respond(503, "{\"error\":\"shop-pricing-unavailable\"}");
     }
     return;
   }
-  const bool chat_preferences_route = path == "/world/accounts/chat-preferences";
-  const bool preferences_route = path == "/world/accounts/preferences";
-  const bool talent_presets_route = path == "/world/accounts/talent-presets";
   const bool bug_route = florr::net::is_bug_route(target);
   const bool admin_route = florr::net::is_admin_route(target);
   std::unique_lock<std::mutex> admission;
-  if ((bug_route || admin_route || chat_preferences_route || preferences_route ||
+  if ((bug_route || admin_route || guild_ui_route || chat_preferences_route || preferences_route ||
        talent_presets_route) &&
       method != "GET" && method != "HEAD") {
     // Preserve the previous writer timeout without sleeping on the I/O loop.
@@ -952,6 +957,16 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
       });
       return;
     }
+  }
+  if (guild_ui_route) {
+    try {
+      auto result = florr::net::handle_guild_ui_request(
+          method, authorization, type, request.body(), self->host.guests, self->host.sessions);
+      self->respond(result.status, std::move(result.body));
+    } catch (const std::exception&) {
+      self->respond(503, "{\"error\":\"guild-ui-unavailable\"}");
+    }
+    return;
   }
   if (chat_preferences_route) {
     try {
@@ -985,9 +1000,9 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
   }
   if (bug_route) {
     try {
-      auto result =
-          florr::net::handle_bug_request(method, target, authorization, type, request.body(),
-                                         self->host.guests, *self->host.startup.content);
+      auto result = florr::net::handle_bug_request(
+          method, target, authorization, type, request.body(), self->host.guests,
+          *self->host.startup.content, &self->host.bug_rate_limiter);
       self->respond(result.status, std::move(result.body));
     } catch (const std::exception&) {
       self->respond(503, "{\"error\":\"bugs-unavailable\"}");

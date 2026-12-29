@@ -1,9 +1,12 @@
 #include "app/session.hpp"
+#include "auth/rift_reward.hpp"
 #include "test_world.hpp"
 #include "app/world_router.hpp"
 #include "core/json.hpp"
 #include "net/account_routes.hpp"
 #include "net/admin_routes.hpp"
+#include "net/bug_routes.hpp"
+#include "net/rift_routes.hpp"
 #include "store/guests.hpp"
 #include "legacy_pickups.hpp"
 #include "store/password.hpp"
@@ -911,6 +914,219 @@ void guest_policy_handshakes(const std::filesystem::path& path) {
   require(scalar(path, "SELECT count(*) FROM guests") == accounts + 2,
           "Reopening guest access must allow a fresh native hello");
 }
+
+void http_ban_rate_limit_and_public_id_index(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  const auto admin = guests.register_account("SecAdmin", "admin-password").token;
+  const auto leader = guests.register_account("SecLeader", "leader-password").token;
+  const auto member = guests.register_account("SecMember", "member-password").token;
+  execute(path,
+          "UPDATE guests SET is_admin=1 WHERE token=(SELECT account FROM profiles WHERE name='SecAdmin')");
+  require(guests.create_guild(leader, "SecurityGuild", "SG").committed, "Create guild fixture");
+  require(guests.invite_guild(leader, member).committed && guests.accept_guild(member).committed,
+          "Join member to guild fixture");
+  const auto catalog = florr::world::WorldCatalog::load(
+      std::filesystem::path(WORLD_SOURCE_ROOT) / "data/catalog/catalog.json");
+  auto world = florr::test::empty_world();
+  florr::app::Sessions sessions(guests, &world);
+  florr::net::RegistrationGuard reg_guard;
+  florr::net::AccountRateLimiter bug_limiter(6.0, 0.1);
+  const auto bearer = [](const std::string& tok) { return "Bearer " + tok; };
+
+  // 1. Seed a bug report while unbanned so we can test reply/moderate while banned.
+  const auto seed_bug = florr::net::handle_bug_request(
+      "POST", "/world/bugs", bearer(leader), "application/json",
+      R"({"title":"Seed Bug","description":"Initial description"})", guests, catalog, &bug_limiter);
+  require(seed_bug.status == 201, "Unbanned user must be able to create a bug report");
+  const auto bug_id = florr::core::parse_json(seed_bug.body).at("id").as_string();
+
+  // 2. Ban leader and verify EVERY authenticated HTTP mutation rejects with 403 account-banned.
+  const auto leader_ban_ver = guests.ban_version(leader);
+  require(leader_ban_ver &&
+              guests.admin_ban_user(admin, leader, *leader_ban_ver, 3600, sessions.unix_seconds())
+                  .committed,
+          "Ban leader account");
+  const auto banned_bug = florr::net::handle_bug_request(
+      "POST", "/world/bugs", bearer(leader), "application/json",
+      R"({"title":"Spam","description":"Banned post"})", guests, catalog, &bug_limiter);
+  require(banned_bug.status == 403 &&
+              florr::core::parse_json(banned_bug.body).at("error").as_string() == "account-banned",
+          "Banned account must not create bug reports");
+  const auto banned_reply = florr::net::handle_bug_request(
+      "POST", "/world/bugs/" + bug_id + "/replies", bearer(leader), "application/json",
+      R"({"content":"Banned reply"})", guests, catalog, &bug_limiter);
+  require(banned_reply.status == 403 &&
+              florr::core::parse_json(banned_reply.body).at("error").as_string() == "account-banned",
+          "Banned account must not reply to bug reports");
+  const auto banned_guild_officer = florr::net::handle_guild_ui_request(
+      "POST", bearer(leader), "application/json",
+      R"({"action":"set-officer","name":"SecMember","officer":true})", guests, sessions);
+  require(banned_guild_officer.status == 403 &&
+              florr::core::parse_json(banned_guild_officer.body).at("error").as_string() ==
+                  "account-banned",
+          "Banned guild leader must not promote officers via HTTP");
+  const auto banned_guild_cmd = florr::net::handle_guild_ui_request(
+      "POST", bearer(leader), "application/json",
+      R"({"action":"command","command":"/gkick SecMember"})", guests, sessions);
+  require(banned_guild_cmd.status == 403, "Banned account must not run guild commands via HTTP");
+  const auto banned_prefs = florr::net::handle_preferences_request(
+      "POST", bearer(leader), "application/json", R"({"autoSwitchTalents":true})", guests, sessions);
+  require(banned_prefs.status == 403, "Banned account must not mutate UI preferences");
+  const auto banned_chat_prefs = florr::net::handle_chat_preferences_request(
+      "POST", bearer(leader), "application/json", R"({"superCraft":false})", guests, sessions);
+  require(banned_chat_prefs.status == 403, "Banned account must not mutate chat preferences");
+  const auto banned_presets = florr::net::handle_talent_presets_request(
+      "POST", bearer(leader), "application/json", R"({"action":"save","slot":0})", guests, sessions);
+  require(banned_presets.status == 403, "Banned account must not mutate talent presets");
+  const auto banned_reset = florr::net::handle_account_request(
+      "POST", "/world/accounts/reset-password", "application/json",
+      std::string("{\"token\":") + florr::core::quote_json(leader) +
+          R"(,"password":"new-password-123"})",
+      guests, reg_guard, &catalog);
+  require(banned_reset.status == 403 &&
+              florr::core::parse_json(banned_reset.body).at("error").as_string() == "account-banned",
+          "Banned account must not reset password via HTTP");
+  florr::auth::RiftRewardSigner signer;
+  const auto receipt =
+      signer.issue(1, 7, static_cast<std::int64_t>(sessions.unix_seconds() * 1000));
+  const auto banned_rift = florr::net::handle_rift_reward_request(
+      "POST", "/world/rift/redeem", bearer(leader), "application/json",
+      std::string("{\"receipt\":") + florr::core::quote_json(receipt) + "}", guests, sessions,
+      signer.public_key());
+  require(banned_rift.status == 403 &&
+              florr::core::parse_json(banned_rift.body).at("error").as_string() == "account-banned",
+          "Banned account must not redeem Rift rewards");
+
+  // 3. Ban admin temporarily and verify admin HTTP endpoints reject a banned admin.
+  const auto admin_ban_ver = guests.ban_version(admin);
+  require(admin_ban_ver &&
+              guests.admin_ban_user(admin, admin, *admin_ban_ver, 3600, sessions.unix_seconds())
+                  .committed,
+          "Ban admin account");
+  const auto banned_admin_req = florr::net::handle_admin_request(
+      "GET", "/world/admin/settings", bearer(admin), "application/json", "", guests, sessions,
+      catalog, [] { return "{}"; });
+  require(banned_admin_req.status == 403 &&
+              florr::core::parse_json(banned_admin_req.body).at("error").as_string() ==
+                  "account-banned",
+          "Banned admin must not access admin HTTP routes");
+  const auto unban_admin_ver = guests.ban_version(admin);
+  require(unban_admin_ver &&
+              guests.admin_ban_user(admin, admin, *unban_admin_ver, 0, sessions.unix_seconds())
+                  .committed,
+          "Unban admin account");
+  const auto unban_leader_ver = guests.ban_version(leader);
+  require(unban_leader_ver &&
+              guests.admin_ban_user(admin, leader, *unban_leader_ver, 0, sessions.unix_seconds())
+                  .committed,
+          "Unban leader account");
+  // Receipt was never consumed while banned, so redeeming after unban succeeds cleanly.
+  const auto unbanned_rift = florr::net::handle_rift_reward_request(
+      "POST", "/world/rift/redeem", bearer(leader), "application/json",
+      std::string("{\"receipt\":") + florr::core::quote_json(receipt) + "}", guests, sessions,
+      signer.public_key());
+  require(unbanned_rift.status == 200, "Unbanned account must be able to redeem preserved Rift receipt");
+
+  // 4. Bug report/reply rate limiting: invalid 400s do not consume quota; 7th valid post gets 429.
+  for (int i = 0; i < 10; ++i) {
+    const auto bad = florr::net::handle_bug_request(
+        "POST", "/world/bugs", bearer(member), "application/json",
+        R"({"title":"","description":"invalid"})", guests, catalog, &bug_limiter);
+    require(bad.status == 400, "Invalid bug submission must return 400 without draining quota");
+  }
+  for (int i = 0; i < 6; ++i) {
+    const auto ok = florr::net::handle_bug_request(
+        "POST", "/world/bugs/" + bug_id + "/replies", bearer(member), "application/json",
+        std::string(R"({"content":"Reply )") + std::to_string(i) + R"("})", guests, catalog,
+        &bug_limiter);
+    require(ok.status == 201, "Member burst within bug rate limit must succeed");
+  }
+  const auto throttled_bug = florr::net::handle_bug_request(
+      "POST", "/world/bugs/" + bug_id + "/replies", bearer(member), "application/json",
+      R"({"content":"Flood reply"})", guests, catalog, &bug_limiter);
+  require(throttled_bug.status == 429 &&
+              florr::core::parse_json(throttled_bug.body).at("error").as_string() ==
+                  "too-many-requests",
+          "7th consecutive bug post/reply must be rate-limited with 429");
+  // Non-banned admin is exempt from player bug reply throttling.
+  for (int i = 0; i < 8; ++i) {
+    const auto admin_reply = florr::net::handle_bug_request(
+        "POST", "/world/bugs/" + bug_id + "/replies", bearer(admin), "application/json",
+        std::string(R"({"content":"Admin reply )") + std::to_string(i) + R"("})", guests, catalog,
+        &bug_limiter);
+    require(admin_reply.status == 201, "Active admin must not be throttled on bug replies");
+  }
+
+  // 5. Guild UI HTTP mutation rate limiting: burst of 8 succeeds, 9th returns 429.
+  for (int i = 0; i < 8; ++i) {
+    const auto r = florr::net::handle_guild_ui_request(
+        "POST", bearer(leader), "application/json",
+        std::string(R"({"action":"set-officer","name":"SecMember","officer":)") +
+            (i % 2 == 0 ? "true" : "false") + "}",
+        guests, sessions);
+    require(r.status == 200, "Guild officer toggle within burst limit must succeed");
+  }
+  const auto throttled_guild = florr::net::handle_guild_ui_request(
+      "POST", bearer(leader), "application/json",
+      R"({"action":"set-officer","name":"SecMember","officer":true})", guests, sessions);
+  require(throttled_guild.status == 429 &&
+              florr::core::parse_json(throttled_guild.body).at("error").as_string() ==
+                  "too-many-requests",
+          "9th burst guild-ui mutation must be rate-limited with 429");
+
+  // 6. account_by_public_id incremental cache: existing hit, cross-connection insert, miss, delete.
+  const auto member_pub = florr::store::public_account_id(member);
+  require(guests.account_by_public_id(member_pub) == member,
+          "Existing account must resolve via public ID");
+  require(!guests.account_by_public_id(std::string(64, 'a')).has_value(),
+          "Unknown 64-hex public ID must miss cleanly");
+  auto external = guests.open_account_store();
+  const auto late = external->register_account("LateJoiner", "late-password").token;
+  const auto late_pub = florr::store::public_account_id(late);
+  require(guests.account_by_public_id(late_pub) == late,
+          "Account registered through a separate store connection must be discovered incrementally");
+  execute(path,
+          "DELETE FROM account_passwords WHERE account=(SELECT account FROM profiles WHERE name='LateJoiner');"
+          "DELETE FROM account_tokens WHERE account=(SELECT account FROM profiles WHERE name='LateJoiner');"
+          "DELETE FROM inventory WHERE account=(SELECT account FROM profiles WHERE name='LateJoiner');"
+          "DELETE FROM equipment WHERE account=(SELECT account FROM profiles WHERE name='LateJoiner');"
+          "DELETE FROM profiles WHERE name='LateJoiner';");
+  require(!guests.account_by_public_id(late_pub).has_value(),
+          "Externally deleted profile must be evicted from public ID cache");
+
+  // 7. Issue #65: configurable craft_chances persisted in gameplay_tuning and applied live.
+  require(guests.pickup(member, "craft-cfg-seed", 2, 0, 20).committed, "Seed common Light petals");
+  auto settings = guests.world_settings(false);
+  auto tuning = settings.gameplay_tuning;
+  tuning.craft_chances[0] = 0.0;
+  require(guests.admin_update_settings(admin, settings.version, settings.allow_guests,
+                                       settings.base_drop_multiplier, std::nullopt, std::nullopt,
+                                       std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                       std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                       std::nullopt, std::nullopt, tuning)
+              .committed,
+          "Save 0% craft probability for Common->Unusual");
+  const auto zero_craft = guests.craft(member, "craft-zero-1", 2, 0, 5, 20,
+                                       [] { return florr::store::CraftRoll{0.0001, 1}; });
+  require(zero_craft.committed && !zero_craft.success && zero_craft.produced == 0,
+          "0% configured craft chance must fail even on a tiny roll");
+  settings = guests.world_settings(false);
+  tuning = settings.gameplay_tuning;
+  tuning.craft_chances[0] = 1.0;
+  require(guests.admin_update_settings(admin, settings.version, settings.allow_guests,
+                                       settings.base_drop_multiplier, std::nullopt, std::nullopt,
+                                       std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                       std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                       std::nullopt, std::nullopt, tuning)
+              .committed,
+          "Save 100% craft probability for Common->Unusual");
+  const auto guaranteed_craft = guests.craft(member, "craft-full-1", 2, 0, 5, 19,
+                                             [] { return florr::store::CraftRoll{0.9999, 1}; });
+  require(guaranteed_craft.committed && guaranteed_craft.success && guaranteed_craft.produced == 1,
+          "100% configured craft chance must succeed even on a 0.9999 roll");
+  tuning.craft_chances[0] = 1.5;
+  require(!tuning.valid(), "Craft probabilities above 1.0 must be rejected");
+}
 }  // namespace
 
 int main() {
@@ -929,6 +1145,7 @@ int main() {
     routes(temporary.path / "routes.sqlite");
     registration_guard();
     guest_policy_handshakes(temporary.path / "guest-policy.sqlite");
+    http_ban_rate_limit_and_public_id_index(temporary.path / "http-security.sqlite");
     std::cout << "Account registration, passwords, token lookup and migration passed\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

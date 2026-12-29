@@ -6,7 +6,57 @@
 #include <charconv>
 
 namespace florr::net {
+bool AccountRateLimiter::consume(const std::string& account, Clock::time_point now) {
+  std::lock_guard lock(mutex_);
+  if (now >= next_prune_ || (entries_.size() >= max_entries_ && !entries_.contains(account))) {
+    prune(now);
+    next_prune_ = now + std::chrono::seconds(60);
+  }
+  if (entries_.size() >= max_entries_ && !entries_.contains(account)) {
+    return false;
+  }
+  auto [it, inserted] = entries_.try_emplace(account, Bucket{capacity_, now});
+  auto& bucket = it->second;
+  if (!inserted) {
+    const double elapsed =
+        std::max(0.0, std::chrono::duration<double>(now - bucket.updated).count());
+    bucket.tokens = std::min(capacity_, bucket.tokens + elapsed * refill_per_second_);
+    bucket.updated = now;
+  }
+  if (bucket.tokens < 1.0) {
+    return false;
+  }
+  bucket.tokens -= 1.0;
+  return true;
+}
+
+void AccountRateLimiter::prune(Clock::time_point now) {
+  for (auto it = entries_.begin(); it != entries_.end();) {
+    const double elapsed =
+        std::max(0.0, std::chrono::duration<double>(now - it->second.updated).count());
+    if (it->second.tokens + elapsed * refill_per_second_ >= capacity_) {
+      it = entries_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 namespace {
+bool valid_submission_text(const std::string& text, std::size_t maximum, bool multiline) {
+  if (text.empty() || text.size() > maximum || text.find('\0') != std::string::npos) {
+    return false;
+  }
+  bool content{};
+  for (const unsigned char c : text) {
+    if ((c < 32 && !(multiline && (c == '\n' || c == '\r' || c == '\t'))) || c == 127) {
+      return false;
+    }
+    content = content || c > 32;
+  }
+  return content;
+}
+
 std::int64_t integer(std::string_view value, bool zero = false) {
   std::int64_t result{};
   const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), result);
@@ -119,7 +169,8 @@ bool is_bug_route(std::string_view target) {
 AccountResponse handle_bug_request(std::string_view method, std::string_view target,
                                    std::string_view authorization, std::string_view content_type,
                                    std::string_view body, store::Guests& guests,
-                                   const world::WorldCatalog& catalog) {
+                                   const world::WorldCatalog& catalog,
+                                   AccountRateLimiter* limiter) {
   const auto route = route_path(target);
   const bool collection = route == "/world/bugs";
   const bool identity = route == "/world/bugs/me";
@@ -156,6 +207,9 @@ AccountResponse handle_bug_request(std::string_view method, std::string_view tar
       return {200, "{\"username\":" + core::quote_json(guests.name(actor)) +
                        ",\"isAdmin\":" + (guests.is_admin(actor) ? "true" : "false") + "}"};
     }
+    if (is_account_banned(actor, guests)) {
+      return error(403, "account-banned");
+    }
     if (!collection && !reply_route && !guests.is_admin(actor)) {
       return error(403, "admin-required");
     }
@@ -164,8 +218,16 @@ AccountResponse handle_bug_request(std::string_view method, std::string_view tar
     }
     const auto input = core::parse_json(body);
     if (collection) {
-      const auto report = guests.report_bug(actor, input.at("title").as_string(),
-                                            input.at("description").as_string());
+      const auto& title = input.at("title").as_string();
+      const auto& description = input.at("description").as_string();
+      if (!valid_submission_text(title, 300, false) ||
+          !valid_submission_text(description, 12000, true)) {
+        return error(400, "invalid-report");
+      }
+      if (limiter && !guests.is_admin(actor) && !limiter->consume(actor)) {
+        return error(429, "too-many-requests");
+      }
+      const auto report = guests.report_bug(actor, title, description);
       if (!report.error.empty()) {
         return error(report.error == "invalid-token" ? 401 : 400, report.error);
       }
@@ -174,7 +236,14 @@ AccountResponse handle_bug_request(std::string_view method, std::string_view tar
     if (reply_route) {
       const auto id =
           integer(route.substr(prefix.size(), route.size() - prefix.size() - suffix.size()));
-      const auto reply = guests.reply_to_bug(actor, id, input.at("content").as_string());
+      const auto& content = input.at("content").as_string();
+      if (!valid_submission_text(content, 12000, true)) {
+        return error(400, "invalid-reply");
+      }
+      if (limiter && !guests.is_admin(actor) && !limiter->consume(actor)) {
+        return error(429, "too-many-requests");
+      }
+      const auto reply = guests.reply_to_bug(actor, id, content);
       if (!reply.error.empty()) {
         return error(reply.error == "invalid-token" ? 401
                      : reply.error == "unknown-bug" ? 404

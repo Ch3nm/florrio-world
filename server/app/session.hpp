@@ -598,6 +598,12 @@ class Sessions {
   std::map<std::string, std::uint64_t> squad_members_;
   std::map<std::string, SquadInvite> squad_invites_;
   std::uint64_t next_squad_{1};
+  struct HttpSocialBucket {
+    double credit{8.0};
+    std::chrono::steady_clock::time_point refilled{};
+  };
+  std::map<std::string, HttpSocialBucket> http_social_credits_;
+  bool consume_http_social_credit(const std::string& identity);
   std::shared_ptr<LogicalSession> online(const std::string& identity) const;
   std::shared_ptr<LogicalSession> present(const std::string& identity) const;
   std::optional<std::string> social_target(std::string_view target) const;

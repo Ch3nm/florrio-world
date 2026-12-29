@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/gameplay_tuning.hpp"
 #include "core/shop_rules.hpp"
 #include "world/behavior_types.hpp"
 #include "world/catalog_types.hpp"
@@ -140,6 +141,7 @@ class WorldCatalog {
   [[nodiscard]] std::size_t defined_petal_behaviors() const;
 
   [[nodiscard]] const core::ShopRules& shop_rules() const { return shop_rules_; }
+  [[nodiscard]] core::ShopRules effective_shop_rules(const core::GameplayTuning& tuning) const;
 
  private:
   void load_behaviors(const std::filesystem::path& path);

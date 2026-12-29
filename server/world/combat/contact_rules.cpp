@@ -105,7 +105,8 @@ bool InteractionRules::attacks_player_side(Source role, const EntityProfile& sou
   if (role == Source::hostile_projectile || (role == Source::ground && source.hostile)) {
     return true;
   }
-  return source.owner.valid() && (pvp_ || pvp_corrupted_account(source.owner));
+  return source.owner.valid() &&
+         (pvp_ || pvp_corrupted_account(source.owner) || direct_pvp_active_);
 }
 
 bool InteractionRules::collides_with_friendly_effects(const Collider& body) const {
@@ -115,7 +116,8 @@ bool InteractionRules::collides_with_friendly_effects(const Collider& body) cons
   // use the conservative equipment/status flag, not current attack rights.
   const auto& value = *body.profile;
   return is_hostile_mob_body(value) || (!body.solid && value.hostile) ||
-         (value.kind == EntityKind::player && (pvp_ || !body.ordinary_flower));
+         (value.kind == EntityKind::player &&
+          (pvp_ || !body.ordinary_flower || direct_pvp_active_));
 }
 
 bool InteractionRules::contact_layer(const sim::Body& body, const EntityProfile& value) const {
@@ -425,7 +427,7 @@ std::optional<InteractionRules::Response> InteractionRules::classify_collision(
   // through one another. This is physical, independent of PvP attack rights.
   if (both_mobs) {
     if (a.owner.valid() && b.owner.valid() && a.owner != b.owner &&
-        !(pvp_corrupted_account(a.owner) && pvp_corrupted_account(b.owner)) &&
+        !(!pvp_ && are_pvp_opponents(a.owner, b.owner)) &&
         ordered->squadmates(a.owner, b.owner)) {
       return Response::ignore;
     }

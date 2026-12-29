@@ -495,9 +495,53 @@ Sessions::GuildUiState Sessions::set_guild_page(const std::string& identity, std
   return result;
 }
 
+bool Sessions::consume_http_social_credit(const std::string& identity) {
+  const auto now = std::chrono::steady_clock::now();
+  if (const auto found = by_identity_.find(identity); found != by_identity_.end()) {
+    if (auto state = found->second.lock()) {
+      state->chat_credit = std::min(
+          8.0, state->chat_credit + std::chrono::duration<double>(now - state->chat_refilled).count());
+      state->chat_refilled = now;
+      if (state->chat_credit < 1.0) {
+        return false;
+      }
+      state->chat_credit -= 1.0;
+      return true;
+    }
+  }
+  if (http_social_credits_.size() >= 4096 && !http_social_credits_.contains(identity)) {
+    for (auto it = http_social_credits_.begin(); it != http_social_credits_.end();) {
+      if (it->second.credit + std::chrono::duration<double>(now - it->second.refilled).count() >=
+          8.0) {
+        it = http_social_credits_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (http_social_credits_.size() >= 4096) {
+      return false;
+    }
+  }
+  auto [it, inserted] = http_social_credits_.try_emplace(identity, HttpSocialBucket{8.0, now});
+  auto& bucket = it->second;
+  if (!inserted) {
+    bucket.credit = std::min(
+        8.0, bucket.credit + std::chrono::duration<double>(now - bucket.refilled).count());
+    bucket.refilled = now;
+  }
+  if (bucket.credit < 1.0) {
+    return false;
+  }
+  bucket.credit -= 1.0;
+  return true;
+}
+
 Sessions::GuildUiMutation Sessions::set_guild_officer_by_name(const std::string& identity,
                                                               std::string_view target_name,
                                                               bool promote) {
+  if (!consume_http_social_credit(identity)) {
+    return {false, 429, "too-many-requests", guild_ui_state(identity)};
+  }
   const auto target = social_target(target_name);
   if (!target) {
     return {false, 404, "target-not-found", guild_ui_state(identity)};
@@ -537,6 +581,9 @@ Sessions::GuildUiMutation Sessions::set_guild_officer_by_name(const std::string&
 
 Sessions::GuildUiMutation Sessions::execute_guild_command(const std::string& identity,
                                                           std::string_view command) {
+  if (!consume_http_social_credit(identity)) {
+    return {false, 429, "too-many-requests", guild_ui_state(identity)};
+  }
   const auto found = by_identity_.find(identity);
   if (found == by_identity_.end()) {
     return {false, 409, "session-unavailable", guild_ui_state(identity)};

@@ -200,7 +200,7 @@ void ensure_shop(sqlite3* db, const core::ShopRules& rules, double now, bool for
     if (count <= 0) continue;
     std::vector<std::uint32_t> candidates;
     for (const auto& [type, petal] : rules) {
-      if (petal.prices[tier]) candidates.push_back(type);
+      if (petal.prices[tier] && petal.random_eligible[tier]) candidates.push_back(type);
     }
     if (candidates.size() < static_cast<std::size_t>(count)) {
       throw std::runtime_error("Not enough shoppable petals for shop rotation");
@@ -894,6 +894,62 @@ AdminResult Guests::admin_refresh_shop(const std::string& actor, const core::Sho
   return {true, {}, audit_id};
 }
 
+AdminResult Guests::admin_set_shop_offers(const std::string& actor,
+                                          const std::vector<ShopOffer>& offers,
+                                          const core::ShopRules& rules, double now,
+                                          bool reset_timer) {
+  if (memory_) {
+    return {false, "unavailable-in-rift"};
+  }
+  if (!std::isfinite(now) || now < 0 || now >= limits::maximum_npc_time) {
+    return {false, "invalid-shop-clock"};
+  }
+  if (offers.size() != 10) {
+    return {false, "invalid-shop-offers"};
+  }
+  for (const auto& offer : offers) {
+    if (offer.rarity < 4 || offer.rarity > limits::maximum_droppable_rarity ||
+        offer.discount > limits::maximum_shop_discount || shop_price(offer, rules) == 0) {
+      return {false, "invalid-shop-offers"};
+    }
+  }
+  std::lock_guard lock(mutex_);
+  Transaction write(db_);
+  if (!administrator(db_, actor)) {
+    return {false, "admin-required"};
+  }
+  Statement settings(db_, "SELECT shop_refresh_seconds FROM world_settings WHERE id=1");
+  if (settings.step() != SQLITE_ROW) {
+    throw std::runtime_error("Missing shop settings");
+  }
+  const auto seconds = std::max<std::int64_t>(1, sqlite3_column_int64(settings.value, 0));
+  const auto previous = current_shop_rotation(db_);
+  std::int64_t rotation = std::max<std::int64_t>(1, static_cast<std::int64_t>(now) / seconds);
+  double refreshed_at = now;
+  if (previous) {
+    rotation = previous->rotation + 1;
+    refreshed_at = (reset_timer || now >= previous->next_refresh_at) ? now : previous->refreshed_at;
+  }
+  execute(db_, "DELETE FROM shop_offers");
+  for (std::size_t slot = 0; slot < offers.size(); ++slot) {
+    const auto& offer = offers[slot];
+    run(db_, "INSERT INTO shop_offers(slot,type,rarity,discount) VALUES(?1,?2,?3,?4)",
+        slot, offer.type, offer.rarity, offer.discount);
+  }
+  run(db_,
+      "INSERT INTO shop_rotation(id,rotation,refreshed_at) VALUES(1,?1,?2) "
+      "ON CONFLICT(id) DO UPDATE SET rotation=excluded.rotation,refreshed_at=excluded.refreshed_at",
+      rotation, refreshed_at);
+  run(db_,
+      "INSERT INTO admin_audit_logs(actor,actor_name,action,summary,target_name) "
+      "SELECT ?1,COALESCE(name,''),'shop_edit',?2,'商店' "
+      "FROM profiles WHERE account=?1",
+      actor, reset_timer ? "实时修改商店在售商品并重置刷新倒计时" : "实时修改商店在售商品");
+  const auto audit_id = sqlite3_last_insert_rowid(db_);
+  write.commit();
+  return {true, {}, audit_id};
+}
+
 EconomyResult Guests::lock_shop(const std::string& token, const std::string& key, bool locked,
                                 const core::ShopRules& rules, double now) {
   if (memory_) return TransientStore::rejected("unavailable-in-rift");
@@ -1186,9 +1242,16 @@ EconomyResult Guests::craft(const std::string& token, const std::string& key, st
   // Reuse failed attempts' survivors until fewer than five selected copies remain;
   // command 34 reports the aggregate output and loss (e.g. 36 -> 2 outputs, 35 loss).
   // Each attempt draws independently, after the replay and ownership checks.
-  static constexpr std::array<double, 8> craft_chances{
-      0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001};
-  static_assert(craft_chances.size() == limits::maximum_droppable_rarity + 1);
+  auto craft_chances = core::GameplayTuning{}.craft_chances;
+  {
+    Statement tuning_query(db_, "SELECT gameplay_tuning FROM world_settings WHERE id=1");
+    if (tuning_query.step() == SQLITE_ROW) {
+      craft_chances =
+          core::GameplayTuning::parse_persisted_json(column_text(tuning_query.value, 0))
+              .craft_chances;
+    }
+  }
+  static_assert(std::tuple_size_v<decltype(craft_chances)> == limits::maximum_droppable_rarity + 1);
   // Square (type 4) crafts with a guaranteed 100% success rate across all rarities.
   const auto chance = type == 4 ? 1.0 : craft_chances[static_cast<std::size_t>(rarity)];
   while (selected - result.consumed >= 5) {

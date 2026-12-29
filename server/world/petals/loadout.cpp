@@ -67,7 +67,7 @@ std::vector<std::size_t> WorldInstance::locked_equipment_slots(core::AccountId a
       any_alive = true;
       for (const auto index : petal_indices(player->life)) {
         const auto& slot = petal_slots_[index];
-        if (!slot.mimic && slot.kind == Petal::corruption && slot.rarity == Rarity::unique &&
+        if (!slot.mimic && slot.kind == Petal::corruption && corruption_pvp_enabled(slot.rarity) &&
             slot.loadout_slot < active_loadout_slots) {
           slots.push_back(slot.loadout_slot);
         }
@@ -94,7 +94,7 @@ std::vector<std::size_t> WorldInstance::locked_equipment_slots(core::AccountId a
         active_slots = std::min(active_slots, active_loadout_slots);
         for (std::size_t i = 0; i < active_slots; ++i) {
           const auto& item = pending->second[i];
-          if (item.kind == Petal::corruption && item.rarity == Rarity::unique) {
+          if (item.kind == Petal::corruption && corruption_pvp_enabled(item.rarity)) {
             slots.push_back(i);
           }
         }
@@ -621,8 +621,8 @@ void WorldInstance::apply_pending_loadouts() {
         if (!part_player || part_player->phase != sim::PlayerPhase::alive) return;
         for (const auto index : petal_indices(part_player->life)) {
           const auto& slot = petal_slots_[index];
-          if (!slot.mimic && slot.kind == Petal::corruption && slot.rarity == Rarity::unique &&
-              slot.loadout_slot < active_loadout_slots) {
+          if (!slot.mimic && slot.kind == Petal::corruption &&
+              corruption_pvp_enabled(slot.rarity) && slot.loadout_slot < active_loadout_slots) {
             active_locked.push_back(slot.loadout_slot);
           }
         }

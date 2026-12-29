@@ -843,7 +843,10 @@ class WorldInstance {
   core::EntityId spawn_mob_near(Mob kind, Rarity rarity, core::Vec2 position,
                                 double radius_scale = 1.0);
   [[nodiscard]] std::uint32_t flower_appearance(core::LifeId life) const;
+  [[nodiscard]] bool corruption_pvp_enabled(Rarity rarity) const;
   [[nodiscard]] bool has_unique_corruption(core::LifeId life) const;
+  [[nodiscard]] bool has_direct_pvp_corruption(core::LifeId life) const;
+  [[nodiscard]] bool has_aura_pvp_corruption(core::LifeId life) const;
   void refresh_relic_auras();
   void apply_unique_corruption_aura();
   void apply_fixture(fixtures::Kind kind);

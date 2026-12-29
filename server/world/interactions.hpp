@@ -55,6 +55,9 @@ class InteractionRules {
   [[nodiscard]] bool status_corrupted(core::LifeId life) const;
   [[nodiscard]] bool status_corrupted_account(core::AccountId account) const;
   [[nodiscard]] bool unique_corruption_account(core::AccountId account) const;
+  [[nodiscard]] bool direct_pvp_corrupted_account(core::AccountId account) const;
+  [[nodiscard]] bool eligible_direct_pvp_victim(core::AccountId account) const;
+  [[nodiscard]] bool are_pvp_opponents(core::AccountId first, core::AccountId second) const;
   [[nodiscard]] bool pvp_corrupted_account(core::AccountId account) const;
 
   enum class Attack {
@@ -141,6 +144,7 @@ class InteractionRules {
   const WorldInstance& world_;
   bool pvp_;
   bool team_healing_;
+  bool direct_pvp_active_{};
   std::map<core::AccountId, std::vector<core::AccountId>> squads_;
 };
 

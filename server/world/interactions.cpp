@@ -8,7 +8,19 @@ namespace florr::world {
 
 InteractionRules::InteractionRules(const WorldInstance& world)
     : world_(world), pvp_(world.map().map_id() == "hel" || world.catalog()->rift_mode()),
-      team_healing_(!pvp_ && world.map().map_id() != "rift") {}
+      team_healing_(!pvp_ && world.map().map_id() != "rift") {
+  if (!pvp_ && (world_.tick_tuning_.ultra_corruption_pvp_enabled ||
+                world_.tick_tuning_.super_corruption_pvp_enabled)) {
+    for (const auto& [account, player] : world_.players_.present()) {
+      (void)account;
+      if (player.phase == sim::PlayerPhase::alive &&
+          world_.has_direct_pvp_corruption(player.life)) {
+        direct_pvp_active_ = true;
+        break;
+      }
+    }
+  }
+}
 
 InteractionRules::Relation InteractionRules::relation(core::AccountId first,
                                                       core::AccountId second) const {
@@ -68,6 +80,22 @@ bool InteractionRules::unique_corruption_account(core::AccountId account) const 
          world_.has_unique_corruption(player->life);
 }
 
+bool InteractionRules::direct_pvp_corrupted_account(core::AccountId account) const {
+  if (!direct_pvp_active_ || !account.valid()) return false;
+  const auto* player = world_.players_.find_account(account);
+  return player && player->phase == sim::PlayerPhase::alive &&
+         world_.has_direct_pvp_corruption(player->life);
+}
+
+bool InteractionRules::eligible_direct_pvp_victim(core::AccountId account) const {
+  if (!account.valid()) return false;
+  const auto* player = world_.players_.find_account(account);
+  if (!player || player->phase != sim::PlayerPhase::alive) return false;
+  const auto* body = world_.bodies().find(player->body);
+  if (!body || !body->alive || world_.map().petals_disabled(body->position)) return false;
+  return world_.player_level(account) >= world_.tick_tuning_.corruption_pvp_min_level;
+}
+
 bool InteractionRules::pvp_corrupted_account(core::AccountId account) const {
   const auto& players = world_.players_.present();
   const auto it = players.find(account);
@@ -75,6 +103,28 @@ bool InteractionRules::pvp_corrupted_account(core::AccountId account) const {
   const auto* flower = world_.profile(it->second.body);
   return (flower && flower->status.corrupted_until > world_.elapsed_) ||
          world_.has_unique_corruption(it->second.life);
+}
+
+bool InteractionRules::are_pvp_opponents(core::AccountId first, core::AccountId second) const {
+  if (!first.valid() || !second.valid() ||
+      world_.owner_account(first) == world_.owner_account(second)) {
+    return false;
+  }
+  if (pvp_) {
+    return relation(first, second) == Relation::enemy;
+  }
+  if (pvp_corrupted_account(first) && pvp_corrupted_account(second)) {
+    return true;
+  }
+  if (direct_pvp_active_) {
+    if (direct_pvp_corrupted_account(first) && eligible_direct_pvp_victim(second)) {
+      return true;
+    }
+    if (direct_pvp_corrupted_account(second) && eligible_direct_pvp_victim(first)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool InteractionRules::shares_damage(const EntityProfile& a, const EntityProfile& b) {
@@ -86,7 +136,7 @@ bool InteractionRules::shares_damage(const EntityProfile& a, const EntityProfile
     case Relation::enemy:
       return false;
     case Relation::ally:
-      if (pvp_corrupted_account(a.owner) && pvp_corrupted_account(b.owner)) {
+      if (are_pvp_opponents(a.owner, b.owner)) {
         return false;
       }
       return (team_healing_ && !corrupted(a.owner_life) && !corrupted(b.owner_life)) ||
@@ -115,22 +165,20 @@ bool InteractionRules::player_side_target(const EntityProfile& target) {
 
 bool InteractionRules::pvp_candidate(const EntityProfile& target) const {
   // Teleport markers, Broccoli pellets and ground webs are not PvP targets.
-  return (pvp_ || pvp_corrupted_account(target.owner)) && target.owner.valid() &&
+  return target.owner.valid() &&
+         (pvp_ || pvp_corrupted_account(target.owner) ||
+          (direct_pvp_active_ && eligible_direct_pvp_victim(target.owner))) &&
          target.native_projectile_type != 10 &&
          target.native_projectile_type != 13 && !target.native_web && player_side_target(target);
 }
 
 bool InteractionRules::pvp_target(core::AccountId owner, const EntityProfile& target) const {
-  if (!owner.valid() || world_.owner_account(owner) == world_.owner_account(target.owner) ||
-      !pvp_candidate(target)) {
+  if (!owner.valid() || !target.owner.valid() ||
+      target.native_projectile_type == 10 || target.native_projectile_type == 13 ||
+      target.native_web || !player_side_target(target)) {
     return false;
   }
-  if (pvp_) {
-    return relation(owner, target.owner) == Relation::enemy;
-  }
-  // Status-corrupted flowers (e.g. Gambler or Unique Corruption aura) and Unique
-  // Corruption wearers can PvP each other; Eternal and lower Corruption cannot.
-  return pvp_corrupted_account(owner);
+  return are_pvp_opponents(owner, target.owner);
 }
 
 bool InteractionRules::can_target(AttackSource source, const EntityProfile& target,
@@ -230,7 +278,7 @@ bool InteractionRules::summon_target(const EntityProfile& source, const EntityPr
       case Relation::enemy:
         return true;
       case Relation::ally:
-        if (pvp_corrupted_account(source.owner) && pvp_corrupted_account(target.owner)) {
+        if (are_pvp_opponents(source.owner, target.owner)) {
           return true;
         }
         return !squadmates(source.owner, target.owner);

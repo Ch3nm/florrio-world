@@ -170,7 +170,9 @@ void insert_equipment(sqlite3* db, const std::string& token, std::uint32_t slot,
 bool Guests::within_talent_budget(const core::TalentSet& talents, std::uint32_t level) const {
   std::uint32_t spent{};
   for (const auto id : talents) {
-    spent += core::talent_definition(id)->cost;
+    if (const auto* def = core::talent_definition(id)) {
+      spent += def->cost;
+    }
   }
   return spent <= progression().talent_points(level);
 }

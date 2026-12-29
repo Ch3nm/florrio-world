@@ -522,13 +522,63 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
   }
 }
 
+bool WorldInstance::corruption_pvp_enabled(Rarity rarity) const {
+  switch (rarity) {
+    case Rarity::ultra:
+      return tick_tuning_.ultra_corruption_pvp_enabled;
+    case Rarity::super:
+      return tick_tuning_.super_corruption_pvp_enabled;
+    case Rarity::eternal:
+      return tick_tuning_.eternal_corruption_pvp_enabled;
+    case Rarity::unique:
+      return tick_tuning_.unique_corruption_pvp_enabled;
+    default:
+      return false;
+  }
+}
+
 bool WorldInstance::has_unique_corruption(core::LifeId life) const {
-  if (!life.valid()) return false;
+  if (!life.valid() || petals_disabled(life, Petal::corruption)) return false;
   for (const auto index : petal_indices(life)) {
     const auto& slot = petal_slots_[index];
     if (slot.owner_life == life && slot.kind == Petal::corruption &&
-        slot.rarity == Rarity::unique) {
-      return !petals_disabled(life, Petal::corruption);
+        corruption_pvp_enabled(slot.rarity)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool WorldInstance::has_direct_pvp_corruption(core::LifeId life) const {
+  if (!life.valid() ||
+      (!tick_tuning_.ultra_corruption_pvp_enabled && !tick_tuning_.super_corruption_pvp_enabled) ||
+      petals_disabled(life, Petal::corruption)) {
+    return false;
+  }
+  for (const auto index : petal_indices(life)) {
+    const auto& slot = petal_slots_[index];
+    if (slot.owner_life == life && slot.kind == Petal::corruption &&
+        ((slot.rarity == Rarity::ultra && tick_tuning_.ultra_corruption_pvp_enabled) ||
+         (slot.rarity == Rarity::super && tick_tuning_.super_corruption_pvp_enabled))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool WorldInstance::has_aura_pvp_corruption(core::LifeId life) const {
+  if (!life.valid() ||
+      (!tick_tuning_.eternal_corruption_pvp_enabled &&
+       !tick_tuning_.unique_corruption_pvp_enabled) ||
+      petals_disabled(life, Petal::corruption)) {
+    return false;
+  }
+  for (const auto index : petal_indices(life)) {
+    const auto& slot = petal_slots_[index];
+    if (slot.owner_life == life && slot.kind == Petal::corruption &&
+        ((slot.rarity == Rarity::eternal && tick_tuning_.eternal_corruption_pvp_enabled) ||
+         (slot.rarity == Rarity::unique && tick_tuning_.unique_corruption_pvp_enabled))) {
+      return true;
     }
   }
   return false;
@@ -547,6 +597,7 @@ void WorldInstance::refresh_relic_auras() {
     return;
   }
   InteractionRules interactions(*this);
+  const double relic_radius_sq = tick_tuning_.relic_aura_radius * tick_tuning_.relic_aura_radius;
   for (const auto aura_life : relic_sources) {
     const auto* source = players_.find_life(aura_life);
     const auto* source_body = source ? store_.find(source->body) : nullptr;
@@ -566,7 +617,7 @@ void WorldInstance::refresh_relic_auras() {
       if (!body || !candidate || candidate->health <= 0) {
         continue;
       }
-      if ((body->position - source_body->position).squared_length() <= 2000 * 2000 &&
+      if ((body->position - source_body->position).squared_length() <= relic_radius_sq &&
           interactions.shares_damage(*source_profile, *candidate)) {
         relic_aura_lives_.insert(player.life);
       }
@@ -575,19 +626,34 @@ void WorldInstance::refresh_relic_auras() {
 }
 
 void WorldInstance::apply_unique_corruption_aura() {
-  std::vector<core::LifeId> sources;
+  std::vector<core::LifeId> aura_sources;
   for (const auto& slot : petal_slots_) {
-    if (slot.kind == Petal::corruption && slot.rarity == Rarity::unique &&
-        !petals_disabled(slot.owner_life, Petal::corruption)) {
-      sources.push_back(slot.owner_life);
+    if (slot.kind != Petal::corruption || !corruption_pvp_enabled(slot.rarity) ||
+        petals_disabled(slot.owner_life, Petal::corruption)) {
+      continue;
+    }
+    if (tick_tuning_.unique_corruption_cancels_bandage) {
+      if (const auto* wearer = players_.find_life(slot.owner_life);
+          wearer && wearer->phase == sim::PlayerPhase::alive) {
+        if (auto* wearer_profile = profile(wearer->body);
+            wearer_profile && wearer_profile->status.undead(elapsed_)) {
+          wearer_profile->status.undead_until = elapsed_;
+          wearer_profile->health = 0;
+        }
+      }
+    }
+    if (slot.rarity == Rarity::unique || slot.rarity == Rarity::eternal) {
+      aura_sources.push_back(slot.owner_life);
     }
   }
-  if (sources.empty()) {
+  if (aura_sources.empty()) {
     return;
   }
-  constexpr double aura_radius = 1200.0;
+  std::ranges::sort(aura_sources);
+  aura_sources.erase(std::unique(aura_sources.begin(), aura_sources.end()), aura_sources.end());
+  const double aura_radius = tick_tuning_.corruption_aura_radius;
   constexpr double duration = 1.0;
-  for (const auto source_life : sources) {
+  for (const auto source_life : aura_sources) {
     const auto* source = players_.find_life(source_life);
     const auto* source_body = source ? store_.find(source->body) : nullptr;
     auto* source_profile = source ? profile(source->body) : nullptr;

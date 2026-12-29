@@ -332,7 +332,9 @@ void WorldInstance::break_petal(core::EntityId entity, PetalBreakCause cause) {
     if (store_.size() < limits::maximum_entities &&
         mob_definition(summon_kind).rarities[rarity]) {
       const double radius = sample_mob_radius(
-          summon_kind, rarity, summoned_mob_radius_scale(ability.summon_kind, rarity));
+          summon_kind, rarity,
+          summoned_mob_radius_scale(ability.summon_kind, rarity) *
+              tick_tuning_.summon_size_multiplier);
       // Hatchlings are born at the shell's exact position. Overlaps with other
       // bodies are resolved by the regular collision pass instead of probing
       // for a free nearby spawn point. Only clamp back along owner->shell when

@@ -750,7 +750,10 @@
                       <option value="8">Eternal</option>
                       <option value="9">Unique</option>
                     </select>
-                    <span class="muted">控制法老王冠召唤木乃伊甲虫的稀有度与属性。</span>
+                    <label for="gt-summon-size">召唤物体积乘数</label>
+                    <input id="gt-summon-size" type="number" min="0.1" max="5" step="0.05" value="1.0" required />
+                    <label for="gt-crown-summon-size">王冠召唤体积乘数</label>
+                    <input id="gt-crown-summon-size" type="number" min="0.1" max="5" step="0.05" value="1.5" required />
                   </div>
                   <div class="level-row">
                     <label for="gt-player-restitution">玩家碰撞弹性系数</label>
@@ -792,11 +795,48 @@
                     <span class="muted">门槛倍率 0 表示造成任意伤害均可参与掉落。</span>
                   </div>
                   <label class="checkbox guest-setting">
-                    <input id="gt-qcorr-locks-slot" type="checkbox" checked />Unique Corruption 装备后存活期间锁定不可卸下
+                    <input id="gt-qcorr-locks-slot" type="checkbox" checked />已启用的腐化 PvP 花瓣装备后存活期间锁定不可卸下
                   </label>
                   <label class="checkbox guest-setting">
-                    <input id="gt-qcorr-cancels-bandage" type="checkbox" checked />被腐化（装备腐化或受 Unique Corruption 光环影响）立即取消 Bandage 假死直接死亡
+                    <input id="gt-qcorr-cancels-bandage" type="checkbox" checked />被腐化（装备已启用腐化或受腐化光环影响）立即取消 Bandage 假死直接死亡
                   </label>
+                  <div class="level-row">
+                    <label class="checkbox"><input id="gt-ucorr-pvp" type="checkbox" />启用 Ultra (U) 腐化 PvP</label>
+                    <label class="checkbox"><input id="gt-scorr-pvp" type="checkbox" />启用 Super (S) 腐化 PvP</label>
+                    <label class="checkbox"><input id="gt-etcorr-pvp" type="checkbox" />启用 Eternal (Et) 腐化 PvP + 光环</label>
+                    <label class="checkbox"><input id="gt-qcorr-pvp" type="checkbox" checked />启用 Unique (Q) 腐化 PvP + 光环</label>
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-corr-min-level">U/S 腐化最低目标等级</label>
+                    <input id="gt-corr-min-level" type="number" min="1" max="320" step="1" value="20" required />
+                    <label for="gt-corr-aura-radius">腐化光环半径</label>
+                    <input id="gt-corr-aura-radius" type="number" min="100" max="5000" step="50" value="1200" required />
+                    <label for="gt-relic-aura-radius">Relic 光环半径</label>
+                    <input id="gt-relic-aura-radius" type="number" min="100" max="5000" step="50" value="2000" required />
+                  </div>
+                  <div class="level-row">
+                    <span class="muted">合卡成功概率（0 ~ 1，Square 始终 100%）：</span>
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-craft-0">C→Un</label>
+                    <input id="gt-craft-0" type="number" min="0" max="1" step="0.001" value="0.64" required />
+                    <label for="gt-craft-1">Un→R</label>
+                    <input id="gt-craft-1" type="number" min="0" max="1" step="0.001" value="0.32" required />
+                    <label for="gt-craft-2">R→E</label>
+                    <input id="gt-craft-2" type="number" min="0" max="1" step="0.001" value="0.16" required />
+                    <label for="gt-craft-3">E→L</label>
+                    <input id="gt-craft-3" type="number" min="0" max="1" step="0.001" value="0.08" required />
+                  </div>
+                  <div class="level-row">
+                    <label for="gt-craft-4">L→M</label>
+                    <input id="gt-craft-4" type="number" min="0" max="1" step="0.001" value="0.04" required />
+                    <label for="gt-craft-5">M→U</label>
+                    <input id="gt-craft-5" type="number" min="0" max="1" step="0.001" value="0.02" required />
+                    <label for="gt-craft-6">U→S</label>
+                    <input id="gt-craft-6" type="number" min="0" max="1" step="0.001" value="0.01" required />
+                    <label for="gt-craft-7">S→Et</label>
+                    <input id="gt-craft-7" type="number" min="0" max="1" step="0.0001" value="0.001" required />
+                  </div>
                 </div>
 
                 <div class="card settings-card settings-card-wide">
@@ -824,7 +864,10 @@
                     <input id="shop-refresh-seconds" type="number" min="1" max="4294967295" step="1" required />
                   </div>
                   <p class="muted">默认 72000 秒（20 小时），从上次刷新时间计算。立即刷新使用已保存的设置，并重新开始倒计时。</p>
-                  <button id="refresh-shop-now" type="button">立即刷新商店</button>
+                  <div class="shop-actions-row">
+                    <button id="refresh-shop-now" type="button">立即刷新商店</button>
+                    <button id="open-shop-live" class="chip-btn" type="button">实时编辑在售商品 / 自定义花瓣定价 →</button>
+                  </div>
                   <p id="shop-refresh-status" class="message" role="status" hidden></p>
                 </div>
 
@@ -902,6 +945,82 @@
             </fieldset>
           </form>
           <p id="settings-status" class="message" role="status" hidden></p>
+
+          <div id="shop-live-card" class="card settings-card shop-live-card">
+            <div class="section-heading">
+              <h3>实时商店在售商品 <span class="muted">独立保存 · 全服在线玩家立即同步</span></h3>
+              <button id="reload-shop-live" class="chip-btn" type="button">重新载入商店</button>
+            </div>
+            <p id="shop-live-meta" class="muted">正在载入当前在售商品…</p>
+            <div id="shop-live-offers" class="shop-live-offers"></div>
+            <div class="save-row shop-live-save-row">
+              <label class="checkbox">
+                <input id="shop-reset-timer" type="checkbox" />同时重置商店刷新倒计时
+              </label>
+              <button id="save-shop-offers" class="primary" type="button">保存并推送到在线商店</button>
+            </div>
+            <p id="shop-offers-status" class="message" role="status" hidden></p>
+
+            <hr class="shop-divider" />
+
+            <div class="section-heading">
+              <h3>花瓣自由定价 <span class="muted">独立保存 · 原版客户端商店直接显示与购买</span></h3>
+              <button id="reset-shop-base-prices" class="chip-btn" type="button">恢复原版基准价</button>
+            </div>
+            <p class="muted">支持修改 4 个稀有度的基准 Stars 价格，并为任意花瓣（含原版未定价的 Square、Coin、Chip、Basic、Sacrifice、Splitter，以及 Corruption 等）自由设置价格倍率或按目标 Stars 自动换算。倍率设为 0 表示禁售该花瓣。</p>
+            <div class="level-row shop-base-row">
+              <label for="shop-base-l">Legendary 基准</label>
+              <input id="shop-base-l" type="number" min="1" max="100000000" step="1" value="20" />
+              <label for="shop-base-m">Mythic 基准</label>
+              <input id="shop-base-m" type="number" min="1" max="100000000" step="1" value="400" />
+              <label for="shop-base-u">Ultra 基准</label>
+              <input id="shop-base-u" type="number" min="1" max="100000000" step="1" value="12000" />
+              <label for="shop-base-s">Super 基准</label>
+              <input id="shop-base-s" type="number" min="1" max="100000000" step="1" value="600000" />
+            </div>
+            <label class="checkbox guest-setting">
+              <input id="shop-custom-in-random" type="checkbox" />允许非原版可售但已自定义定价的稀有度参与随机商店轮换（例如 Ultra Corruption、Legendary Moon）
+            </label>
+
+            <div class="shop-price-builder">
+              <div class="level-row">
+                <input id="shop-price-search" type="search" placeholder="搜索花瓣名称或 ID（如 Square / Coin / 4 / 74）…" aria-label="搜索花瓣定价" />
+                <select id="shop-price-petal" aria-label="选择要定价的花瓣"></select>
+              </div>
+              <div class="level-row">
+                <label for="shop-price-mult">价格倍率（0 = 禁售）</label>
+                <input id="shop-price-mult" type="number" min="0" max="100000" step="any" placeholder="例如 1、5、50 或 0" />
+                <label for="shop-price-target-rarity">或按目标价换算</label>
+                <select id="shop-price-target-rarity" aria-label="按稀有度换算倍率">
+                  <option value="4">Legendary</option>
+                  <option value="5">Mythic</option>
+                  <option value="6">Ultra</option>
+                  <option value="7" selected>Super</option>
+                </select>
+                <input id="shop-price-target-stars" type="number" min="0" max="4294967295" step="1" placeholder="目标 Stars" aria-label="目标 Stars 价格" />
+              </div>
+              <p id="shop-price-preview" class="muted"></p>
+              <div class="shop-actions-row">
+                <button id="add-shop-price-override" type="button">添加 / 更新此花瓣定价</button>
+                <button id="disable-shop-price-petal" class="chip-btn" type="button">设为禁售 (0)</button>
+                <button id="remove-shop-price-petal" class="chip-btn" type="button">恢复该花瓣默认</button>
+              </div>
+            </div>
+
+            <div class="shop-overrides-wrap">
+              <div class="section-heading">
+                <h4>当前自定义花瓣定价列表 <span id="shop-overrides-count" class="count-pill"></span></h4>
+                <button id="clear-shop-price-overrides" class="chip-btn" type="button">清空全部自定义定价</button>
+              </div>
+              <div id="shop-price-overrides" class="shop-price-overrides"></div>
+            </div>
+
+            <div class="save-row">
+              <span id="shop-pricing-dirty" class="muted"></span>
+              <button id="save-shop-pricing" class="primary" type="button">保存定价配置</button>
+            </div>
+            <p id="shop-pricing-status" class="message" role="status" hidden></p>
+          </div>
 
           <form id="starter-form" class="card settings-card">
             <fieldset id="starter-fields">
@@ -1095,6 +1214,7 @@
                 <option value="notice">系统通知</option>
                 <option value="settings">全局设置</option>
                 <option value="shop_refresh">商店刷新</option>
+                <option value="shop_edit">商店编辑</option>
                 <option value="unique_cooldown">Unique 冷却</option>
                 <option value="server_restart">计划重启</option>
                 <option value="server_shutdown">计划关服</option>

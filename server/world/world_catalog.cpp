@@ -477,9 +477,11 @@ WorldCatalog WorldCatalog::load(const std::filesystem::path& path,
       if (row && row->has_shoppable) shoppable = row->shoppable;
       if (tier < 4 || !row || !shoppable) continue;
       const auto slot = static_cast<std::size_t>(tier - 4);
-      const auto price = std::floor(shop_prices[slot] * petal.premium_price.value_or(1));
+      const auto price = std::floor(shop_prices[slot] * static_cast<double>(static_cast<float>(
+                                                            petal.premium_price.value_or(1))));
       if (price > 0 && price <= std::numeric_limits<std::uint32_t>::max()) {
         shop.prices[slot] = static_cast<std::uint32_t>(price);
+        shop.random_eligible[slot] = true;
       }
     }
     result.shop_rules_.emplace(client_petal(petal.kind), shop);
@@ -616,6 +618,47 @@ std::size_t WorldCatalog::exported_mob_count() const {
 
 std::size_t WorldCatalog::gap_mob_count() const {
   return mobs_.size() - exported_mob_count();
+}
+
+core::ShopRules WorldCatalog::effective_shop_rules(const core::GameplayTuning& tuning) const {
+  core::ShopRules rules;
+  for (const auto& petal : petals_) {
+    const auto type = client_petal(petal.kind);
+    core::ShopPetalRules shop;
+    shop.magic = petal.magic;
+    std::array<bool, 4> native_shoppable{};
+    bool running_shoppable{};
+    for (int tier = 0; tier <= 7; ++tier) {
+      const auto& row = petal.rarities[static_cast<Rarity>(tier)];
+      if (row && row->has_shoppable) running_shoppable = row->shoppable;
+      if (tier >= 4 && row && running_shoppable) {
+        native_shoppable[static_cast<std::size_t>(tier - 4)] = true;
+      }
+    }
+    const auto custom = tuning.shop_petal_multipliers.find(type);
+    const bool has_custom = custom != tuning.shop_petal_multipliers.end();
+    const float multiplier =
+        has_custom ? static_cast<float>(custom->second)
+                   : static_cast<float>(petal.premium_price.value_or(1.0));
+    if (multiplier > 0.0f) {
+      for (int tier = 4; tier <= 7; ++tier) {
+        const auto slot = static_cast<std::size_t>(tier - 4);
+        const auto& row = petal.rarities[static_cast<Rarity>(tier)];
+        if (!row) continue;
+        if (!has_custom && !native_shoppable[slot]) continue;
+        const double raw = std::floor(
+            static_cast<double>(tuning.shop_rarity_base_prices[slot]) *
+            static_cast<double>(multiplier));
+        if (raw >= 1.0 && raw <= static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+          shop.prices[slot] = static_cast<std::uint32_t>(raw);
+          shop.random_eligible[slot] =
+              native_shoppable[slot] || (has_custom && tuning.custom_priced_petals_in_random_shop);
+        }
+      }
+    }
+    rules.emplace(type, shop);
+  }
+  return rules;
 }
 
 const PetalDefinition* WorldCatalog::find_petal(Petal kind) const {

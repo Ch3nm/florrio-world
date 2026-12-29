@@ -71,6 +71,10 @@ AccountResponse handle_account_request(std::string_view method, std::string_view
     if (!token || !token->is_string()) {
       return error(400, "invalid-request");
     }
+    const auto resolved = guests.account_for_token(token->as_string());
+    if (!resolved.empty() && is_account_banned(resolved, guests)) {
+      return error(403, "account-banned");
+    }
     account = guests.reset_password(token->as_string(), password->as_string(),
                                     name ? name->as_string() : "");
   } else {
@@ -116,6 +120,9 @@ AccountResponse handle_chat_preferences_request(std::string_view method,
     const auto settings = guests.social_settings(account);
     return {200, std::string("{\"superCraft\":") +
                      (settings.super_craft_chat ? "true}" : "false}")};
+  }
+  if (is_account_banned(account, guests, sessions.unix_seconds())) {
+    return error(403, "account-banned");
   }
   if (auto failure = validate_json_body(body, content_type, 256)) {
     return *failure;
@@ -216,6 +223,9 @@ AccountResponse handle_guild_ui_request(std::string_view method, std::string_vie
   if (method == "GET") {
     return {200, guild_ui_json(sessions.guild_ui_state(account))};
   }
+  if (is_account_banned(account, guests, sessions.unix_seconds())) {
+    return error(403, "account-banned");
+  }
   if (auto failure = validate_json_body(body, content_type, 512)) {
     return *failure;
   }
@@ -294,6 +304,9 @@ AccountResponse handle_preferences_request(std::string_view method, std::string_
   if (method == "GET") {
     return {200, preferences_json(sessions.ui_preferences(account))};
   }
+  if (is_account_banned(account, guests, sessions.unix_seconds())) {
+    return error(403, "account-banned");
+  }
   if (auto failure = validate_json_body(body, content_type, 512)) {
     return *failure;
   }
@@ -351,6 +364,9 @@ AccountResponse handle_talent_presets_request(std::string_view method,
   }
   if (method == "GET") {
     return {200, talent_presets_json(sessions.talent_presets_state(account))};
+  }
+  if (is_account_banned(account, guests, sessions.unix_seconds())) {
+    return error(403, "account-banned");
   }
   if (auto failure = validate_json_body(body, content_type, 512)) {
     return *failure;

@@ -232,11 +232,32 @@ std::optional<std::string> Guests::account_by_public_id(const std::string& id) c
     }
     return {};
   }
-  Statement query(db_, "SELECT account FROM profiles ORDER BY account");
-  while (query.step() == SQLITE_ROW) {
-    auto account = column_text(query.value, 0);
-    if (public_account_id(account) == id) {
-      return account;
+  if (const auto found = public_id_index_.find(id); found != public_id_index_.end()) {
+    if (has_profile(db_, found->second)) {
+      return found->second;
+    }
+    public_id_index_.erase(found);
+  }
+  Statement max_query(db_, "SELECT COALESCE(MAX(rowid),0) FROM profiles");
+  const auto max_rowid =
+      max_query.step() == SQLITE_ROW ? sqlite3_column_int64(max_query.value, 0) : 0;
+  if (max_rowid < public_id_indexed_rowid_) {
+    public_id_index_.clear();
+    public_id_indexed_rowid_ = 0;
+  }
+  if (max_rowid > public_id_indexed_rowid_) {
+    Statement query(db_, "SELECT rowid,account FROM profiles WHERE rowid>?1 ORDER BY rowid",
+                    public_id_indexed_rowid_);
+    while (query.step() == SQLITE_ROW) {
+      public_id_indexed_rowid_ = sqlite3_column_int64(query.value, 0);
+      auto account = column_text(query.value, 1);
+      public_id_index_[public_account_id(account)] = std::move(account);
+    }
+    if (const auto found = public_id_index_.find(id); found != public_id_index_.end()) {
+      if (has_profile(db_, found->second)) {
+        return found->second;
+      }
+      public_id_index_.erase(found);
     }
   }
   return std::nullopt;
