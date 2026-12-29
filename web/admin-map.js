@@ -213,6 +213,7 @@ export function createSpawnEditor({
         if (area.override) tr.classList.add('overridden');
 
         const idCell = document.createElement('td');
+        idCell.dataset.label = '区域 ID';
         const idCode = document.createElement('code');
         idCode.textContent = area.id;
         idCell.append(idCode);
@@ -222,16 +223,19 @@ export function createSpawnEditor({
         idCell.append(meta);
 
         const diffCell = document.createElement('td');
+        diffCell.dataset.label = '难度';
         diffCell.textContent = area.effectiveDifficulty === area.difficulty
           ? String(area.difficulty)
           : `${area.effectiveDifficulty} (${area.difficulty})`;
 
         const mobsCell = document.createElement('td');
+        mobsCell.dataset.label = '怪物池';
         mobsCell.className = 'zone-mobs-cell';
         mobsCell.textContent = formatMobs(area.mobs);
         mobsCell.title = area.mobs.map((m) => `${m.sid}: ${m.weight}`).join(', ');
 
         const popCell = document.createElement('td');
+        popCell.dataset.label = '存活 / 上限';
         popCell.textContent = `${area.population} / ${area.capacity} (${area.defaultCapacity})`;
         if (area.capacity === 0) {
           const pill = document.createElement('span');
@@ -265,15 +269,20 @@ export function createSpawnEditor({
         const diffInput = makeInput('number', { min: '-100', max: '100', step: '1', placeholder: '0' }, ov.difficultyOffset);
 
         const densCell = document.createElement('td');
+        densCell.dataset.label = '密度倍率';
         densCell.append(densInput);
         const capCell = document.createElement('td');
+        capCell.dataset.label = '固定上限';
         capCell.append(capInput);
         const delayCell = document.createElement('td');
+        delayCell.dataset.label = '延迟(秒)';
         delayCell.append(delayInput);
         const diffOffCell = document.createElement('td');
+        diffOffCell.dataset.label = '难度偏移';
         diffOffCell.append(diffInput);
 
         const actionsCell = document.createElement('td');
+        actionsCell.dataset.label = '操作';
         actionsCell.className = 'zone-actions-cell';
         const locateBtn = document.createElement('button');
         locateBtn.type = 'button';

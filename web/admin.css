@@ -1449,8 +1449,31 @@ tr.selected:hover {
   border-bottom: 0;
 }
 
-#settings-fields .level-row input {
+#settings-fields .level-row input:not([type='checkbox']) {
   width: 140px;
+  max-width: 100%;
+}
+
+.settings-card .checkbox,
+#spawn-zones-card .checkbox {
+  white-space: normal;
+  align-items: flex-start;
+  max-width: 100%;
+  line-height: 1.45;
+}
+
+.settings-card .checkbox input,
+#spawn-zones-card .checkbox input {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.settings-card select,
+.settings-card .chip-btn,
+#spawn-zones-card button,
+#spawn-zones-card select {
+  max-width: 100%;
+  white-space: normal;
 }
 
 .unique-cooldown-details,
@@ -2742,8 +2765,9 @@ dialog::backdrop {
 }
 
 .spawn-zones-filters input[type='search'] {
-  flex: 1 1 260px;
-  min-width: 200px;
+  flex: 1 1 200px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .spawn-zones-batch {
@@ -2795,6 +2819,11 @@ dialog::backdrop {
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
   text-align: left;
+  white-space: normal;
+}
+
+.spawn-zones-table td:first-child {
+  min-width: 120px;
 }
 
 .spawn-zones-table tbody tr.selected {
@@ -2806,16 +2835,18 @@ dialog::backdrop {
 }
 
 .spawn-zones-table input[type='number'] {
-  width: 70px;
+  width: 64px;
+  max-width: 100%;
   padding: 4px 6px;
   font-size: 12px;
 }
 
 .zone-mobs-cell {
-  max-width: 240px;
+  max-width: 220px;
   font-size: 12px;
   color: var(--muted);
   line-height: 1.35;
+  word-break: break-word;
 }
 
 .zone-actions-cell {
@@ -2824,6 +2855,69 @@ dialog::backdrop {
 
 .zone-actions-cell .chip-btn {
   margin-right: 4px;
+}
+
+@media (max-width: 1150px) {
+  .spawn-zones-table-wrap {
+    overflow-x: visible;
+    max-height: none;
+  }
+  .spawn-zones-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+  .spawn-zones-table,
+  .spawn-zones-table tbody {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .spawn-zones-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-alt);
+    min-width: 0;
+  }
+  .spawn-zones-table tbody tr.overridden {
+    border-left: 3px solid #d97706;
+  }
+  .spawn-zones-table tbody tr.overridden td:first-child {
+    border-left: 0;
+  }
+  .spawn-zones-table td,
+  .spawn-zones-table td:first-child,
+  .spawn-zones-table td:last-child {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    width: auto;
+    padding: 3px 0;
+    border-bottom: 0;
+    white-space: normal;
+  }
+  .spawn-zones-table td::before {
+    content: attr(data-label);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .zone-mobs-cell {
+    max-width: none;
+  }
+  .zone-actions-cell {
+    white-space: normal;
+  }
 }
 
 .zone-status-pill {
@@ -2954,9 +3048,15 @@ dialog::backdrop {
   background: var(--surface-alt);
 }
 
+.shop-price-builder input[type='number'] {
+  width: 132px;
+  max-width: 100%;
+}
+
 .shop-price-builder input[type='search'] {
   flex: 1 1 200px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .shop-price-builder select {
