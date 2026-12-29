@@ -50,9 +50,9 @@ struct GameplayTuning {
   // Base outward knockback velocity (units/s) on non-PvP player-vs-player contact.
   double player_player_kick{0.0};
   // Multiplier applied to petal orbit spring acceleration.
-  double petal_attraction_scale{1.8};
+  double petal_attraction_scale{1.0};
   // Upper clamp on distance^2/900 in the petal orbit spring (prevents far trailing when running).
-  double petal_max_attraction_factor{18.0};
+  double petal_max_attraction_factor{7.5};
   // Effective mass (density) multipliers relative to radius^2.
   double petal_mass_multiplier{3.0};
   double moon_mass_multiplier{16.0};

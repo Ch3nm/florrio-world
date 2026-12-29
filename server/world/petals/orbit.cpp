@@ -20,27 +20,27 @@ core::Vec2 advance_orbit_spring(core::Vec2 position, core::Vec2 target, core::Ve
   // Petal-Attraction-2 include >45 ms intervals; subdividing or snapping changes
   // their acceleration and the sustained circulation around training targets.
   const double milliseconds = dt * 1000;
-  {
+  int steps = 1;
+  if (attraction_scale != 1.0 || max_factor != 5.0) {
+    const double stiffness = std::max(1.0, attraction_scale) * std::max(1.0, max_factor / 5.0);
+    // Keep normal 30ms ticks at pure 1-step up to default tuned values (e.g. 2.0/15);
+    // only subdivide long ticks or extreme admin values using the same pure original spring.
+    const double max_step_ms =
+        (attraction_scale <= 2.5 && max_factor <= 15.0)
+            ? 32.0
+            : std::clamp(50.0 / std::sqrt(stiffness), 2.5, 32.0);
+    steps = std::clamp(static_cast<int>(std::ceil(milliseconds / max_step_ms)), 1, 24);
+  }
+  const double step_ms = milliseconds / static_cast<double>(steps);
+  const double damping = std::pow(damping_base, step_ms);
+  const double drag = drag_scale - damping * drag_scale;
+  for (int step = 0; step < steps; ++step) {
     const auto delta = target - position;
     const double distance_squared = delta.squared_length();
     const double distance = std::sqrt(distance_squared);
     const auto direction = distance >= velocity_epsilon ? delta * (1 / distance) : core::Vec2{1, 0};
     const double factor = std::clamp(distance_squared * distance_scale, min_factor, max_factor);
-    const double damping = std::pow(damping_base, milliseconds);
-    const double drag = drag_scale - damping * drag_scale;
-    double dv = milliseconds * acceleration * attraction_scale * factor;
-    if ((attraction_scale != 1.0 || max_factor != 5.0) && drag > 1e-9 && distance > 0.0) {
-      const double v_toward = velocity.dot(direction);
-      const double max_dv =
-          std::max(0.0, (distance * 0.45 - std::max(0.0, v_toward) * drag) / drag);
-      if (dv > max_dv) {
-        dv = max_dv;
-      }
-      if (v_toward * drag > distance * 0.85) {
-        velocity = velocity * 0.5;
-      }
-    }
-    velocity += direction * dv;
+    velocity += direction * (step_ms * acceleration * attraction_scale * factor);
     position += velocity * drag;
     velocity = velocity * damping;
   }

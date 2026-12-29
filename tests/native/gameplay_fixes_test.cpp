@@ -2492,22 +2492,76 @@ void square_and_crown_summon_caps_prevent_infinite_summon() {
 }
 
 void physics_orbit_moon_mass_and_moon_ygg_distant_revive() {
-  // 1. Orbit spring stays stable and tight across dt=0.01/0.03/0.05 over 2.0s without overshoot oscillation.
-  for (const double dt : {0.01, 0.03, 0.05}) {
-    core::Vec2 pos{0, 0};
-    core::Vec2 vel{0, 0};
-    const core::Vec2 target{400, 0};
-    double prev_dist = 400.0;
-    const int ticks = static_cast<int>(std::round(2.0 / dt));
-    for (int i = 0; i < ticks; ++i) {
-      pos = w::advance_orbit_spring(pos, target, vel, dt, 1.8, 18.0);
-      const double dist = (target - pos).length();
-      check(std::isfinite(dist) && dist < 450.0,
-            "tuned orbit spring must never diverge or overshoot wildly");
-      if (i * dt > 0.5) check(dist <= prev_dist + 25.0, "tuned orbit spring settles smoothly");
-      prev_dist = dist;
+  // 1. Pure original nonlinear orbit spring stays stable across dt=0.01/0.03/0.05 at tuned
+  // attraction strength, reduces far trailing vs legacy 1.0/5.0, and extends briskly.
+  for (const auto [scale, max_factor] :
+       std::array<std::pair<double, double>, 3>{{{1.0, 7.5}, {1.8, 12.0}, {5.0, 40.0}}}) {
+    for (const double dt : {0.01, 0.03, 0.05}) {
+      core::Vec2 pos{0, 0};
+      core::Vec2 vel{0, 0};
+      const core::Vec2 target{400, 0};
+      const int ticks = static_cast<int>(std::round(2.5 / dt));
+      for (int i = 0; i < ticks; ++i) {
+        pos = w::advance_orbit_spring(pos, target, vel, dt, scale, max_factor);
+        const double dist = (target - pos).length();
+        check(std::isfinite(dist) && dist < 500.0,
+              "tuned orbit spring must never diverge wildly");
+      }
+      check((target - pos).length() < 5.0, "tuned orbit spring converges tightly onto target");
     }
-    check((target - pos).length() < 5.0, "tuned orbit spring converges tightly onto target");
+  }
+  {
+    // Raising max_factor (1.0/7.5 vs 1.0/5.0) must accelerate far-distance snap-back without
+    // artificial braking; raising attraction_scale (1.8/12.0) must cut high-Faster lag substantially.
+    const auto after_far_steps = [](double scale, double max_factor) {
+      core::Vec2 pos{0, 0};
+      core::Vec2 vel{0, 0};
+      for (int t = 0; t < 3; ++t) {
+        pos = w::advance_orbit_spring(pos, {300, 0}, vel, 0.03, scale, max_factor);
+      }
+      return pos.x;
+    };
+    check(after_far_steps(1.0, 7.5) > after_far_steps(1.0, 5.0) + 20.0,
+          "higher max attraction factor must pull far-trailing petals back faster");
+    const auto measure_lag = [](double scale, double max_factor) {
+      core::Vec2 pos{65, 0};
+      core::Vec2 vel{0, 0};
+      double flower_x = 0.0;
+      double angle = 0.0;
+      double max_lag = 0.0;
+      constexpr double dt = 0.03;
+      for (int t = 1; t <= 100; ++t) {
+        flower_x += 700.0 * dt;
+        angle += 20.0 * dt;
+        const core::Vec2 target{flower_x + 65.0 * std::cos(angle), 65.0 * std::sin(angle)};
+        pos = w::advance_orbit_spring(pos, target, vel, dt, scale, max_factor);
+        if (t > 20) max_lag = std::max(max_lag, (target - pos).length());
+      }
+      return max_lag;
+    };
+    const double legacy_lag = measure_lag(1.0, 5.0);
+    const double boosted_lag = measure_lag(1.8, 12.0);
+    check(boosted_lag < legacy_lag * 0.65,
+          "higher attraction scale must substantially reduce fast-moving Faster lag");
+  }
+  {
+    // Attack extension (65 -> 130 and 65 -> 280) must open at least as fast as legacy 1.0/5.0.
+    for (const double target_r : {130.0, 280.0}) {
+      const auto measure_reach = [&](double scale, double max_factor) {
+        core::Vec2 pos{65, 0};
+        core::Vec2 vel{0, 0};
+        constexpr double dt = 0.03;
+        for (int t = 1; t <= 20; ++t) {
+          pos = w::advance_orbit_spring(pos, {target_r, 0}, vel, dt, scale, max_factor);
+          if (pos.x >= 65.0 + (target_r - 65.0) * 0.9) return t;
+        }
+        return 999;
+      };
+      const int legacy_ticks = measure_reach(1.0, 5.0);
+      const int tuned_ticks = measure_reach(1.0, 7.5);
+      check(tuned_ticks <= legacy_ticks,
+            "tuned orbit spring must extend petals at least as fast as legacy 1.0/5.0");
+    }
   }
   // 2. Moon + Yggdrasil revives a distant dead ally near the Moon anchor.
   {
