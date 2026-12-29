@@ -751,47 +751,47 @@
                       <option value="9">Unique</option>
                     </select>
                     <label for="gt-summon-size">召唤物体积乘数</label>
-                    <input id="gt-summon-size" type="number" min="0.1" max="5" step="0.05" value="1.0" required />
+                    <input id="gt-summon-size" type="number" min="0.1" max="5" step="any" value="1.0" required />
                     <label for="gt-crown-summon-size">王冠召唤体积乘数</label>
-                    <input id="gt-crown-summon-size" type="number" min="0.1" max="5" step="0.05" value="1.5" required />
+                    <input id="gt-crown-summon-size" type="number" min="0.1" max="5" step="any" value="1.5" required />
                   </div>
                   <div class="level-row">
                     <label for="gt-player-restitution">玩家碰撞弹性系数</label>
-                    <input id="gt-player-restitution" type="number" min="0" max="1.5" step="0.05" value="0.2" required />
+                    <input id="gt-player-restitution" type="number" min="0" max="1.5" step="any" value="0.2" required />
                     <label for="gt-player-base-kick">撞怪基础弹开</label>
-                    <input id="gt-player-base-kick" type="number" min="0" max="1000" step="10" value="60" required />
+                    <input id="gt-player-base-kick" type="number" min="0" max="1000" step="any" value="60" required />
                     <label for="gt-player-player-kick">玩家互撞弹开</label>
-                    <input id="gt-player-player-kick" type="number" min="0" max="1000" step="10" value="0" required />
+                    <input id="gt-player-player-kick" type="number" min="0" max="1000" step="any" value="0" required />
                   </div>
                   <div class="level-row">
                     <label for="gt-petal-attraction-scale">花瓣轨道吸附倍率</label>
-                    <input id="gt-petal-attraction-scale" type="number" min="0.2" max="10" step="0.1" value="1.8" required />
+                    <input id="gt-petal-attraction-scale" type="number" min="0.2" max="10" step="any" value="1.8" required />
                     <label for="gt-petal-max-factor">花瓣远距拉回上限</label>
-                    <input id="gt-petal-max-factor" type="number" min="1" max="200" step="1" value="18" required />
+                    <input id="gt-petal-max-factor" type="number" min="1" max="200" step="any" value="18" required />
                     <span class="muted">越高跑路时花瓣越紧跟花朵，不易甩飞。</span>
                   </div>
                   <div class="level-row">
                     <label for="gt-petal-mass">花瓣质量倍率</label>
-                    <input id="gt-petal-mass" type="number" min="0.1" max="50" step="0.5" value="3.0" required />
+                    <input id="gt-petal-mass" type="number" min="0.1" max="50" step="any" value="3.0" required />
                     <label for="gt-moon-mass">Moon 质量倍率</label>
-                    <input id="gt-moon-mass" type="number" min="0.5" max="200" step="1" value="16" required />
+                    <input id="gt-moon-mass" type="number" min="0.5" max="200" step="any" value="16" required />
                     <label for="gt-heavy-mass">Heavy 质量倍率</label>
-                    <input id="gt-heavy-mass" type="number" min="0.5" max="200" step="1" value="12" required />
+                    <input id="gt-heavy-mass" type="number" min="0.5" max="200" step="any" value="12" required />
                     <label for="gt-mob-mass">Mob 质量倍率</label>
-                    <input id="gt-mob-mass" type="number" min="0.1" max="50" step="0.1" value="1.5" required />
+                    <input id="gt-mob-mass" type="number" min="0.1" max="50" step="any" value="1.5" required />
                   </div>
                   <div class="level-row">
                     <label for="gt-mound-charge">白蚁巢进入蓄力（秒）</label>
-                    <input id="gt-mound-charge" type="number" min="0" max="10" step="0.1" value="1.0" required />
+                    <input id="gt-mound-charge" type="number" min="0" max="10" step="any" value="1.0" required />
                     <label for="gt-spawn-exclusion">防刷脸安全半径</label>
-                    <input id="gt-spawn-exclusion" type="number" min="0" max="3000" step="50" value="500" required />
+                    <input id="gt-spawn-exclusion" type="number" min="0" max="3000" step="any" value="500" required />
                     <span class="muted">白蚁巢蓄力 0 表示触碰即入；默认 1 秒与传送门一致。</span>
                   </div>
                   <div class="level-row">
                     <label for="gt-loot-recipient-scale">掉落名额倍率</label>
-                    <input id="gt-loot-recipient-scale" type="number" min="0.25" max="20" step="0.25" value="1.0" required />
+                    <input id="gt-loot-recipient-scale" type="number" min="0.25" max="20" step="any" value="1.0" required />
                     <label for="gt-loot-threshold-scale">掉落伤害门槛倍率</label>
-                    <input id="gt-loot-threshold-scale" type="number" min="0" max="10" step="0.1" value="1.0" required />
+                    <input id="gt-loot-threshold-scale" type="number" min="0" max="10" step="any" value="1.0" required />
                     <span class="muted">门槛倍率 0 表示造成任意伤害均可参与掉落。</span>
                   </div>
                   <label class="checkbox guest-setting">
@@ -810,32 +810,32 @@
                     <label for="gt-corr-min-level">U/S 腐化最低目标等级</label>
                     <input id="gt-corr-min-level" type="number" min="1" max="320" step="1" value="20" required />
                     <label for="gt-corr-aura-radius">腐化光环半径</label>
-                    <input id="gt-corr-aura-radius" type="number" min="100" max="5000" step="50" value="1200" required />
+                    <input id="gt-corr-aura-radius" type="number" min="100" max="5000" step="any" value="1200" required />
                     <label for="gt-relic-aura-radius">Relic 光环半径</label>
-                    <input id="gt-relic-aura-radius" type="number" min="100" max="5000" step="50" value="2000" required />
+                    <input id="gt-relic-aura-radius" type="number" min="100" max="5000" step="any" value="2000" required />
                   </div>
                   <div class="level-row">
                     <span class="muted">合卡成功概率（0 ~ 1，Square 始终 100%）：</span>
                   </div>
                   <div class="level-row">
                     <label for="gt-craft-0">C→Un</label>
-                    <input id="gt-craft-0" type="number" min="0" max="1" step="0.001" value="0.64" required />
+                    <input id="gt-craft-0" type="number" min="0" max="1" step="any" value="0.64" required />
                     <label for="gt-craft-1">Un→R</label>
-                    <input id="gt-craft-1" type="number" min="0" max="1" step="0.001" value="0.32" required />
+                    <input id="gt-craft-1" type="number" min="0" max="1" step="any" value="0.32" required />
                     <label for="gt-craft-2">R→E</label>
-                    <input id="gt-craft-2" type="number" min="0" max="1" step="0.001" value="0.16" required />
+                    <input id="gt-craft-2" type="number" min="0" max="1" step="any" value="0.16" required />
                     <label for="gt-craft-3">E→L</label>
-                    <input id="gt-craft-3" type="number" min="0" max="1" step="0.001" value="0.08" required />
+                    <input id="gt-craft-3" type="number" min="0" max="1" step="any" value="0.08" required />
                   </div>
                   <div class="level-row">
                     <label for="gt-craft-4">L→M</label>
-                    <input id="gt-craft-4" type="number" min="0" max="1" step="0.001" value="0.04" required />
+                    <input id="gt-craft-4" type="number" min="0" max="1" step="any" value="0.04" required />
                     <label for="gt-craft-5">M→U</label>
-                    <input id="gt-craft-5" type="number" min="0" max="1" step="0.001" value="0.02" required />
+                    <input id="gt-craft-5" type="number" min="0" max="1" step="any" value="0.02" required />
                     <label for="gt-craft-6">U→S</label>
-                    <input id="gt-craft-6" type="number" min="0" max="1" step="0.001" value="0.01" required />
+                    <input id="gt-craft-6" type="number" min="0" max="1" step="any" value="0.01" required />
                     <label for="gt-craft-7">S→Et</label>
-                    <input id="gt-craft-7" type="number" min="0" max="1" step="0.0001" value="0.001" required />
+                    <input id="gt-craft-7" type="number" min="0" max="1" step="any" value="0.001" required />
                   </div>
                 </div>
 
@@ -1155,7 +1155,7 @@
 
             <div class="spawn-zones-batch">
               <span class="batch-title">批量设置当前筛选区域：</span>
-              <label class="zone-inline-field">密度倍率<input id="zone-batch-density" type="number" min="0" max="50" step="0.1" placeholder="留空不改" /></label>
+              <label class="zone-inline-field">密度倍率<input id="zone-batch-density" type="number" min="0" max="50" step="any" placeholder="留空不改" /></label>
               <label class="zone-inline-field">固定上限<input id="zone-batch-capacity" type="number" min="0" max="2000" step="1" placeholder="留空不改" /></label>
               <label class="zone-inline-field">延迟(秒)<input id="zone-batch-delay" type="number" min="0" max="3600" step="1" placeholder="留空不改" /></label>
               <label class="zone-inline-field">难度偏移<input id="zone-batch-diff" type="number" min="-100" max="100" step="1" placeholder="留空不改" /></label>

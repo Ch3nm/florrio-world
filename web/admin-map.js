@@ -263,7 +263,7 @@ export function createSpawnEditor({
         };
 
         const ov = area.override || {};
-        const densInput = makeInput('number', { min: '0', max: '50', step: '0.1', placeholder: '1.0' }, ov.densityScale);
+        const densInput = makeInput('number', { min: '0', max: '50', step: 'any', placeholder: '1.0' }, ov.densityScale);
         const capInput = makeInput('number', { min: '0', max: '2000', step: '1', placeholder: String(area.defaultCapacity) }, ov.capacityOverride);
         const delayInput = makeInput('number', { min: '0', max: '3600', step: '1', placeholder: String(area.extraSpawnDelay) }, ov.extraSpawnDelay);
         const diffInput = makeInput('number', { min: '-100', max: '100', step: '1', placeholder: '0' }, ov.difficultyOffset);
