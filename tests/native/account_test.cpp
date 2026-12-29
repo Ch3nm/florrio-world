@@ -6,6 +6,7 @@
 #include "store/guests.hpp"
 #include "legacy_pickups.hpp"
 #include "store/password.hpp"
+#include "wire/identity.hpp"
 
 #include <algorithm>
 #include <barrier>
@@ -681,6 +682,63 @@ void routes(const std::filesystem::path& path) {
               guests.social_settings(token).super_craft_chat,
           "Re-enabling Super Craft broadcast preference must persist");
 }
+void guest_policy_handshakes(const std::filesystem::path& path) {
+  namespace wire = florr::wire;
+  namespace transport = wire::protocol::transport;
+  florr::store::Guests guests(path);
+  const auto admin = guests.register_account("PolicyAdmin", "admin-password").token;
+  const auto registered = guests.register_account("PolicyUser", "user-password").token;
+  const auto existing_guest = guests.identify("").token;
+  const auto rotated = guests.reset_password(registered, "replacement-password").token;
+  execute(path, "UPDATE guests SET is_admin=1 WHERE token=(SELECT account FROM profiles "
+                "WHERE name='PolicyAdmin')");
+  require(!rotated.empty() && guests.admin_update_settings(admin, 0, false, 1).committed,
+          "Cannot disable guest creation");
+  auto world = florr::test::empty_world();
+  florr::app::Sessions sessions(guests, &world);
+  const auto accounts = scalar(path, "SELECT count(*) FROM guests");
+  const auto handshake = [&](const std::string& token, bool allowed) {
+    florr::app::Session session(sessions);
+    wire::Codec codec;
+    const auto hello = wire::Writer{}.u8(transport::guest_hello)
+        .cstring(wire::identity_build).cstring(token).cstring(wire::identity_build).bytes;
+    const auto result = session.receive(codec.encode_client(hello));
+    if (allowed) {
+      require(!result.close && !result.retry && session.account().valid() &&
+                  result.frames.size() == 3,
+              "Guest policy must preserve valid account restoration");
+    } else {
+      require(result.close && !result.retry && !session.account().valid() &&
+                  session.group() == 0 && result.frames.size() == 1 &&
+                  codec.decode_server(result.frames.front()) == wire::rejection_frame(),
+              "Direct native hello bypassed the disabled guest policy");
+    }
+  };
+  for (const auto& token : {std::string{}, std::string(64, 'f'), registered}) {
+    handshake(token, false);
+    bool rejected{};
+    try {
+      (void)guests.identify(token, false);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    require(rejected && scalar(path, "SELECT count(*) FROM guests") == accounts &&
+                scalar(path, "SELECT count(*) FROM profiles") == accounts,
+            "Rejected guest admission must not allocate an account or profile");
+  }
+  for (const auto& token : {admin, rotated, existing_guest}) handshake(token, true);
+  const auto registration = florr::net::handle_account_request(
+      "POST", "/world/accounts/register", "application/json",
+      R"({"username":"PolicyNew","password":"new-password"})", guests);
+  require(registration.status == 201,
+          "Disabling guests must not disable registered account creation");
+  handshake(florr::core::parse_json(registration.body).at("token").as_string(), true);
+  require(guests.admin_update_settings(admin, 1, true, 1).committed,
+          "Cannot reopen guest creation");
+  handshake("", true);
+  require(scalar(path, "SELECT count(*) FROM guests") == accounts + 2,
+          "Reopening guest access must allow a fresh native hello");
+}
 }  // namespace
 
 int main() {
@@ -697,6 +755,7 @@ int main() {
     initial_level_settings(temporary.path / "initial-level.sqlite");
     squad_settings_migration(temporary.path / "squad-settings.sqlite");
     routes(temporary.path / "routes.sqlite");
+    guest_policy_handshakes(temporary.path / "guest-policy.sqlite");
     std::cout << "Account registration, passwords, token lookup and migration passed\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

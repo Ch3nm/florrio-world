@@ -35,6 +35,20 @@ namespace {
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
+void administrator(const std::filesystem::path& path, const std::string& account, bool enabled) {
+  sqlite3* db{};
+  require(sqlite3_open(path.string().c_str(), &db) == SQLITE_OK, "Cannot open permission fixture");
+  sqlite3_stmt* statement{};
+  require(sqlite3_prepare_v2(db, "UPDATE guests SET is_admin=?2 WHERE token=?1", -1,
+                             &statement, nullptr) == SQLITE_OK,
+          "Cannot prepare permission fixture");
+  sqlite3_bind_text(statement, 1, account.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(statement, 2, enabled);
+  const auto result = sqlite3_step(statement);
+  sqlite3_finalize(statement);
+  sqlite3_close(db);
+  require(result == SQLITE_DONE, "Cannot change permission fixture");
+}
 struct TemporaryDirectory {
   std::filesystem::path path = std::filesystem::temp_directory_path() /
       ("world-social-session-" + std::to_string(
@@ -192,7 +206,7 @@ struct Client {
     return frames;
   }
   app::Result send(const Bytes& frame) { return session.receive(codec.encode_client(frame)); }
-  void identify(std::string token) {
+  std::vector<Bytes> identify(std::string token) {
     identity = std::move(token);
     const auto result = send(wire::Writer{}.u8(transport::guest_hello)
         .cstring(wire::identity_build).cstring(identity).cstring(wire::identity_build).bytes);
@@ -202,6 +216,7 @@ struct Client {
     require(token_frame.u8() == transport::connection_token, "Missing social resume token");
     connection_token = token_frame.cstring();
     receipt();
+    return frames;
   }
   void resume(const std::string& token) {
     connection_token = token;
@@ -254,6 +269,77 @@ void enter(world::WorldInstance& world, std::initializer_list<Client*> clients) 
   for (auto* client : clients) client->control(client_command::ready, {1});
   world.step(.05);
   drain(clients);
+}
+std::optional<std::uint32_t> admin_marker(const std::vector<Bytes>& frames) {
+  const auto marker = wire::admin_channels_delta(1);
+  for (const auto& frame : frames) {
+    wire::Reader reader(frame);
+    if (reader.u8() != transport::world_snapshot) continue;
+    for (unsigned field = 0; field < 3; ++field) (void)reader.varuint();
+    auto projection = reader.take(reader.varuint());
+    const auto found = std::search(projection.begin(), projection.end(),
+                                    marker.begin() + 4, marker.end());
+    if (found != projection.end() && found - projection.begin() >= 4)
+      return wire::Reader(projection.subspan(found - projection.begin() - 4, 4)).u32();
+  }
+  return std::nullopt;
+}
+bool deleted_handle(const std::vector<Bytes>& frames, std::uint32_t handle) {
+  for (const auto& frame : frames) {
+    wire::Reader reader(frame);
+    if (reader.u8() != transport::world_snapshot) continue;
+    for (unsigned field = 0; field < 3; ++field) (void)reader.varuint();
+    wire::Reader projection(reader.take(reader.varuint()));
+    const auto count = projection.varuint();
+    (void)projection.take(transport::snapshot_deletion_prefix_bytes);
+    for (std::uint32_t index = 0; index < count; ++index)
+      if (projection.u32() == handle) return true;
+  }
+  return false;
+}
+void native_admin_channels(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  auto world = florr::test::empty_world();
+  app::Sessions sessions(guests, &world);
+  const auto token = guests.identify("").token;
+  require(guests.set_name(token, "Admin").committed, "Cannot name native admin fixture");
+  administrator(path, token, true);
+  Client admin(sessions);
+  const auto marker = admin_marker(admin.identify(token));
+  require(marker.has_value(), "Administrator hello omitted the native Map/Global marker");
+  const auto ordinary_token = guests.identify("").token;
+  require(guests.set_name(ordinary_token, "Ordinary").committed, "Cannot name ordinary fixture");
+  auto ordinary = std::make_unique<Client>(sessions);
+  require(!admin_marker(ordinary->identify(ordinary_token)),
+          "Ordinary hello received a native administrator marker");
+  require(!admin_marker(ordinary->poll()) && !admin_marker(admin.poll()),
+          "Native administrator marker leaked or repeated on unchanged ticks");
+  administrator(path, ordinary->identity, true);
+  const auto promoted = admin_marker(ordinary->poll());
+  require(promoted.has_value() && !admin_marker(admin.poll()),
+          "Live promotion must publish a private native administrator marker");
+  ordinary->session.disconnect();
+  Client resumed(sessions);
+  resumed.consumer = ordinary->consumer;
+  resumed.resume(ordinary->connection_token);
+  administrator(path, ordinary->identity, false);
+  require(deleted_handle(resumed.poll(), *promoted),
+          "Revoking a resumed administrator must delete the native permission entity");
+  resumed.chat("revoked-map", 4);
+  resumed.chat("revoked-global", 5);
+  drain({&admin, &resumed});
+  require(resumed.consumer.has("Map broadcasts require administrator permission.") &&
+              resumed.consumer.has("Global broadcasts require administrator permission.") &&
+              !admin.consumer.has("revoked-map") && !admin.consumer.has("revoked-global") &&
+              guests.admin_audit_logs(20).empty(),
+          "Revoked administrators retained Map or Global authority");
+  administrator(path, ordinary->identity, true);
+  const auto promoted_again = admin_marker(resumed.poll());
+  require(promoted_again && *promoted_again != *promoted,
+          "Re-promotion must use a new marker generation");
+  administrator(path, token, false);
+  require(deleted_handle(admin.poll(), *marker),
+          "Live demotion omitted native permission removal");
 }
 std::optional<wire::SocialSquadProjection> squad_update(const std::vector<Bytes>& frames,
                                                        std::uint32_t* handle = nullptr) {
@@ -351,7 +437,7 @@ void channel_delivery(const std::filesystem::path& path) {
   require(guests.set_blocked(bob->identity, alice->identity, false).committed,
           "Cannot clear blocked account");
   clear({alice.get(), bob.get(), eve.get()});
-  const auto duplicate = alice->chat_frame(++alice->sequence, "exactly-once", 5);
+  const auto duplicate = alice->chat_frame(++alice->sequence, "exactly-once");
   alice->consume(alice->send(duplicate));
   alice->consume(alice->send(duplicate));
   drain({alice.get(), bob.get(), eve.get()});
@@ -431,15 +517,30 @@ void slash_text_and_admin_broadcast(const std::filesystem::path& path) {
 
   clear({alice.get(), bob.get(), eve.get()});
   bob->chat("!all ordinary");
-  alice->chat("!all announcement");
+  bob->chat("forged-global", 5);
+  bob->chat("forged-map", 4);
   drain({alice.get(), bob.get(), eve.get()});
-  require(alice->consumer.message("!all ordinary").chat && !eve->consumer.has("ordinary"),
-          "A non-administrator used the broadcast prefix");
+  require(!alice->consumer.has("ordinary") && !bob->consumer.has("ordinary") &&
+              !eve->consumer.has("ordinary") && !alice->consumer.has("forged-global") &&
+              !bob->consumer.has("forged-global") && !eve->consumer.has("forged-global") &&
+              !alice->consumer.has("forged-map") && !bob->consumer.has("forged-map") &&
+              !eve->consumer.has("forged-map") &&
+              bob->consumer.has("Map broadcasts require administrator permission.") &&
+              bob->consumer.count("Global broadcasts require administrator permission.") == 2 &&
+              bob->consumer.ack == bob->sequence && guests.admin_audit_logs(20).empty(),
+          "Non-administrator broadcasts must be privately rejected without delivery or audit");
+  alice->chat("!all announcement");
+  alice->chat("native-global", 5);
+  drain({alice.get(), bob.get(), eve.get()});
   for (const auto* recipient : {alice.get(), bob.get(), eve.get()}) {
-    const auto& message = recipient->consumer.message("[ADMIN] Alice: announcement");
-    require(!message.chat && message.color == std::array<std::uint8_t, 3>{255, 0, 0},
-            "Administrator !all did not send the original red server-wide notice");
+    for (const auto text : {"[ADMIN] Alice: announcement", "[ADMIN] Alice: native-global"}) {
+      const auto& message = recipient->consumer.message(text);
+      require(!message.chat && message.color == std::array<std::uint8_t, 3>{255, 0, 0},
+              "Administrator broadcasts must send a red notice across maps and chat filters");
+    }
   }
+  require(guests.admin_audit_logs(20).size() == 2,
+          "Both administrator broadcast paths must be audited");
 }
 
 void squads_and_guilds(const std::filesystem::path& path) {
@@ -633,8 +734,9 @@ void settings_filtering_and_restart(const std::filesystem::path& path) {
     alice->chat("muted-whisper", 3, "Bobby");
     bob->chat("disabled-outgoing-whisper", 3, "Alice");
     bob->chat("disabled-outgoing-guild", 2);
+    administrator(path, eve->identity, true);
     eve->chat("unmuted-map", 4);
-    eve->chat("unmuted-global", 5);
+    sessions.broadcast_notice("unmuted-global", {255, 0, 0});
     drain({alice.get(), bob.get(), eve.get()});
     require(alice->consumer.has("muted-local") && alice->consumer.has("muted-squad") &&
                 alice->consumer.has("muted-guild") && eve->consumer.has("muted-local") &&
@@ -779,7 +881,7 @@ void pooled_handoff(const std::filesystem::path& path) {
     pooled.resume(primary->connection_token);
     pooled.consumer.tick = primary->consumer.tick;
     require(pooled.session.tick().frames.empty(), "Secondary physical socket published its own social stream");
-    pooled.chat("handoff-message", 5);
+    pooled.chat("handoff-message");
     primary->poll(false);
     require(primary->consumer.count("handoff-message") == 1,
             "A request arriving on a pooled socket was not delivered by the publisher");
@@ -806,8 +908,8 @@ void replaced_document(const std::filesystem::path& path) {
   auto peer = named(sessions, guests, "Bobby");
   Client current_document(sessions);
   current_document.identify(old_document->identity);
-  old_document->chat("superseded-document-message", 5);
-  current_document.chat("current-document-message", 5);
+  old_document->chat("superseded-document-message");
+  current_document.chat("current-document-message");
   drain({old_document.get(), &current_document, peer.get()});
   require(!peer->consumer.has("superseded-document-message") &&
               peer->consumer.count("current-document-message") == 1 &&
@@ -1140,6 +1242,7 @@ void cross_map_channels(const std::filesystem::path& path) {
   auto alice = named(sessions, guests, "Alice");
   auto bob = named(sessions, guests, "Bobby");
   auto remote = named(sessions, guests, "Remote");
+  administrator(path, alice->identity, true);
   router.remember(remote->session.account(), desert);
   alice->control(client_command::ready, {1});
   bob->control(client_command::ready, {1});
@@ -1162,20 +1265,30 @@ void cross_map_channels(const std::filesystem::path& path) {
   require(own.sender_id == 32770 && own.bubble_position &&
               own.bubble_flower != 0 && own.bubble_flower != own.sender_id,
           "Own chat uses the view identity and independently attaches its bubble to the flower");
+  administrator(path, alice->identity, false);
+  bob->chat("forged-map-across-maps", 4);
   alice->chat("global-across-maps", 5);
+  alice->chat("!all prefix-across-maps");
   alice->chat("whisper-across-maps", 3, "Remote");
-  drain({bob.get(), remote.get()});
-  require(remote->consumer.has("global-across-maps") && remote->consumer.has("whisper-across-maps") &&
-              bob->consumer.has("global-across-maps") && !bob->consumer.has("whisper-across-maps"),
-          "Global/whisper delivery did not preserve cross-map scope");
-  for (const auto text : {"global-across-maps", "whisper-across-maps"}) {
-    const auto& message = remote->consumer.message(text);
-    require(!message.bubble_position && !message.bubble_region && !message.bubble_flower,
-            "Cross-map chat must not attach a bubble to an unrelated local flower handle");
+  drain({alice.get(), bob.get(), remote.get()});
+  for (const auto* client : {alice.get(), bob.get(), remote.get()}) {
+    require(!client->consumer.has("global-across-maps") &&
+                !client->consumer.has("prefix-across-maps") &&
+                !client->consumer.has("forged-map-across-maps"),
+            "A non-administrator broadcast leaked across maps or echoed to the sender");
   }
-  drain({alice.get()});
+  require(alice->consumer.count("Global broadcasts require administrator permission.") == 2 &&
+              alice->consumer.ack == alice->sequence && guests.admin_audit_logs(20).empty() &&
+              bob->consumer.has("Map broadcasts require administrator permission.") &&
+              remote->consumer.has("whisper-across-maps") &&
+              !bob->consumer.has("whisper-across-maps"),
+          "Rejected broadcasts must preserve private feedback, ACKs and subsequent whisper delivery");
+  const auto& whisper = remote->consumer.message("whisper-across-maps");
+  require(!whisper.bubble_position && !whisper.bubble_region && !whisper.bubble_flower,
+          "Cross-map chat must not attach a bubble to an unrelated local flower handle");
   require(alice->consumer.message("whisper-across-maps").bubble_position.has_value(),
           "A cross-map whisper's sender echo must retain its local overhead bubble");
+  administrator(path, alice->identity, true);
 
   // The local range follows authoritative flower positions, independently of
   // sharing one map. Move Bob beyond vision and bring him back without a new
@@ -1540,7 +1653,7 @@ void distant_squad_and_transfer_replay(const std::filesystem::path& path) {
   pooled.identity = primary->identity;
   pooled.resume(primary->connection_token);
   pooled.consumer.tick = primary->consumer.tick;
-  primary->chat("transfer-unconfirmed-chat", 5);
+  primary->chat("transfer-unconfirmed-chat");
   primary->poll(false);
   Consumer already_read = primary->consumer;
   require(already_read.count("transfer-unconfirmed-chat") == 1, "Transfer fixture did not publish its chat");
@@ -2508,6 +2621,7 @@ int main() {
     native_request_boundaries();
     channel_delivery(temporary.path / "channels.sqlite");
     slash_text_and_admin_broadcast(temporary.path / "chat-boundary.sqlite");
+    native_admin_channels(temporary.path / "native-admin-channels.sqlite");
     squads_and_guilds(temporary.path / "groups.sqlite");
     singleton_squads(temporary.path / "singletons.sqlite");
     settings_filtering_and_restart(temporary.path / "settings.sqlite");

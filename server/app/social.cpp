@@ -512,7 +512,13 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
     return;
   }
   const bool broadcast_prefix = message.starts_with("!all ");
-  if ((broadcast_prefix || channel == ChatChannel::global) && guests_.is_admin(state.identity)) {
+  const bool broadcast = broadcast_prefix || channel == ChatChannel::global;
+  if ((broadcast || channel == ChatChannel::map) && !guests_.is_admin(state.identity)) {
+    social_notice(state, broadcast ? "Global broadcasts require administrator permission."
+                                   : "Map broadcasts require administrator permission.");
+    return;
+  }
+  if (broadcast) {
     const auto text = "[ADMIN] " + display_name(state) + ": " +
                       (broadcast_prefix ? message.substr(5) : message);
     const auto recipients = broadcast_notice(text, {255, 0, 0});
@@ -562,8 +568,7 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
     for (const auto& [identity, weak] : by_identity_) {
       (void)identity;
       if (auto recipient = weak.lock(); recipient && !recipient->connections.empty() &&
-          (channel == ChatChannel::global ||
-           (channel == ChatChannel::map && recipient->world == state.world) ||
+          ((channel == ChatChannel::map && recipient->world == state.world) ||
            (channel == ChatChannel::local && nearby(state, *recipient)))) {
         recipients.push_back(std::move(recipient));
       }
@@ -993,6 +998,11 @@ LogicalSession::PendingProjection Sessions::project_social(
   if (!squads_allowed(read_world(social_world(state)))) leave_squad(state.identity);
   match_squad(state);
   LogicalSession::PendingProjection result;
+  append_admin_channels(state, result.records);
+  if (!state.administrator && state.admin_channels_handle) {
+    result.deleted.push_back(state.admin_channels_handle);
+    state.admin_channels_handle = 0;
+  }
   const auto changed = [&](std::uint32_t component, Bytes bytes) {
     auto& previous = state.social_projection[component];
     if (previous != bytes) {
