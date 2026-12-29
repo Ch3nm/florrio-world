@@ -7,6 +7,7 @@
 #include "world/rarity_radius.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <iomanip>

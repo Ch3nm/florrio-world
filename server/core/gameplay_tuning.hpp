@@ -296,8 +296,12 @@ struct GameplayTuning {
            ",\"spawnZoneOverrides\":" + zones + "}";
   }
 
+  [[nodiscard]] static std::optional<GameplayTuning> from_json_object(const JsonValue& object) {
+    return from_json_object(object, GameplayTuning{});
+  }
+
   [[nodiscard]] static std::optional<GameplayTuning> from_json_object(
-      const JsonValue& object, GameplayTuning base = {}) {
+      const JsonValue& object, GameplayTuning base) {
     if (!object.is_object()) return std::nullopt;
     try {
       if (const auto* v = object.find("crownSummonRarity")) {
