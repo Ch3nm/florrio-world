@@ -3,6 +3,183 @@
 (() => {
   'use strict';
 
+  // Shared zero-allocation local-space path bounds tracker for all Canvas 2D UI hooks.
+  // Tracks path vertices as plain local-space scalars (no getTransform() or heap
+  // allocations per vertex) and projects the 4 local corners only after an O(1)
+  // style filter confirms a UI-relevant color.
+  const sharedCanvasPath = (() => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let radius = 0;
+    let canvas = null;
+    let active = false;
+    let reentrantDepth = 0;
+
+    const reset = (c) => {
+      minX = Infinity;
+      minY = Infinity;
+      maxX = -Infinity;
+      maxY = -Infinity;
+      radius = 0;
+      canvas = c;
+      active = true;
+    };
+    const addPt = (x, y) => {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    };
+    const patch = (proto) => {
+      if (!proto) return;
+      const origBeginPath = proto.beginPath;
+      if (typeof origBeginPath === 'function') {
+        proto.beginPath = function () {
+          if (reentrantDepth === 0 && this.canvas?.id === 'canvas') reset(this.canvas);
+          return origBeginPath.call(this);
+        };
+      }
+      const origMoveTo = proto.moveTo;
+      if (typeof origMoveTo === 'function') {
+        proto.moveTo = function (x, y) {
+          if (reentrantDepth === 0 && active && this.canvas === canvas) addPt(x, y);
+          return origMoveTo.call(this, x, y);
+        };
+      }
+      const origLineTo = proto.lineTo;
+      if (typeof origLineTo === 'function') {
+        proto.lineTo = function (x, y) {
+          if (reentrantDepth === 0 && active && this.canvas === canvas) addPt(x, y);
+          return origLineTo.call(this, x, y);
+        };
+      }
+      const origQuad = proto.quadraticCurveTo;
+      if (typeof origQuad === 'function') {
+        proto.quadraticCurveTo = function (cpx, cpy, x, y) {
+          if (reentrantDepth === 0 && active && this.canvas === canvas) {
+            addPt(cpx, cpy);
+            addPt(x, y);
+            if (radius === 0) {
+              const rx = Math.abs(x - cpx);
+              const ry = Math.abs(y - cpy);
+              const r = rx > ry ? rx : ry;
+              if (r > 0 && Number.isFinite(r)) radius = r;
+            }
+          }
+          return origQuad.call(this, cpx, cpy, x, y);
+        };
+      }
+      const origBezier = proto.bezierCurveTo;
+      if (typeof origBezier === 'function') {
+        proto.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
+          if (reentrantDepth === 0 && active && this.canvas === canvas) {
+            addPt(cp1x, cp1y);
+            addPt(cp2x, cp2y);
+            addPt(x, y);
+          }
+          return origBezier.call(this, cp1x, cp1y, cp2x, cp2y, x, y);
+        };
+      }
+      const origArcTo = proto.arcTo;
+      if (typeof origArcTo === 'function') {
+        proto.arcTo = function (x1, y1, x2, y2, r) {
+          if (reentrantDepth === 0 && active && this.canvas === canvas) {
+            addPt(x1, y1);
+            addPt(x2, y2);
+            if (radius === 0 && r > 0 && Number.isFinite(r)) radius = r;
+          }
+          return origArcTo.call(this, x1, y1, x2, y2, r);
+        };
+      }
+      const origRect = proto.rect;
+      if (typeof origRect === 'function') {
+        proto.rect = function (x, y, w, h) {
+          if (reentrantDepth === 0 && this.canvas?.id === 'canvas') {
+            if (!active || canvas !== this.canvas) {
+              canvas = this.canvas;
+              active = true;
+            }
+            addPt(x, y);
+            addPt(x + w, y + h);
+          }
+          return origRect.call(this, x, y, w, h);
+        };
+      }
+      const origRoundRect = proto.roundRect;
+      if (typeof origRoundRect === 'function') {
+        proto.roundRect = function (x, y, w, h, radii) {
+          if (reentrantDepth === 0 && this.canvas?.id === 'canvas') {
+            if (!active || canvas !== this.canvas) {
+              canvas = this.canvas;
+              active = true;
+            }
+            addPt(x, y);
+            addPt(x + w, y + h);
+            const r = radii && typeof radii === 'object' && 'length' in radii
+              ? Number(radii[0])
+              : Number(radii);
+            if (r > 0 && Number.isFinite(r)) radius = r;
+          }
+          return origRoundRect.call(this, x, y, w, h, radii);
+        };
+      }
+    };
+    if (typeof CanvasRenderingContext2D !== 'undefined') {
+      patch(CanvasRenderingContext2D.prototype);
+    }
+    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
+      patch(OffscreenCanvasRenderingContext2D.prototype);
+    }
+
+    const projectUiBox = (ctx, x0, y0, x1, y1, localRadius) => {
+      const m = typeof ctx.getTransform === 'function'
+        ? ctx.getTransform()
+        : { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      if (Math.abs(m.b) > 1e-4 || Math.abs(m.c) > 1e-4 || m.a <= 0 || m.d <= 0) {
+        return null;
+      }
+      const px0 = m.a * x0 + m.e;
+      const px1 = m.a * x1 + m.e;
+      const py0 = m.d * y0 + m.f;
+      const py1 = m.d * y1 + m.f;
+      const left = px0 < px1 ? px0 : px1;
+      const right = px0 > px1 ? px0 : px1;
+      const top = py0 < py1 ? py0 : py1;
+      const bottom = py0 > py1 ? py0 : py1;
+      const width = right - left;
+      const height = bottom - top;
+      if (!(width > 0 && height > 0)) return null;
+      return {
+        left,
+        top,
+        right,
+        bottom,
+        width,
+        height,
+        scaleY: m.d,
+        radius: localRadius * m.d,
+      };
+    };
+
+    return {
+      enterReentrant() { ++reentrantDepth; },
+      leaveReentrant() { if (reentrantDepth > 0) --reentrantDepth; },
+      hasPath(c) {
+        return active && canvas === c && minX < maxX && minY < maxY &&
+          Number.isFinite(minX) && Number.isFinite(maxX);
+      },
+      projectCurrent(ctx) {
+        if (!this.hasPath(ctx.canvas)) return null;
+        return projectUiBox(ctx, minX, minY, maxX, maxY, radius);
+      },
+      projectRect(ctx, x, y, w, h) {
+        return projectUiBox(ctx, x, y, x + w, y + h, 0);
+      },
+    };
+  })();
+
   // The frozen client draws its account and social controls on the canvas. Keep
   // the original renderer, but remove the Apple/Discord targets from its output
   // and input path before the client can expose them to the player.
@@ -64,7 +241,9 @@
       }
     };
     const hideTarget = function (text, x, y) {
-      if (!targetText(text) || this.canvas?.id !== 'canvas') return false;
+      if (this.canvas?.id !== 'canvas') return false;
+      const raw = typeof text === 'string' ? text : String(text ?? '');
+      if (raw.length < 5 || !targetText(raw)) return false;
       const matrix = this.getTransform();
       const metrics = this.measureText(String(text));
       const center = point(matrix,
@@ -161,6 +340,8 @@
   // notices live in the client chat buffer (matching Local/Squad/Guild/Whisper
   // behavior), and sync the preference with /world/accounts/chat-preferences.
   let syncSuperCraftChatEntries = () => {};
+  let getSquadRequestFromChat = () => null;
+  let recordSquadNoticeFallback = () => {};
   function installSuperCraftChatToggle() {
     if (typeof CanvasRenderingContext2D === 'undefined') return;
     const storagePrefix = 'world_chat_super_craft';
@@ -348,6 +529,147 @@
       for (const ptr of hiddenChatEntries.keys()) {
         if (!livePtrs.has(ptr)) hiddenChatEntries.delete(ptr);
       }
+    };
+
+    // Parse native squad invite/join-request/merge-request chat notices (all 7
+    // client languages) so the native Squad Invite popup card can distinguish
+    // "Join Request" and "Squad Merge" from a regular "Squad Invite".
+    const squadJoinReceivedSuffixes = [
+      ' requested to join your squad.',
+      '申请加入你的小队。',
+      '申請加入你的小隊。',
+      'がスクワッドへの参加を申請しています。',
+      ' pediu para entrar no seu time.',
+      ' просит принять в вашу команду.',
+      ' xin vào đội của bạn.',
+    ];
+    const squadMergeReceivedPatterns = [
+      /^(.+) requested to merge squads \((\d+\+\d+)\)\.$/,
+      /^(.+)申请合并小队（(\d+\+\d+)）。$/,
+      /^(.+)申請合併小隊（(\d+\+\d+)）。$/,
+      /^(.+)がスクワッドの統合を申請しています（(\d+\+\d+)）。$/,
+      /^(.+) pediu para mesclar os times \((\d+\+\d+)\)\.$/,
+      /^(.+) предлагает объединить команды \((\d+\+\d+)\)\.$/,
+      /^(.+) xin gộp đội \((\d+\+\d+)\)\.$/,
+    ];
+    const squadInvitedByMatchers = [
+      { prefix: 'Invited by: ', suffix: '' },
+      { prefix: '邀请者：', suffix: '' },
+      { prefix: '來自: ', suffix: ' 的小隊邀請' },
+      { prefix: '招待元: ', suffix: '' },
+      { prefix: 'Convidado por: ', suffix: '' },
+      { prefix: 'От игрока ', suffix: '' },
+      { prefix: 'Bạn được mời bởi: ', suffix: '' },
+    ];
+    const parseSquadNoticeText = (text) => {
+      if (!text) return null;
+      for (let i = 0; i < squadJoinReceivedSuffixes.length; ++i) {
+        const suffix = squadJoinReceivedSuffixes[i];
+        if (text.endsWith(suffix) && text.length > suffix.length) {
+          return { kind: 'join', sender: text.slice(0, text.length - suffix.length), sizes: '' };
+        }
+      }
+      for (let i = 0; i < squadMergeReceivedPatterns.length; ++i) {
+        const m = squadMergeReceivedPatterns[i].exec(text);
+        if (m && m[1]) return { kind: 'merge', sender: m[1], sizes: m[2] || '' };
+      }
+      for (let i = 0; i < squadInvitedByMatchers.length; ++i) {
+        const { prefix, suffix } = squadInvitedByMatchers[i];
+        if (text.startsWith(prefix) && (!suffix || text.endsWith(suffix)) &&
+            text.length > prefix.length + suffix.length) {
+          return {
+            kind: 'invite',
+            sender: text.slice(prefix.length, suffix ? text.length - suffix.length : text.length),
+            sizes: '',
+          };
+        }
+      }
+      return null;
+    };
+    const readSquadNoticeEntryText = (bytes, words, entry, lineCount) => {
+      if (bytes[entry + 19] !== 1 || words[(entry + 44) >>> 2] !== 6) return null;
+      const linesPtr = words[(entry + 12) >>> 2];
+      if (!linesPtr || lineCount === 0 || lineCount > 16 || linesPtr + lineCount * 32 > bytes.length) {
+        return null;
+      }
+      let hasSquadPink = false;
+      let rawText = '';
+      let spacedText = '';
+      for (let lineIdx = 0; lineIdx < lineCount; ++lineIdx) {
+        const line = linesPtr + lineIdx * 32;
+        const spanCount = words[line >>> 2];
+        const spansPtr = words[(line + 8) >>> 2];
+        if (!spansPtr || spanCount === 0 || spanCount > 64 || spansPtr + spanCount * 56 > bytes.length) {
+          continue;
+        }
+        if (lineIdx > 0 && spacedText && !spacedText.endsWith(' ')) spacedText += ' ';
+        for (let spanIdx = 0; spanIdx < spanCount; ++spanIdx) {
+          const span = spansPtr + spanIdx * 56;
+          if (bytes[span + 52] !== 0) continue;
+          const textSpan = span + 4;
+          const r = bytes[textSpan + 32];
+          const g = bytes[textSpan + 33];
+          const b = bytes[textSpan + 34];
+          const chunk = readSsoString(bytes, words, textSpan + 20);
+          if (!chunk) continue;
+          if (r === 255 && g === 148 && b === 201) {
+            hasSquadPink = true;
+          } else if (chunk.trim().length > 0) {
+            return null;
+          }
+          rawText += chunk;
+          spacedText += chunk;
+        }
+      }
+      if (!hasSquadPink) return null;
+      return { rawText: rawText.trim(), spacedText: spacedText.trim() };
+    };
+    let squadScanCount = -1;
+    let squadScanTailPtr = -1;
+    const squadLatestBySender = new Map();
+    let squadLatestOverall = null;
+    const squadFallbackBySender = new Map();
+    let squadFallbackOverall = null;
+    recordSquadNoticeFallback = (text) => {
+      const parsed = parseSquadNoticeText(text);
+      if (!parsed || parsed.kind === 'invite') return;
+      squadFallbackBySender.set(parsed.sender, parsed);
+      squadFallbackOverall = parsed;
+    };
+    getSquadRequestFromChat = (senderName) => {
+      const bytes = runtime.HEAPU8;
+      const words = runtime.HEAPU32;
+      if (bytes && words && bytes.length >= 5818040 + 1632 * 100) {
+        const count = bytes[5818032];
+        if (count > 0 && count <= 100) {
+          const tailEntry = 5818040 + (count - 1) * 1632;
+          const tailPtr = words[(tailEntry + 12) >>> 2];
+          if (count !== squadScanCount || tailPtr !== squadScanTailPtr) {
+            squadScanCount = count;
+            squadScanTailPtr = tailPtr;
+            squadLatestBySender.clear();
+            squadLatestOverall = null;
+            const first = Math.max(0, count - 24);
+            for (let i = count - 1; i >= first; --i) {
+              const entry = 5818040 + i * 1632;
+              const lineCount = words[(entry + 4) >>> 2];
+              const texts = readSquadNoticeEntryText(bytes, words, entry, lineCount);
+              if (!texts) continue;
+              const parsed = parseSquadNoticeText(texts.spacedText) ||
+                parseSquadNoticeText(texts.rawText);
+              if (!parsed) continue;
+              if (!squadLatestOverall) squadLatestOverall = parsed;
+              if (!squadLatestBySender.has(parsed.sender)) {
+                squadLatestBySender.set(parsed.sender, parsed);
+              }
+            }
+          }
+          if (senderName) return squadLatestBySender.get(senderName) || null;
+          return squadLatestOverall;
+        }
+      }
+      if (senderName) return squadFallbackBySender.get(senderName) || null;
+      return squadFallbackOverall;
     };
 
     async function flushPost() {
@@ -604,6 +926,7 @@
       if (alpha <= 0.01) return;
 
       reentrant = true;
+      sharedCanvasPath.enterReentrant();
       try {
         const target = superCraftEnabled ? 1 : 0;
         if (!checkAnimInit) {
@@ -722,6 +1045,7 @@
         ctx.restore();
       } finally {
         reentrant = false;
+        sharedCanvasPath.leaveReentrant();
       }
     };
 
@@ -1700,6 +2024,7 @@
       let anyHovered = false;
 
       reentrant = true;
+      sharedCanvasPath.enterReentrant();
       try {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1782,6 +2107,7 @@
         ctx.restore();
       } finally {
         reentrant = false;
+        sharedCanvasPath.leaveReentrant();
       }
       officerBtnRects = rects;
       return anyHovered;
@@ -1804,6 +2130,7 @@
       let anyHovered = false;
 
       reentrant = true;
+      sharedCanvasPath.enterReentrant();
       try {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1887,6 +2214,7 @@
         ctx.restore();
       } finally {
         reentrant = false;
+        sharedCanvasPath.leaveReentrant();
       }
       return anyHovered;
     };
@@ -1914,6 +2242,7 @@
 
     const drawStyledReplacement = (ctx, text, box, font, fillStyle, strokeStyle, lineWidth, align = 'left') => {
       reentrant = true;
+      sharedCanvasPath.enterReentrant();
       try {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1941,12 +2270,129 @@
         };
       } finally {
         reentrant = false;
+        sharedCanvasPath.leaveReentrant();
       }
+    };
+
+    const squadTitleToLang = new Map([
+      ['Squad Invite', 'en_US'],
+      ['小队邀请', 'zh_CN'],
+      ['小隊邀請', 'zh_TW'],
+      ['スクワッドの招待', 'ja_JP'],
+      ['Convite pro Time', 'pt_BR'],
+      ['Приглашение в Команду', 'ru_RU'],
+      ['Lời mời nhập đội', 'vi_VN'],
+    ]);
+    const squadInvitedByRules = [
+      { lang: 'en_US', prefix: 'Invited by: ', suffix: '' },
+      { lang: 'zh_CN', prefix: '邀请者：', suffix: '' },
+      { lang: 'zh_TW', prefix: '來自: ', suffix: ' 的小隊邀請' },
+      { lang: 'ja_JP', prefix: '招待元: ', suffix: '' },
+      { lang: 'pt_BR', prefix: 'Convidado por: ', suffix: '' },
+      { lang: 'ru_RU', prefix: 'От игрока ', suffix: '' },
+      { lang: 'vi_VN', prefix: 'Bạn được mời bởi: ', suffix: '' },
+    ];
+    const squadJoinBtnToLang = new Map([
+      ['Join', 'en_US'],
+      ['加入', 'zh_CN'],
+      ['参加', 'ja_JP'],
+      ['Entrar', 'pt_BR'],
+      ['Зайти', 'ru_RU'],
+      ['Tham gia', 'vi_VN'],
+    ]);
+    const squadPopupLabels = {
+      join: {
+        en_US: { title: 'Join Request', sub: (s) => `Applicant: ${s}`, btn: 'Accept' },
+        zh_CN: { title: '入队申请', sub: (s) => `申请人：${s}`, btn: '同意' },
+        zh_TW: { title: '入隊申請', sub: (s) => `申請人：${s}`, btn: '同意' },
+        ja_JP: { title: '参加申請', sub: (s) => `申請者: ${s}`, btn: '承認' },
+        pt_BR: { title: 'Pedido de Entrada', sub: (s) => `Solicitante: ${s}`, btn: 'Aceitar' },
+        ru_RU: { title: 'Запрос в Команду', sub: (s) => `Запрос от: ${s}`, btn: 'Принять' },
+        vi_VN: { title: 'Xin vào Đội', sub: (s) => `Người xin: ${s}`, btn: 'Chấp nhận' },
+      },
+      merge: {
+        en_US: { title: 'Squad Merge', sub: (s, sz) => sz ? `Merge with: ${s} (${sz})` : `Merge with: ${s}`, btn: 'Merge' },
+        zh_CN: { title: '合并小队', sub: (s, sz) => sz ? `申请合并：${s}（${sz}）` : `申请合并：${s}`, btn: '合并' },
+        zh_TW: { title: '合併小隊', sub: (s, sz) => sz ? `申請合併：${s}（${sz}）` : `申請合併：${s}`, btn: '合併' },
+        ja_JP: { title: 'スクワッド統合', sub: (s, sz) => sz ? `統合申請: ${s}（${sz}）` : `統合申請: ${s}`, btn: '統合' },
+        pt_BR: { title: 'Mesclar Times', sub: (s, sz) => sz ? `Mesclar com: ${s} (${sz})` : `Mesclar com: ${s}`, btn: 'Mesclar' },
+        ru_RU: { title: 'Слияние Команд', sub: (s, sz) => sz ? `Слияние: ${s} (${sz})` : `Слияние: ${s}`, btn: 'Слить' },
+        vi_VN: { title: 'Gộp Đội', sub: (s, sz) => sz ? `Xin gộp: ${s} (${sz})` : `Xin gộp: ${s}`, btn: 'Gộp' },
+      },
+    };
+    const matchSquadInvitedBy = (text) => {
+      for (let i = 0; i < squadInvitedByRules.length; ++i) {
+        const rule = squadInvitedByRules[i];
+        if (text.startsWith(rule.prefix) && (!rule.suffix || text.endsWith(rule.suffix)) &&
+            text.length > rule.prefix.length + rule.suffix.length) {
+          return {
+            lang: rule.lang,
+            sender: text.slice(rule.prefix.length, rule.suffix ? text.length - rule.suffix.length : text.length),
+          };
+        }
+      }
+      return null;
+    };
+    let activeSquadPopup = null;
+    const resolveSquadPopupText = (trimmed, box, now) => {
+      const titleLang = squadTitleToLang.get(trimmed);
+      if (titleLang) {
+        const latest = getSquadRequestFromChat(null);
+        const ctx = (activeSquadPopup && now - activeSquadPopup.time <= 80 &&
+          (!latest || latest.sender === activeSquadPopup.sender))
+          ? activeSquadPopup
+          : latest;
+        if (ctx && (ctx.kind === 'join' || ctx.kind === 'merge')) {
+          const table = squadPopupLabels[ctx.kind];
+          return (table[titleLang] || table.en_US).title;
+        }
+        return null;
+      }
+      const invitedBy = matchSquadInvitedBy(trimmed);
+      if (invitedBy) {
+        const ctx = getSquadRequestFromChat(invitedBy.sender);
+        if (ctx && (ctx.kind === 'join' || ctx.kind === 'merge')) {
+          activeSquadPopup = {
+            kind: ctx.kind,
+            lang: invitedBy.lang,
+            sender: invitedBy.sender,
+            sizes: ctx.sizes || '',
+            cx: box.cx,
+            cy: box.cy,
+            scaleX: box.scaleX || 1,
+            scaleY: box.scaleY || 1,
+            time: now,
+          };
+          const table = squadPopupLabels[ctx.kind];
+          return (table[invitedBy.lang] || table.en_US).sub(invitedBy.sender, ctx.sizes || '');
+        }
+        activeSquadPopup = null;
+        return null;
+      }
+      if (activeSquadPopup && now - activeSquadPopup.time <= 40 && squadJoinBtnToLang.has(trimmed)) {
+        const sx = activeSquadPopup.scaleX || 1;
+        const sy = activeSquadPopup.scaleY || 1;
+        if (box.cy >= activeSquadPopup.cy + 4 * sy &&
+            box.cy <= activeSquadPopup.cy + 140 * sy &&
+            Math.abs(box.cx - activeSquadPopup.cx) <= 180 * sx) {
+          const table = squadPopupLabels[activeSquadPopup.kind];
+          return (table[activeSquadPopup.lang] || table.en_US).btn;
+        }
+      }
+      return null;
     };
 
     const resolveMainTextReplacement = (ctx, trimmed, x, y, now) => {
       const fontSize = parseFontSize(ctx.font);
       const box = measureBox(ctx, trimmed, x, y, fontSize);
+      const lastCh = trimmed.charCodeAt(trimmed.length - 1);
+      if (lastCh === 46 || lastCh === 12290) {
+        recordSquadNoticeFallback(trimmed);
+      }
+      const squadReplacement = resolveSquadPopupText(trimmed, box, now);
+      if (squadReplacement !== null) {
+        return { text: squadReplacement };
+      }
       const headerMatch = matchMembersHeader(trimmed);
       if (headerMatch) {
         activeGuildLang = headerMatch.lang;
@@ -2003,44 +2449,38 @@
       const origFillText = proto.fillText;
       const origStrokeText = proto.strokeText;
       const origClearRect = proto.clearRect;
-      const origBeginPath = proto.beginPath;
-      const origMoveTo = proto.moveTo;
-      const origLineTo = proto.lineTo;
-      const origQuad = proto.quadraticCurveTo;
-      const origBezier = proto.bezierCurveTo;
-      const origArcTo = proto.arcTo;
-      const origRect = proto.rect;
-      const origRoundRect = proto.roundRect;
       const origFillRect = proto.fillRect;
       const origFill = proto.fill;
       const origStroke = proto.stroke;
       const origClip = proto.clip;
 
-      let pMinX = Infinity, pMinY = Infinity, pMaxX = -Infinity, pMaxY = -Infinity, pRadius = 0, pCanvas = null;
-      const resetPath = (canvas) => {
-        pMinX = Infinity; pMinY = Infinity; pMaxX = -Infinity; pMaxY = -Infinity; pRadius = 0; pCanvas = canvas;
+      const guildStyleCache = new Map();
+      const classifyGuildStyle = (style) => {
+        if (typeof style !== 'string' || style.length === 0) return 0;
+        let tag = guildStyleCache.get(style);
+        if (tag !== undefined) return tag;
+        tag = 0;
+        if (isGuildScrollboxColor(style)) tag |= 1;
+        const kick = classifyKickButtonColor(style);
+        if (kick === 'red') tag |= 2;
+        else if (kick === 'gray') tag |= 4;
+        if (guildStyleCache.size > 512) guildStyleCache.clear();
+        guildStyleCache.set(style, tag);
+        return tag;
       };
-      const addPt = (ctx, x, y) => {
-        const pt = transformPt(getMatrix(ctx), x, y);
-        if (pt.x < pMinX) pMinX = pt.x;
-        if (pt.x > pMaxX) pMaxX = pt.x;
-        if (pt.y < pMinY) pMinY = pt.y;
-        if (pt.y > pMaxY) pMaxY = pt.y;
+
+      const maybeRecordScrollBox = (box) => {
+        if (!box || box.width < 180 || box.height < 100) return;
+        lastScrollBox = {
+          left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+          width: box.width, height: box.height, time: performance.now(),
+        };
       };
-      const maybeRecordScrollBox = (ctx, left, top, right, bottom) => {
-        const w = right - left;
-        const h = bottom - top;
-        if (w < 180 || h < 100) return;
-        const fill = typeof ctx.fillStyle === 'string' ? ctx.fillStyle : '';
-        if (isGuildScrollboxColor(fill)) {
-          lastScrollBox = { left, top, right, bottom, width: w, height: h, time: performance.now() };
-        }
-      };
-      const maybeRecordKickBtn = (ctx, left, top, right, bottom, isStroke) => {
+      const maybeRecordKickBtn = (ctx, box, isStroke, styleTag) => {
+        if (!box || !lastScrollBox) return;
         const now = performance.now();
-        if (!lastScrollBox || now - lastScrollBox.time > 80) return;
-        const w = right - left;
-        const h = bottom - top;
+        if (now - lastScrollBox.time > 80) return;
+        const { left, top, right, bottom, width: w, height: h } = box;
         const cy = (top + bottom) / 2;
         const uScroll = Math.max(0.5, lastScrollBox.width / 360);
         if (w < 20 * uScroll || w > 110 * uScroll || h < 10 * uScroll || h > 30 * uScroll) return;
@@ -2048,16 +2488,9 @@
         // Strictly inside the member scrollbox so the taller gray Leave button below the list is never captured.
         if (cy < lastScrollBox.top || cy > lastScrollBox.bottom) return;
         if (top < lastScrollBox.top - 6 || bottom > lastScrollBox.bottom + 6) return;
-        const color = isStroke
-          ? (typeof ctx.strokeStyle === 'string' ? ctx.strokeStyle : '')
-          : (typeof ctx.fillStyle === 'string' ? ctx.fillStyle : '');
-        const kind = classifyKickButtonColor(color);
-        if (!kind) return;
-        const isRed = kind === 'red';
-        const m = getMatrix(ctx);
-        const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
-        const lw = (Number(ctx.lineWidth) || 0) * scaleY;
-        const rad = pRadius * scaleY;
+        const isRed = (styleTag & 2) !== 0;
+        const lw = (Number(ctx.lineWidth) || 0) * box.scaleY;
+        const rad = box.radius;
         if (isStroke) {
           if (!isRed && lastKickStroke && now - lastKickStroke.time <= 40 && lastKickStroke.isRed) return;
           lastKickStroke = { left, top, width: w, height: h, lineWidth: lw, radius: rad, isRed, time: now };
@@ -2084,87 +2517,14 @@
         }
       };
 
-      if (typeof origBeginPath === 'function') {
-        proto.beginPath = function () {
-          if (!reentrant && this.canvas?.id === 'canvas') resetPath(this.canvas);
-          return origBeginPath.call(this);
-        };
-      }
-      if (typeof origMoveTo === 'function') {
-        proto.moveTo = function (x, y) {
-          if (!reentrant && this.canvas?.id === 'canvas') addPt(this, x, y);
-          return origMoveTo.call(this, x, y);
-        };
-      }
-      if (typeof origLineTo === 'function') {
-        proto.lineTo = function (x, y) {
-          if (!reentrant && this.canvas?.id === 'canvas') addPt(this, x, y);
-          return origLineTo.call(this, x, y);
-        };
-      }
-      if (typeof origQuad === 'function') {
-        proto.quadraticCurveTo = function (cpx, cpy, x, y) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            addPt(this, cpx, cpy);
-            addPt(this, x, y);
-            const r = Math.max(Math.abs(x - cpx), Math.abs(y - cpy));
-            if (Number.isFinite(r) && r > 0 && pRadius === 0) pRadius = r;
-          }
-          return origQuad.call(this, cpx, cpy, x, y);
-        };
-      }
-      if (typeof origBezier === 'function') {
-        proto.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            addPt(this, cp1x, cp1y);
-            addPt(this, cp2x, cp2y);
-            addPt(this, x, y);
-          }
-          return origBezier.call(this, cp1x, cp1y, cp2x, cp2y, x, y);
-        };
-      }
-      if (typeof origArcTo === 'function') {
-        proto.arcTo = function (x1, y1, x2, y2, r) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            addPt(this, x1, y1);
-            addPt(this, x2, y2);
-            if (Number.isFinite(r) && r > 0 && pRadius === 0) pRadius = r;
-          }
-          return origArcTo.call(this, x1, y1, x2, y2, r);
-        };
-      }
-      if (typeof origRect === 'function') {
-        proto.rect = function (x, y, w, h) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            pCanvas = this.canvas;
-            addPt(this, x, y);
-            addPt(this, x + w, y + h);
-          }
-          return origRect.call(this, x, y, w, h);
-        };
-      }
-      if (typeof origRoundRect === 'function') {
-        proto.roundRect = function (x, y, w, h, radii) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            pCanvas = this.canvas;
-            addPt(this, x, y);
-            addPt(this, x + w, y + h);
-            const r = radii && typeof radii === 'object' && 'length' in radii
-              ? Number(radii[0])
-              : Number(radii);
-            if (Number.isFinite(r) && r > 0) pRadius = r;
-          }
-          return origRoundRect.call(this, x, y, w, h, radii);
-        };
-      }
       if (typeof origFillRect === 'function') {
         proto.fillRect = function (x, y, w, h) {
           const res = origFillRect.call(this, x, y, w, h);
           if (!reentrant && this.canvas?.id === 'canvas') {
-            const m = getMatrix(this);
-            const p0 = transformPt(m, x, y);
-            const p1 = transformPt(m, x + w, y + h);
-            maybeRecordScrollBox(this, Math.min(p0.x, p1.x), Math.min(p0.y, p1.y), Math.max(p0.x, p1.x), Math.max(p0.y, p1.y));
+            const tag = classifyGuildStyle(this.fillStyle);
+            if (tag & 1) {
+              maybeRecordScrollBox(sharedCanvasPath.projectRect(this, x, y, w, h));
+            }
           }
           return res;
         };
@@ -2172,11 +2532,20 @@
       if (typeof origFill === 'function') {
         proto.fill = function (...args) {
           const res = origFill.apply(this, args);
-          const usesCurrentPath = args.length === 0 || typeof args[0] === 'string';
-          if (!reentrant && usesCurrentPath && this.canvas?.id === 'canvas' &&
-              pCanvas === this.canvas && Number.isFinite(pMinX) && pMaxX > pMinX && pMaxY > pMinY) {
-            maybeRecordScrollBox(this, pMinX, pMinY, pMaxX, pMaxY);
-            maybeRecordKickBtn(this, pMinX, pMinY, pMaxX, pMaxY, false);
+          if (!reentrant && (args.length === 0 || typeof args[0] === 'string') &&
+              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
+            const tag = classifyGuildStyle(this.fillStyle);
+            if (tag !== 0) {
+              const needScroll = (tag & 1) !== 0;
+              const needKick = (tag & 6) !== 0 && lastScrollBox !== null;
+              if (needScroll || needKick) {
+                const box = sharedCanvasPath.projectCurrent(this);
+                if (box) {
+                  if (needScroll) maybeRecordScrollBox(box);
+                  if (needKick) maybeRecordKickBtn(this, box, false, tag);
+                }
+              }
+            }
           }
           return res;
         };
@@ -2184,9 +2553,13 @@
       if (typeof origStroke === 'function') {
         proto.stroke = function (...args) {
           const res = origStroke.apply(this, args);
-          if (!reentrant && args.length === 0 && this.canvas?.id === 'canvas' &&
-              pCanvas === this.canvas && Number.isFinite(pMinX) && pMaxX > pMinX && pMaxY > pMinY) {
-            maybeRecordKickBtn(this, pMinX, pMinY, pMaxX, pMaxY, true);
+          if (!reentrant && args.length === 0 && lastScrollBox !== null &&
+              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
+            const tag = classifyGuildStyle(this.strokeStyle);
+            if (tag & 6) {
+              const box = sharedCanvasPath.projectCurrent(this);
+              if (box) maybeRecordKickBtn(this, box, true, tag);
+            }
           }
           return res;
         };
@@ -2194,18 +2567,16 @@
       if (typeof origClip === 'function') {
         proto.clip = function (...args) {
           const res = origClip.apply(this, args);
-          const usesCurrentPath = args.length === 0 || typeof args[0] === 'string';
-          if (!reentrant && usesCurrentPath && this.canvas?.id === 'canvas' &&
-              pCanvas === this.canvas && Number.isFinite(pMinX) && pMaxX > pMinX && pMaxY > pMinY &&
-              lastScrollBox) {
+          if (!reentrant && lastScrollBox !== null &&
+              (args.length === 0 || typeof args[0] === 'string') &&
+              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
             const now = performance.now();
             if (now - lastScrollBox.time <= 80) {
-              const cw = pMaxX - pMinX;
-              const ch = pMaxY - pMinY;
-              if (cw >= lastScrollBox.width * 0.8 && ch >= lastScrollBox.height * 0.65 &&
-                  pMinX >= lastScrollBox.left - 8 && pMaxX <= lastScrollBox.right + 8 &&
-                  pMinY >= lastScrollBox.top - 4 && pMaxY <= lastScrollBox.bottom + 4) {
-                lastScrollClip = { left: pMinX, top: pMinY, right: pMaxX, bottom: pMaxY, time: now };
+              const box = sharedCanvasPath.projectCurrent(this);
+              if (box && box.width >= lastScrollBox.width * 0.8 && box.height >= lastScrollBox.height * 0.65 &&
+                  box.left >= lastScrollBox.left - 8 && box.right <= lastScrollBox.right + 8 &&
+                  box.top >= lastScrollBox.top - 4 && box.bottom <= lastScrollBox.bottom + 4) {
+                lastScrollClip = { left: box.left, top: box.top, right: box.right, bottom: box.bottom, time: now };
               }
             }
           }
@@ -2240,6 +2611,9 @@
         const headerMatch = matchMembersHeader(trimmed);
         const suffix = matchLeaderSuffix(trimmed);
         const isLeaveButton = leaveButtonLabels.has(trimmed);
+        const isSquadTitle = squadTitleToLang.has(trimmed);
+        const isSquadInvitedBy = !isSquadTitle && matchSquadInvitedBy(trimmed) !== null;
+        const isSquadJoinBtn = !isSquadTitle && !isSquadInvitedBy && squadJoinBtnToLang.has(trimmed);
 
         if (!isSmallCache && guildState.inGuild) {
           let rowList = offscreenRowNames.get(this.canvas);
@@ -2272,13 +2646,15 @@
         const lower = trimmed.toLowerCase();
         const isShortLabel = isSmallCache && trimmed.length >= 1 && trimmed.length <= 32;
         const isRowName = guildState.inGuild && memberNameMap.has(lower);
-        if (headerMatch || suffix || isLeaveButton || isRowName || isShortLabel) {
+        const isSquadPopupText = (isSquadTitle || isSquadInvitedBy || isSquadJoinBtn) &&
+          this.canvas.width <= 640 && this.canvas.height <= 120;
+        if (headerMatch || suffix || isLeaveButton || isRowName || isShortLabel || isSquadPopupText) {
           let list = offscreenTexts.get(this.canvas);
           if (!list) {
             list = [];
             offscreenTexts.set(this.canvas, list);
           }
-          if (isSmallCache) list.length = 0;
+          if (isSmallCache || isSquadPopupText) list.length = 0;
           list.push({
             kind: headerMatch
               ? 'members-header'
@@ -2286,7 +2662,9 @@
                 ? 'leader-badge'
                 : isLeaveButton
                   ? 'leave-button'
-                  : 'text',
+                  : isSquadPopupText
+                    ? 'squad-popup'
+                    : 'text',
             text: trimmed,
             lower,
             headerMatch,
@@ -2384,6 +2762,16 @@
           if (entry.kind === 'text') {
             if (guildState.inGuild && memberNameMap.has(entry.lower)) {
               recordMainMemberRow(entry.text, box, now);
+            }
+            return origDrawImage.apply(this, args);
+          }
+          if (entry.kind === 'squad-popup') {
+            const replacement = resolveSquadPopupText(entry.text, box, now);
+            if (replacement !== null) {
+              drawStyledReplacement(
+                this, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'center',
+              );
+              return;
             }
             return origDrawImage.apply(this, args);
           }
@@ -2674,10 +3062,74 @@
       ['Таланты', 'ru_RU'],
       ['Thiên Phú', 'vi_VN'],
     ]);
+    // Unambiguous native UI strings rendered on title screen & HUD so client
+    // language is synced before the player opens Talents/Settings.
+    const uiLangHintByText = new Map([
+      ['Ready', 'en_US'],
+      ['Inventory', 'en_US'],
+      ['Guild', 'en_US'],
+      ['Settings', 'en_US'],
+      ['开始', 'zh_CN'],
+      ['背包', 'zh_CN'],
+      ['公会', 'zh_CN'],
+      ['设置', 'zh_CN'],
+      ['開始', 'zh_TW'],
+      ['庫存', 'zh_TW'],
+      ['公會', 'zh_TW'],
+      ['遊ぶ', 'ja_JP'],
+      ['持ち物', 'ja_JP'],
+      ['ギルド', 'ja_JP'],
+      ['Jogar', 'pt_BR'],
+      ['Inventário', 'pt_BR'],
+      ['Clã', 'pt_BR'],
+      ['Configurações', 'pt_BR'],
+      ['Играть', 'ru_RU'],
+      ['Инвентарь', 'ru_RU'],
+      ['Гильдия', 'ru_RU'],
+      ['Настройки', 'ru_RU'],
+      ['Sẵn sàng', 'vi_VN'],
+      ['Túi Đồ', 'vi_VN'],
+      ['Hội', 'vi_VN'],
+      ['Cài Đặt', 'vi_VN'],
+    ]);
+    const guessBrowserLang = () => {
+      const raw = String((typeof navigator !== 'undefined' ? navigator?.language : '') || '').toLowerCase();
+      if (raw.startsWith('zh-tw') || raw.startsWith('zh-hk') || raw.startsWith('zh-hant')) return 'zh_TW';
+      if (raw.startsWith('zh')) return 'zh_CN';
+      if (raw.startsWith('ja')) return 'ja_JP';
+      if (raw.startsWith('pt')) return 'pt_BR';
+      if (raw.startsWith('ru')) return 'ru_RU';
+      if (raw.startsWith('vi')) return 'vi_VN';
+      return 'en_US';
+    };
     const hideOtherByText = new Map(settingsI18n.map((entry) => [entry.hideOther, entry]));
     const equipDropsByText = new Map(settingsI18n.map((entry) => [entry.equipDrops, entry]));
     const i18nByLang = new Map(settingsI18n.map((entry) => [entry.lang, entry]));
-    let activeLang = 'en_US';
+    let activeLang = guessBrowserLang();
+    let lastReportedLang = '';
+    let lastReportedLangToken = '';
+    const syncClientLanguage = (lang) => {
+      if (!lang || typeof fetch !== 'function') return;
+      const token = readToken();
+      if (!token) return;
+      if (lang === lastReportedLang && token === lastReportedLangToken) return;
+      lastReportedLang = lang;
+      lastReportedLangToken = token;
+      void fetch('/world/accounts/preferences', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ language: lang }),
+        cache: 'no-store',
+      }).catch(() => {
+        if (lastReportedLang === lang && lastReportedLangToken === token) {
+          lastReportedLang = '';
+          lastReportedLangToken = '';
+        }
+      });
+    };
 
     const readToken = () => {
       try {
@@ -2695,37 +3147,49 @@
     let prefsSyncedToken = '';
     let prefsSyncing = false;
     let prefsLastFetchAt = 0;
+    let prefsVersion = 0;
 
+    const MAX_TALENT_PRESET_SLOTS = 20;
     const presetsState = {
       activeSlot: -1,
-      slots: [0, 1, 2, 3, 4].map((slot) => ({ slot, saved: false, count: 0, talents: [] })),
+      slots: Array.from({ length: MAX_TALENT_PRESET_SLOTS }, (_, slot) => ({
+        slot,
+        saved: false,
+        count: 0,
+        talents: [],
+      })),
     };
     let presetsSyncedToken = '';
     let presetsSyncing = false;
     let presetsLastFetchAt = 0;
+    let presetsVersion = 0;
 
     const syncPreferences = async (force = false) => {
       const token = readToken();
       if (!token) return;
+      syncClientLanguage(activeLang);
       const now = performance.now();
       if (!force && prefsSyncedToken === token && now - prefsLastFetchAt < 5000) return;
       if (prefsSyncing) return;
       prefsSyncing = true;
       prefsLastFetchAt = now;
+      const capturedVersion = prefsVersion;
       try {
         const resp = await fetch('/world/accounts/preferences', {
           headers: { Authorization: 'Bearer ' + token },
           cache: 'no-store',
         });
-        if (resp.ok) {
+        if (resp.ok && capturedVersion === prefsVersion) {
           const data = await resp.json();
-          if (typeof data?.autoSwitchTalents === 'boolean') {
-            prefsState.autoSwitchTalents = data.autoSwitchTalents;
+          if (capturedVersion === prefsVersion) {
+            if (typeof data?.autoSwitchTalents === 'boolean') {
+              prefsState.autoSwitchTalents = data.autoSwitchTalents;
+            }
+            if (typeof data?.hideLowRarityDrops === 'boolean') {
+              prefsState.hideLowRarityDrops = data.hideLowRarityDrops;
+            }
+            prefsSyncedToken = token;
           }
-          if (typeof data?.hideLowRarityDrops === 'boolean') {
-            prefsState.hideLowRarityDrops = data.hideLowRarityDrops;
-          }
-          prefsSyncedToken = token;
         }
       } catch {
         // Ignore transient network errors; next frame retries.
@@ -2737,11 +3201,16 @@
     const updatePreferences = async (patch) => {
       const token = readToken();
       if (!token) return;
+      const myVersion = ++prefsVersion;
       if (typeof patch.autoSwitchTalents === 'boolean') {
         prefsState.autoSwitchTalents = patch.autoSwitchTalents;
+        autoSwitchProgress = patch.autoSwitchTalents ? 1 : 0;
+        cbAnimInit = true;
       }
       if (typeof patch.hideLowRarityDrops === 'boolean') {
         prefsState.hideLowRarityDrops = patch.hideLowRarityDrops;
+        hideDropsProgress = patch.hideLowRarityDrops ? 1 : 0;
+        cbAnimInit = true;
       }
       try {
         const resp = await fetch('/world/accounts/preferences', {
@@ -2753,15 +3222,17 @@
           body: JSON.stringify(patch),
           cache: 'no-store',
         });
-        if (resp.ok) {
+        if (resp.ok && myVersion === prefsVersion) {
           const data = await resp.json();
-          if (typeof data?.autoSwitchTalents === 'boolean') {
-            prefsState.autoSwitchTalents = data.autoSwitchTalents;
+          if (myVersion === prefsVersion) {
+            if (typeof data?.autoSwitchTalents === 'boolean') {
+              prefsState.autoSwitchTalents = data.autoSwitchTalents;
+            }
+            if (typeof data?.hideLowRarityDrops === 'boolean') {
+              prefsState.hideLowRarityDrops = data.hideLowRarityDrops;
+            }
+            prefsSyncedToken = token;
           }
-          if (typeof data?.hideLowRarityDrops === 'boolean') {
-            prefsState.hideLowRarityDrops = data.hideLowRarityDrops;
-          }
-          prefsSyncedToken = token;
         }
       } catch {
         // Keep optimistic state until next sync.
@@ -2771,8 +3242,12 @@
     const applyPresetsResponse = (data) => {
       if (!data || !Array.isArray(data.slots)) return;
       presetsState.activeSlot = Number.isInteger(data.activeSlot) ? data.activeSlot : -1;
-      presetsState.slots = [0, 1, 2, 3, 4].map((slot) => {
-        const found = data.slots.find((item) => item && item.slot === slot);
+      const bySlot = new Map();
+      for (const item of data.slots) {
+        if (item && Number.isInteger(item.slot)) bySlot.set(item.slot, item);
+      }
+      presetsState.slots = Array.from({ length: MAX_TALENT_PRESET_SLOTS }, (_, slot) => {
+        const found = bySlot.get(slot);
         return found
           ? {
               slot,
@@ -2787,19 +3262,24 @@
     const syncTalentPresets = async (force = false) => {
       const token = readToken();
       if (!token) return;
+      syncClientLanguage(activeLang);
       const now = performance.now();
       if (!force && presetsSyncedToken === token && now - presetsLastFetchAt < 2500) return;
       if (presetsSyncing) return;
       presetsSyncing = true;
       presetsLastFetchAt = now;
+      const capturedVersion = presetsVersion;
       try {
         const resp = await fetch('/world/accounts/talent-presets', {
           headers: { Authorization: 'Bearer ' + token },
           cache: 'no-store',
         });
-        if (resp.ok) {
-          applyPresetsResponse(await resp.json());
-          presetsSyncedToken = token;
+        if (resp.ok && capturedVersion === presetsVersion) {
+          const data = await resp.json();
+          if (capturedVersion === presetsVersion) {
+            applyPresetsResponse(data);
+            presetsSyncedToken = token;
+          }
         }
       } catch {
         // Retry on next open.
@@ -2811,20 +3291,39 @@
     const mutateTalentPreset = async (action, slot) => {
       const token = readToken();
       if (!token) return;
+      const myVersion = ++presetsVersion;
+      const prevActive = presetsState.activeSlot;
+      const prevSlots = presetsState.slots.map((s) => ({ ...s }));
+      if (action === 'save' && slot >= 0 && slot < MAX_TALENT_PRESET_SLOTS) {
+        presetsState.activeSlot = slot;
+        presetsState.slots[slot] = { ...presetsState.slots[slot], saved: true };
+      } else if (action === 'load' && slot >= 0 && slot < MAX_TALENT_PRESET_SLOTS &&
+          presetsState.slots[slot]?.saved) {
+        presetsState.activeSlot = slot;
+      } else if (action === 'delete' && slot >= 0 && slot < MAX_TALENT_PRESET_SLOTS) {
+        presetsState.slots[slot] = { slot, saved: false, count: 0, talents: [] };
+        if (presetsState.activeSlot === slot) presetsState.activeSlot = -1;
+      }
       try {
+        const payload = action === 'save-current' ? { action } : { action, slot };
         const resp = await fetch('/world/accounts/talent-presets', {
           method: 'POST',
           headers: {
             Authorization: 'Bearer ' + token,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ action, slot }),
+          body: JSON.stringify(payload),
           cache: 'no-store',
         });
         const data = await resp.json().catch(() => ({}));
-        if (resp.ok) {
-          applyPresetsResponse(data);
-          presetsSyncedToken = token;
+        if (myVersion === presetsVersion) {
+          if (resp.ok) {
+            applyPresetsResponse(data);
+            presetsSyncedToken = token;
+          } else {
+            presetsState.activeSlot = prevActive;
+            presetsState.slots = prevSlots;
+          }
         }
       } catch {
         // Ignore transient failure.
@@ -2902,7 +3401,16 @@
       const rgb = parseRgb(color);
       if (!rgb) return false;
       const [r, g, b] = rgb;
-      return r >= 150 && r > g * 1.35 && r > b * 1.35 && Math.abs(g - b) <= 45;
+      // Native Talents panel body is pink-red (#dd6565 / #d65a5a, border #b34a4a),
+      // distinct from Factory's brownish/orange/rust map tiles.
+      return r >= 165 && r <= 240 && g >= 60 && g <= 140 && b >= 60 && b <= 140 &&
+        Math.abs(g - b) <= 20 && r - g >= 60;
+    };
+    const isCheckboxColor = (color) => {
+      const rgb = parseRgb(color);
+      if (!rgb) return false;
+      const [r, g, b] = rgb;
+      return r >= 30 && r <= 125 && Math.abs(r - g) <= 10 && Math.abs(g - b) <= 10;
     };
     const measureBox = (ctx, text, x, y, fontSize) => {
       const m = getMatrix(ctx);
@@ -3010,6 +3518,7 @@
       const newBottom = row2Cy + cbOuter / 2 + bottomPad;
 
       reentrant = true;
+      sharedCanvasPath.enterReentrant();
       try {
         const dt = cbAnimInit ? Math.max(0, Math.min(250, now - lastCbAnimAt)) : 0;
         const decay = cbAnimInit ? Math.exp(-0.030649537425959442 * dt) : 0;
@@ -3122,6 +3631,7 @@
         ctx.restore();
       } finally {
         reentrant = false;
+        sharedCanvasPath.leaveReentrant();
       }
     };
 
@@ -3129,19 +3639,30 @@
       const rgb = parseRgb(color);
       if (!rgb) return false;
       const [r, g, b] = rgb;
-      return r >= 105 && r > g * 1.25 && r > b * 1.25 && Math.abs(g - b) <= 55;
+      // Native red X close button (#bb5555 / #cc5555 / #c96363, border #974545).
+      return r >= 130 && r <= 238 && g >= 50 && g <= 135 && b >= 50 && b <= 135 &&
+        Math.abs(g - b) <= 20 && r - g >= 45;
     };
 
-    const isTopRightCloseBtn = (sq, rp) => (
-      Boolean(rp) &&
-      sq.width >= 12 && sq.width <= 44 &&
-      sq.height >= 12 && sq.height <= 44 &&
-      Math.abs(sq.width - sq.height) <= 5 &&
-      sq.right <= rp.right + 6 &&
-      sq.left >= rp.right - Math.max(80, rp.width * 0.22) &&
-      sq.top >= rp.top - 6 &&
-      sq.bottom <= rp.top + Math.max(80, rp.height * 0.22)
-    );
+    const isTopRightCloseBtn = (sq, rp) => {
+      if (!rp) return false;
+      // Must be drawn after the Talents panel background so Factory map geometry
+      // rendered underneath the UI can never hijack the close button anchor.
+      if (sq.time < rp.time - 0.5) return false;
+      const u = Math.max(0.55, rp.width / 580);
+      const minSize = Math.max(12, 13 * u);
+      const maxSize = Math.min(44, Math.max(26, 38 * u));
+      const maxInset = Math.max(44, 48 * u);
+      return (
+        sq.width >= minSize && sq.width <= maxSize &&
+        sq.height >= minSize && sq.height <= maxSize &&
+        Math.abs(sq.width - sq.height) <= 5 &&
+        sq.right <= rp.right + 4 &&
+        rp.right - sq.right <= maxInset &&
+        sq.top >= rp.top - 4 &&
+        sq.top - rp.top <= maxInset
+      );
+    };
 
     const matchesCachedCloseBtn = (cb, rp) => (
       Boolean(cb && rp) &&
@@ -3152,13 +3673,15 @@
 
     const drawTalentPresetButtons = (ctx, panel, closeBtn, now) => {
       if (!panel) return;
-      void syncTalentPresets();
+      const reopened = now - talentsButtonsDrawnFrameAt > 250;
+      void syncTalentPresets(reopened);
 
       const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
       if (alpha <= 0.05) return;
 
       // Match the native red X close button size, border, radius, and horizontal center,
-      // placing buttons 1..5 directly vertically underneath X.
+      // placing buttons 1..5 directly vertically underneath X. Stay anchored to the
+      // panel/X geometry (never clamp back into the viewport when X is off-screen).
       const u = Math.max(0.55, panel.width / 580);
       const validClose = closeBtn && closeBtn.width >= 12 && closeBtn.width <= 44;
       const borderW = validClose && closeBtn.lineWidth > 0
@@ -3171,11 +3694,12 @@
       const rawLeft = validClose
         ? closeBtn.cx - btnSize / 2
         : panel.right - closeInset - btnSize - borderW * 0.5;
-      const maxVisibleLeft = ctx.canvas.width - btnSize - borderW * 0.5 - 2;
-      const btnLeft = Math.max(
-        panel.left + 8,
-        Math.min(rawLeft, maxVisibleLeft),
-      );
+      const btnLeft = Math.max(panel.left + 8, rawLeft);
+      if (btnLeft - borderW * 0.5 >= ctx.canvas.width) {
+        talentButtons = [];
+        talentColumnRect = null;
+        return;
+      }
       const visualGapTop = Math.max(4, Math.round(btnSize * 0.22));
       const visualGapBtn = Math.max(3, Math.round(btnSize * 0.16));
       const stepY = btnSize + borderW + visualGapBtn;
@@ -3187,6 +3711,7 @@
         : Math.max(3, Math.round(btnSize * 0.2));
 
       reentrant = true;
+      sharedCanvasPath.enterReentrant();
       try {
         ctx.save();
         ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -3289,6 +3814,7 @@
         ctx.restore();
       } finally {
         reentrant = false;
+        sharedCanvasPath.leaveReentrant();
       }
     };
 
@@ -3314,100 +3840,101 @@
       }
     };
 
-    const recordFilledBounds = (ctx, left, top, right, bottom, radius) => {
-      const width = right - left;
-      const height = bottom - top;
+    const extStyleCache = new Map();
+    const classifyExtStyle = (style) => {
+      if (typeof style !== 'string' || style.length === 0) return 0;
+      let mask = extStyleCache.get(style);
+      if (mask !== undefined) return mask;
+      mask = 0;
+      if (isGrayColor(style)) mask |= 1;
+      if (isReddishColor(style)) mask |= 2;
+      if (isCloseButtonColor(style)) mask |= 4;
+      if (isCheckboxColor(style)) mask |= 8;
+      if (extStyleCache.size > 512) extStyleCache.clear();
+      extStyleCache.set(style, mask);
+      return mask;
+    };
+
+    const recordFilledBounds = (ctx, box, fillTag) => {
+      const { left, top, right, bottom, width, height, scaleY, radius } = box;
       const now = performance.now();
       const fill = typeof ctx.fillStyle === 'string' ? ctx.fillStyle : '';
       const stroke = typeof ctx.strokeStyle === 'string' ? ctx.strokeStyle : '';
-      const m = getMatrix(ctx);
-      const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
       const lw = (Number(ctx.lineWidth) || 0) * scaleY;
 
-      if (width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
+      if ((fillTag & 12) !== 0 &&
+          width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
         const sq = {
           left, top, right, bottom, width, height,
           cx: (left + right) / 2, cy: (top + bottom) / 2,
-          radius: radius * scaleY, lineWidth: lw,
+          radius, lineWidth: lw,
           fillStyle: fill, strokeStyle: stroke, stroked: false, time: now,
         };
         recentSmallSquares.push(sq);
         if (recentSmallSquares.length > 128) recentSmallSquares.shift();
-        if (isCloseButtonColor(fill)) {
-          if (pendingTalentsSpec && isTopRightCloseBtn(sq, pendingTalentsSpec.panel)) {
-            pendingTalentsSpec.closeBtn = sq;
-            lastTalentsCloseBtn = {
-              ...sq,
-              panelRight: pendingTalentsSpec.panel.right,
-              panelTop: pendingTalentsSpec.panel.top,
-              panelWidth: pendingTalentsSpec.panel.width,
-            };
-          } else if (lastTalentsPanel && now - lastTalentsTitleAt <= 80 && isTopRightCloseBtn(sq, lastTalentsPanel)) {
-            lastTalentsCloseBtn = {
-              ...sq,
-              panelRight: lastTalentsPanel.right,
-              panelTop: lastTalentsPanel.top,
-              panelWidth: lastTalentsPanel.width,
-            };
-          }
+        if ((fillTag & 4) !== 0 && pendingTalentsSpec && isTopRightCloseBtn(sq, pendingTalentsSpec.panel)) {
+          pendingTalentsSpec.closeBtn = sq;
+          lastTalentsCloseBtn = {
+            ...sq,
+            panelRight: pendingTalentsSpec.panel.right,
+            panelTop: pendingTalentsSpec.panel.top,
+            panelWidth: pendingTalentsSpec.panel.width,
+          };
         }
       }
 
-      if (width >= 180 && height >= 160) {
-        const kind = isGrayColor(fill) ? 'gray' : isReddishColor(fill) ? 'red' : null;
-        if (kind) {
-          recentPanels.push({
-            kind, left, top, right, bottom, width, height,
-            radius: radius * scaleY, lineWidth: lw,
-            fillStyle: fill, strokeStyle: stroke, time: now,
-          });
-          if (recentPanels.length > 48) recentPanels.shift();
-        }
+      if ((fillTag & 3) !== 0 && width >= 180 && height >= 160) {
+        const kind = (fillTag & 1) !== 0 ? 'gray' : 'red';
+        recentPanels.push({
+          kind, left, top, right, bottom, width, height,
+          radius, lineWidth: lw,
+          fillStyle: fill, strokeStyle: stroke, time: now,
+        });
+        if (recentPanels.length > 48) recentPanels.shift();
       }
     };
 
-    const recordStrokedBounds = (ctx, left, top, right, bottom, radius) => {
-      const width = right - left;
-      const height = bottom - top;
+    const recordStrokedBounds = (ctx, box, strokeTag) => {
+      const { left, top, right, bottom, width, height, scaleY, radius } = box;
       const now = performance.now();
       const stroke = typeof ctx.strokeStyle === 'string' ? ctx.strokeStyle : '';
-      const m = getMatrix(ctx);
-      const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
       const lw = (Number(ctx.lineWidth) || 0) * scaleY;
 
-      for (let i = recentPanels.length - 1; i >= 0; --i) {
-        const p = recentPanels[i];
-        if (now - p.time > 40) break;
-        if (Math.abs(p.left - left) <= 5 && Math.abs(p.top - top) <= 5 &&
-            Math.abs(p.width - width) <= 5 && Math.abs(p.height - height) <= 5) {
-          p.strokeStyle = stroke;
-          p.lineWidth = lw;
-          break;
+      if ((strokeTag & 3) !== 0 && width >= 180 && height >= 160) {
+        for (let i = recentPanels.length - 1; i >= 0; --i) {
+          const p = recentPanels[i];
+          if (now - p.time > 40) break;
+          if (Math.abs(p.left - left) <= 5 && Math.abs(p.top - top) <= 5 &&
+              Math.abs(p.width - width) <= 5 && Math.abs(p.height - height) <= 5) {
+            p.strokeStyle = stroke;
+            p.lineWidth = lw;
+            break;
+          }
+        }
+        if ((strokeTag & 1) !== 0 && lastSettingsSpec && now - lastSettingsSpec.now <= 35 &&
+            clipDepths.length <= lastSettingsSpec.targetClips) {
+          const sp = lastSettingsSpec.panel;
+          if (!sp || (Math.abs(sp.left - left) <= 12 && Math.abs(sp.right - right) <= 12 &&
+                      Math.abs(sp.bottom - bottom) <= 16)) {
+            const spec = lastSettingsSpec;
+            lastSettingsSpec = null;
+            spec.panel = {
+              ...(spec.panel || { kind: 'gray', fillStyle: '#aaaaaa', radius: 3 }),
+              left,
+              top,
+              right,
+              bottom,
+              width,
+              height,
+              strokeStyle: stroke,
+              lineWidth: lw,
+            };
+            drawExtendedSettingsRows(ctx, spec);
+          }
         }
       }
-      if (lastSettingsSpec && now - lastSettingsSpec.now <= 35 &&
-          clipDepths.length <= lastSettingsSpec.targetClips &&
-          width >= 180 && height >= 160 && isGrayColor(stroke)) {
-        const sp = lastSettingsSpec.panel;
-        if (!sp || (Math.abs(sp.left - left) <= 12 && Math.abs(sp.right - right) <= 12 &&
-                    Math.abs(sp.bottom - bottom) <= 16)) {
-          const spec = lastSettingsSpec;
-          lastSettingsSpec = null;
-          spec.panel = {
-            ...(spec.panel || { kind: 'gray', fillStyle: '#aaaaaa', radius: 3 }),
-            left,
-            top,
-            right,
-            bottom,
-            width,
-            height,
-            strokeStyle: stroke,
-            lineWidth: lw,
-          };
-          drawExtendedSettingsRows(ctx, spec);
-        }
-      }
-      if (width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
+      if ((strokeTag & 12) !== 0 &&
+          width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
         let matchedFill = null;
         for (let i = recentSmallSquares.length - 1; i >= 0; --i) {
           const prev = recentSmallSquares[i];
@@ -3421,7 +3948,7 @@
         const sq = {
           left, top, right, bottom, width, height,
           cx: (left + right) / 2, cy: (top + bottom) / 2,
-          radius: radius > 0 ? radius * scaleY : (matchedFill?.radius || 0),
+          radius: radius > 0 ? radius : (matchedFill?.radius || 0),
           lineWidth: lw,
           fillStyle: matchedFill?.fillStyle || '',
           strokeStyle: stroke,
@@ -3430,7 +3957,7 @@
         };
         recentSmallSquares.push(sq);
         if (recentSmallSquares.length > 128) recentSmallSquares.shift();
-        const reddishClose = isCloseButtonColor(stroke) || isCloseButtonColor(sq.fillStyle);
+        const reddishClose = (strokeTag & 4) !== 0 || isCloseButtonColor(sq.fillStyle);
         if (reddishClose && pendingTalentsSpec && isTopRightCloseBtn(sq, pendingTalentsSpec.panel)) {
           pendingTalentsSpec.closeBtn = sq;
           pendingTalentsSpec.closeBtnReady = true;
@@ -3443,19 +3970,13 @@
           if (clipDepths.length <= pendingTalentsSpec.targetClips) {
             flushUnclippedOverlays(ctx);
           }
-        } else if (reddishClose && lastTalentsPanel && now - lastTalentsTitleAt <= 80 && isTopRightCloseBtn(sq, lastTalentsPanel)) {
-          lastTalentsCloseBtn = {
-            ...sq,
-            panelRight: lastTalentsPanel.right,
-            panelTop: lastTalentsPanel.top,
-            panelWidth: lastTalentsPanel.width,
-          };
         }
       }
     };
 
     const queueExtendedSettings = (ctx, equipBox, entry, fontSize, now) => {
       activeLang = entry.lang;
+      syncClientLanguage(activeLang);
       void syncPreferences();
       const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
       if (alpha <= 0.05) return;
@@ -3514,6 +4035,7 @@
       const talentLang = talentTitleToLang.get(trimmed);
       if (talentLang) {
         activeLang = talentLang;
+        syncClientLanguage(activeLang);
         let redPanel = null;
         for (let i = recentPanels.length - 1; i >= 0; --i) {
           const p = recentPanels[i];
@@ -3565,32 +4087,6 @@
 
     const patchProto = (proto) => {
       if (!proto) return;
-      let pathMinX = Infinity;
-      let pathMinY = Infinity;
-      let pathMaxX = -Infinity;
-      let pathMaxY = -Infinity;
-      let pathRadius = 0;
-      let pathCanvas = null;
-
-      const resetPath = (canvas) => {
-        pathMinX = Infinity;
-        pathMinY = Infinity;
-        pathMaxX = -Infinity;
-        pathMaxY = -Infinity;
-        pathRadius = 0;
-        pathCanvas = canvas;
-      };
-      const addPathPoint = (ctx, x, y) => {
-        const m = getMatrix(ctx);
-        const pt = transformPt(m, x, y);
-        if (pt.x < pathMinX) pathMinX = pt.x;
-        if (pt.x > pathMaxX) pathMaxX = pt.x;
-        if (pt.y < pathMinY) pathMinY = pt.y;
-        if (pt.y > pathMaxY) pathMaxY = pt.y;
-      };
-      const hasValidPath = (canvas) => (
-        pathCanvas === canvas && Number.isFinite(pathMinX) && pathMaxX > pathMinX && pathMaxY > pathMinY
-      );
 
       const origSave = proto.save;
       if (typeof origSave === 'function') {
@@ -3623,89 +4119,16 @@
           return res;
         };
       }
-      const origBeginPath = proto.beginPath;
-      if (typeof origBeginPath === 'function') {
-        proto.beginPath = function () {
-          if (!reentrant && this.canvas?.id === 'canvas') resetPath(this.canvas);
-          return origBeginPath.call(this);
-        };
-      }
-      for (const fn of ['moveTo', 'lineTo']) {
-        const orig = proto[fn];
-        if (typeof orig === 'function') {
-          proto[fn] = function (x, y) {
-            if (!reentrant && this.canvas?.id === 'canvas') addPathPoint(this, x, y);
-            return orig.call(this, x, y);
-          };
-        }
-      }
-      const origQuad = proto.quadraticCurveTo;
-      if (typeof origQuad === 'function') {
-        proto.quadraticCurveTo = function (cpx, cpy, x, y) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            addPathPoint(this, cpx, cpy);
-            addPathPoint(this, x, y);
-          }
-          return origQuad.call(this, cpx, cpy, x, y);
-        };
-      }
-      const origBezier = proto.bezierCurveTo;
-      if (typeof origBezier === 'function') {
-        proto.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            addPathPoint(this, cp1x, cp1y);
-            addPathPoint(this, cp2x, cp2y);
-            addPathPoint(this, x, y);
-          }
-          return origBezier.call(this, cp1x, cp1y, cp2x, cp2y, x, y);
-        };
-      }
-      const origArcTo = proto.arcTo;
-      if (typeof origArcTo === 'function') {
-        proto.arcTo = function (x1, y1, x2, y2, r) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            addPathPoint(this, x1, y1);
-            addPathPoint(this, x2, y2);
-            if (Number.isFinite(r) && r > 0 && pathRadius === 0) pathRadius = r;
-          }
-          return origArcTo.call(this, x1, y1, x2, y2, r);
-        };
-      }
-      const origRect = proto.rect;
-      if (typeof origRect === 'function') {
-        proto.rect = function (x, y, w, h) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            pathCanvas = this.canvas;
-            addPathPoint(this, x, y);
-            addPathPoint(this, x + w, y + h);
-          }
-          return origRect.call(this, x, y, w, h);
-        };
-      }
-      const origRoundRect = proto.roundRect;
-      if (typeof origRoundRect === 'function') {
-        proto.roundRect = function (x, y, w, h, radii) {
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            pathCanvas = this.canvas;
-            addPathPoint(this, x, y);
-            addPathPoint(this, x + w, y + h);
-            const r = radii && typeof radii === 'object' && 'length' in radii
-              ? Number(radii[0])
-              : Number(radii);
-            if (Number.isFinite(r) && r > 0) pathRadius = r;
-          }
-          return origRoundRect.call(this, x, y, w, h, radii);
-        };
-      }
       const origFillRect = proto.fillRect;
       if (typeof origFillRect === 'function') {
         proto.fillRect = function (x, y, w, h) {
           const res = origFillRect.call(this, x, y, w, h);
           if (!reentrant && this.canvas?.id === 'canvas') {
-            const m = getMatrix(this);
-            const p0 = transformPt(m, x, y);
-            const p1 = transformPt(m, x + w, y + h);
-            recordFilledBounds(this, Math.min(p0.x, p1.x), Math.min(p0.y, p1.y), Math.max(p0.x, p1.x), Math.max(p0.y, p1.y), 0);
+            const tag = classifyExtStyle(this.fillStyle);
+            if (tag !== 0) {
+              const box = sharedCanvasPath.projectRect(this, x, y, w, h);
+              if (box) recordFilledBounds(this, box, tag);
+            }
           }
           return res;
         };
@@ -3715,10 +4138,11 @@
         proto.strokeRect = function (x, y, w, h) {
           const res = origStrokeRect.call(this, x, y, w, h);
           if (!reentrant && this.canvas?.id === 'canvas') {
-            const m = getMatrix(this);
-            const p0 = transformPt(m, x, y);
-            const p1 = transformPt(m, x + w, y + h);
-            recordStrokedBounds(this, Math.min(p0.x, p1.x), Math.min(p0.y, p1.y), Math.max(p0.x, p1.x), Math.max(p0.y, p1.y), 0);
+            const tag = classifyExtStyle(this.strokeStyle);
+            if (tag !== 0) {
+              const box = sharedCanvasPath.projectRect(this, x, y, w, h);
+              if (box) recordStrokedBounds(this, box, tag);
+            }
           }
           return res;
         };
@@ -3727,9 +4151,13 @@
       if (typeof origFill === 'function') {
         proto.fill = function (...args) {
           const res = origFill.apply(this, args);
-          const usesCurrentPath = args.length === 0 || typeof args[0] === 'string';
-          if (!reentrant && usesCurrentPath && this.canvas?.id === 'canvas' && hasValidPath(this.canvas)) {
-            recordFilledBounds(this, pathMinX, pathMinY, pathMaxX, pathMaxY, pathRadius);
+          if (!reentrant && (args.length === 0 || typeof args[0] === 'string') &&
+              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
+            const tag = classifyExtStyle(this.fillStyle);
+            if (tag !== 0) {
+              const box = sharedCanvasPath.projectCurrent(this);
+              if (box) recordFilledBounds(this, box, tag);
+            }
           }
           return res;
         };
@@ -3738,9 +4166,13 @@
       if (typeof origStroke === 'function') {
         proto.stroke = function (...args) {
           const res = origStroke.apply(this, args);
-          const usesCurrentPath = args.length === 0;
-          if (!reentrant && usesCurrentPath && this.canvas?.id === 'canvas' && hasValidPath(this.canvas)) {
-            recordStrokedBounds(this, pathMinX, pathMinY, pathMaxX, pathMaxY, pathRadius);
+          if (!reentrant && args.length === 0 && this.canvas?.id === 'canvas' &&
+              sharedCanvasPath.hasPath(this.canvas)) {
+            const tag = classifyExtStyle(this.strokeStyle);
+            if (tag !== 0) {
+              const box = sharedCanvasPath.projectCurrent(this);
+              if (box) recordStrokedBounds(this, box, tag);
+            }
           }
           return res;
         };
@@ -3752,6 +4184,11 @@
           if (reentrant || !this.canvas) return res;
           const trimmed = String(text ?? '').trim();
           if (!trimmed) return res;
+          const langHint = uiLangHintByText.get(trimmed);
+          if (langHint) {
+            if (langHint !== activeLang) activeLang = langHint;
+            syncClientLanguage(langHint);
+          }
           const interesting = hideOtherByText.has(trimmed) || equipDropsByText.has(trimmed) ||
             talentTitleToLang.has(trimmed);
           if (!interesting) return res;
@@ -3954,6 +4391,12 @@
       pointerX = pt.x;
       pointerY = pt.y;
       const touch = event.type === 'touchmove' || event.pointerType === 'touch';
+      if (touch && longPressSlot >= 0) {
+        const currentBtn = hitTalentBtn(pt.x, pt.y, true);
+        if (!currentBtn || currentBtn.slot !== longPressSlot) {
+          clearLongPress();
+        }
+      }
       const inOverlay = inAnyOverlay(pt.x, pt.y, touch);
       const overInteractive = Boolean(hitSettingsRow(pt.x, pt.y) || hitTalentBtn(pt.x, pt.y, touch));
       if (pt.canvas.style) {
@@ -3980,12 +4423,14 @@
       if (dispatchingSynthetic) return;
       const pt = eventPoint(event);
       if (!pt) return;
-      const touch = event.type === 'touchstart' || event.type === 'touchend' || event.pointerType === 'touch';
+      const touch = event.type === 'touchstart' || event.type === 'touchend' ||
+        event.type === 'touchcancel' || event.pointerType === 'touch';
       const row = hitSettingsRow(pt.x, pt.y);
       const btn = !row ? hitTalentBtn(pt.x, pt.y, touch) : null;
       const inOverlay = Boolean(row || btn || inAnyOverlay(pt.x, pt.y, touch));
       const isUp = event.type === 'pointerup' || event.type === 'mouseup' ||
-        event.type === 'touchend' || event.type === 'pointercancel' || event.type === 'click';
+        event.type === 'touchend' || event.type === 'touchcancel' ||
+        event.type === 'pointercancel' || event.type === 'click';
 
       if (!inOverlay) {
         if (pressedInOverlay && isUp) {
@@ -4059,7 +4504,7 @@
             const info = presetsState.slots[btn.slot];
             void mutateTalentPreset(info?.saved ? 'load' : 'save', btn.slot);
           }
-        } else if (event.type === 'pointercancel') {
+        } else if (event.type === 'pointercancel' || event.type === 'touchcancel') {
           clearLongPress();
         }
       }
@@ -4073,9 +4518,115 @@
       for (const type of [
         'pointerdown', 'pointerup', 'pointercancel',
         'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'wheel',
-        'touchstart', 'touchend',
+        'touchstart', 'touchend', 'touchcancel',
       ]) {
         window.addEventListener(type, onPress, { capture: true, passive: false });
+      }
+      let keyOHeld = false;
+      let keyOUsedCombo = false;
+      let keyLHeld = false;
+      let keyKHeld = false;
+      const isTextInputFocused = (event) => {
+        const el = event?.target || document?.activeElement;
+        if (!el) return false;
+        const tag = String(el.tagName || '').toUpperCase();
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+      };
+      // Native florr.io loadout digit mapping: 1..9 -> 0..8, 0 -> 9.
+      // Combined with L -> slots 0..9; combined with K -> slots 10..19.
+      const digitOffset = (event) => {
+        const code = String(event?.code || '');
+        if (code.startsWith('Digit') && code.length === 6) {
+          const n = Number(code[5]);
+          if (n >= 1 && n <= 9) return n - 1;
+          if (n === 0) return 9;
+        }
+        if (code.startsWith('Numpad') && code.length === 7) {
+          const n = Number(code[6]);
+          if (n >= 1 && n <= 9) return n - 1;
+          if (n === 0) return 9;
+        }
+        return -1;
+      };
+      const ensurePrefsLoaded = async () => {
+        const token = readToken();
+        if (!token) return false;
+        if (prefsSyncedToken !== token) {
+          await syncPreferences(true);
+        }
+        return prefsState.autoSwitchTalents;
+      };
+      const resetHeldLoadoutKeys = () => {
+        keyOHeld = false;
+        keyOUsedCombo = false;
+        keyLHeld = false;
+        keyKHeld = false;
+      };
+      window.addEventListener('keydown', (event) => {
+        if (event.ctrlKey || event.metaKey || event.altKey || isTextInputFocused(event)) return;
+        const code = String(event.code || '');
+        if (code === 'KeyO') {
+          if (!event.repeat) {
+            keyOHeld = true;
+            keyOUsedCombo = false;
+          }
+          return;
+        }
+        if (code === 'KeyL') {
+          keyLHeld = true;
+          return;
+        }
+        if (code === 'KeyK') {
+          keyKHeld = true;
+          return;
+        }
+        const offset = digitOffset(event);
+        if (offset >= 0 && !event.repeat) {
+          if (keyOHeld) {
+            keyOUsedCombo = true;
+            const slot = keyKHeld ? 10 + offset : offset;
+            void ensurePrefsLoaded().then((enabled) => {
+              if (enabled) void mutateTalentPreset('save', slot);
+            });
+          } else if (keyLHeld || keyKHeld) {
+            const slot = keyKHeld ? 10 + offset : offset;
+            if (event.shiftKey) {
+              // Native L+Shift+Number / K+Shift+Number explicitly saves the loadout.
+              void ensurePrefsLoaded().then((enabled) => {
+                if (enabled) void mutateTalentPreset('save', slot);
+              });
+            } else {
+              void ensurePrefsLoaded().then((enabled) => {
+                if (!enabled) return;
+                presetsState.activeSlot = presetsState.slots[slot]?.saved ? slot : -1;
+                window.setTimeout(() => { void syncTalentPresets(true); }, 180);
+              });
+            }
+          }
+        }
+      }, { capture: true });
+      window.addEventListener('keyup', (event) => {
+        const code = String(event.code || '');
+        if (code === 'KeyO') {
+          const triggerCurrent = keyOHeld && !keyOUsedCombo;
+          keyOHeld = false;
+          keyOUsedCombo = false;
+          if (triggerCurrent && !isTextInputFocused(event)) {
+            void ensurePrefsLoaded().then((enabled) => {
+              if (enabled) void mutateTalentPreset('save-current', 0);
+            });
+          }
+        } else if (code === 'KeyL') {
+          keyLHeld = false;
+        } else if (code === 'KeyK') {
+          keyKHeld = false;
+        }
+      }, { capture: true });
+      window.addEventListener('blur', resetHeldLoadoutKeys);
+      if (typeof document?.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden) resetHeldLoadoutKeys();
+        });
       }
     }
 
@@ -4227,11 +4778,181 @@
       }
     }
   }
+  // Build 52618cae. Synchronize server-configured shop rarity base prices
+  // (f64[10] at 444272, indices 4..7) and per-petal price multipliers
+  // (f32 at 5716272 + type * 40, initialized once when u8[5721016] becomes 1)
+  // directly into native WASM memory so the original Shop UI displays and
+  // validates custom prices and unpriced petals (e.g. Square, Coin) natively.
+  const syncShopPricing = (() => {
+    const RARITY_BASE_ADDR = 444272;
+    const PETAL_PRICE_BASE_ADDR = 5716272;
+    const PETAL_PRICE_STRIDE = 40;
+    const PETAL_PRICE_INIT_FLAG = 5721016;
+    const PETAL_MAX_TYPE = 118;
+    const WORLD_ACTIVE_ADDR = 5440332;
+    const WORLD_SINGLETON_PTR_ADDR = 5440336 + 1396;
+    const SINGLETON_OFFERS_OFFSET = 20;
+    const SINGLETON_OFFERS_LEN = 30;
+    const REFRESH_INTERVAL_MS = 12000;
+    const FOCUS_MIN_GAP_MS = 1500;
+
+    let originalBasePrices = null;
+    let originalPetalMultipliers = null;
+    let latestData = null;
+    let appliedVersion = '';
+    let appliedBuffer = null;
+    let inFlight = false;
+    let disabled = false;
+    let lastFetchAt = 0;
+    let lastOffersHash = 0;
+    let hasOffersHash = false;
+
+    const snapshotOriginals = (floats, doubles) => {
+      if (!originalBasePrices) {
+        originalBasePrices = [
+          doubles[(RARITY_BASE_ADDR + 4 * 8) >>> 3],
+          doubles[(RARITY_BASE_ADDR + 5 * 8) >>> 3],
+          doubles[(RARITY_BASE_ADDR + 6 * 8) >>> 3],
+          doubles[(RARITY_BASE_ADDR + 7 * 8) >>> 3],
+        ];
+      }
+      if (!originalPetalMultipliers) {
+        originalPetalMultipliers = new Float32Array(PETAL_MAX_TYPE + 1);
+        for (let type = 1; type <= PETAL_MAX_TYPE; ++type) {
+          originalPetalMultipliers[type] =
+            floats[(PETAL_PRICE_BASE_ADDR + type * PETAL_PRICE_STRIDE) >>> 2];
+        }
+      }
+    };
+
+    const applyIfReady = () => {
+      const { HEAPU8: bytes, HEAPF32: floats, HEAPF64: doubles } = runtime;
+      if (!bytes || !floats || !doubles || !latestData) return;
+      if (bytes.length <= PETAL_PRICE_INIT_FLAG || bytes[PETAL_PRICE_INIT_FLAG] === 0) return;
+      if (appliedVersion === latestData.version && appliedBuffer === bytes.buffer) return;
+      snapshotOriginals(floats, doubles);
+      const bases =
+        Array.isArray(latestData.rarityBasePrices) && latestData.rarityBasePrices.length === 4
+          ? latestData.rarityBasePrices
+          : originalBasePrices;
+      for (let i = 0; i < 4; ++i) {
+        const val = Number(bases[i]);
+        if (Number.isFinite(val) && val >= 0) {
+          doubles[(RARITY_BASE_ADDR + (4 + i) * 8) >>> 3] = val;
+        }
+      }
+      const mults =
+        latestData.petalMultipliers && typeof latestData.petalMultipliers === 'object'
+          ? latestData.petalMultipliers
+          : null;
+      for (let type = 1; type <= PETAL_MAX_TYPE; ++type) {
+        const key = String(type);
+        let value = originalPetalMultipliers[type];
+        if (mults && Object.prototype.hasOwnProperty.call(mults, key)) {
+          const parsed = Number(mults[key]);
+          if (Number.isFinite(parsed) && parsed >= 0) value = Math.fround(parsed);
+        }
+        floats[(PETAL_PRICE_BASE_ADDR + type * PETAL_PRICE_STRIDE) >>> 2] = value;
+      }
+      appliedVersion = latestData.version;
+      appliedBuffer = bytes.buffer;
+    };
+
+    const fetchPricing = (force = false, minGap = 0) => {
+      const fetchFn =
+        typeof window !== 'undefined' && typeof window.fetch === 'function'
+          ? window.fetch.bind(window)
+          : typeof fetch === 'function'
+            ? fetch
+            : null;
+      if (disabled || inFlight || !fetchFn) return;
+      const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now();
+      if (minGap > 0 && lastFetchAt > 0 && now - lastFetchAt < minGap) return;
+      if (!force && lastFetchAt > 0 && now - lastFetchAt < REFRESH_INTERVAL_MS) return;
+      if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlight = true;
+      lastFetchAt = now;
+      fetchFn('/world/shop/pricing', { cache: 'no-store' })
+        .then((response) => {
+          if (response.status === 404) {
+            disabled = true;
+            return null;
+          }
+          if (!response.ok) return null;
+          return response.json();
+        })
+        .then((payload) => {
+          if (!payload || typeof payload !== 'object') return;
+          const version = String(payload.version ?? '') + '|' +
+            JSON.stringify(payload.rarityBasePrices ?? []) + '|' +
+            JSON.stringify(payload.petalMultipliers ?? {});
+          latestData = {
+            version,
+            rarityBasePrices: payload.rarityBasePrices,
+            petalMultipliers: payload.petalMultipliers,
+          };
+          applyIfReady();
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    const pollOffersChanged = () => {
+      const { HEAPU8: bytes, HEAPU32: words } = runtime;
+      if (!bytes || !words || bytes.length <= WORLD_SINGLETON_PTR_ADDR + 4) return false;
+      if (!bytes[WORLD_ACTIVE_ADDR]) return false;
+      const singleton = words[WORLD_SINGLETON_PTR_ADDR >>> 2];
+      if (!singleton || singleton + SINGLETON_OFFERS_OFFSET + SINGLETON_OFFERS_LEN > bytes.length) {
+        return false;
+      }
+      let hash = 2166136261;
+      const start = singleton + SINGLETON_OFFERS_OFFSET;
+      for (let i = 0; i < SINGLETON_OFFERS_LEN; ++i) {
+        hash = Math.imul(hash ^ bytes[start + i], 16777619);
+      }
+      if (!hasOffersHash) {
+        hasOffersHash = true;
+        lastOffersHash = hash;
+        return false;
+      }
+      if (hash !== lastOffersHash) {
+        lastOffersHash = hash;
+        return true;
+      }
+      return false;
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') fetchPricing(true, FOCUS_MIN_GAP_MS);
+      });
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', () => fetchPricing(true, FOCUS_MIN_GAP_MS));
+    }
+    fetchPricing(true);
+
+    return function tick() {
+      if (disabled) return;
+      applyIfReady();
+      if (pollOffersChanged()) {
+        fetchPricing(true);
+      } else {
+        fetchPricing(false);
+      }
+    };
+  })();
+
   const preMainLoop = runtime.preMainLoop;
   runtime.preMainLoop = function (...args) {
     // f665/f3618 read this native Skip flag; f1535 clears it on account reset.
     runtime.HEAPU8[4663825] = 1;
     syncPassiveMimics();
+    syncShopPricing();
     syncSuperCraftChatEntries();
     return preMainLoop?.apply(this, args);
   };
