@@ -1028,3 +1028,190 @@ test('mobile fake-landscape touch taps hit rotated overlays, checkboxes animate 
   assert.equal(langPosts.at(-1), 'zh_CN',
     `Expected language sync to switch to zh_CN when documentElement.lang updates, got ${JSON.stringify(langPosts)}`);
 });
+
+test('authoritative WASM locale sync retries non-200 & reconnects, and live Antennae world frames incur zero Canvas hook overhead', async () => {
+  const counts = { getTransform: 0, measureText: 0, fillStyleGet: 0, strokeStyleGet: 0 };
+  const listeners = new Map();
+  const drawnFillRects = [];
+  class BenchCtx {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.font = '700 14px Game';
+      this._fillStyle = '#ffffff';
+      this._strokeStyle = '#000000';
+      this.lineWidth = 2;
+      this.globalAlpha = 1;
+      this._m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+    }
+    get fillStyle() { counts.fillStyleGet++; return this._fillStyle; }
+    set fillStyle(v) { this._fillStyle = v; }
+    get strokeStyle() { counts.strokeStyleGet++; return this._strokeStyle; }
+    set strokeStyle(v) { this._strokeStyle = v; }
+    save() {}
+    restore() {}
+    clip() {}
+    setTransform(a, b, c, d, e, f) { this._m = { a, b, c, d, e, f }; }
+    getTransform() { counts.getTransform++; return { ...this._m }; }
+    beginPath() {}
+    closePath() {}
+    moveTo() {}
+    lineTo() {}
+    quadraticCurveTo() {}
+    bezierCurveTo() {}
+    arcTo() {}
+    rect() {}
+    roundRect() {}
+    arc() {}
+    fill() {}
+    stroke() {}
+    fillRect(x, y, w, h) { drawnFillRects.push({ x, y, w, h, fillStyle: this._fillStyle }); }
+    strokeRect() {}
+    clearRect() {}
+    measureText(text) { counts.measureText++; return { width: String(text).length * 8 }; }
+    fillText() {}
+    strokeText() {}
+    drawImage() {}
+  }
+
+  const nativeMethods = {};
+  const nativeNames = [
+    'beginPath', 'moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'arcTo',
+    'rect', 'arc', 'fill', 'stroke', 'fillRect', 'strokeRect', 'save', 'restore', 'clip',
+  ];
+  for (const name of nativeNames) nativeMethods[name] = BenchCtx.prototype[name];
+
+  const mainCanvas = {
+    id: 'canvas',
+    width: 1280,
+    height: 720,
+    dataset: {},
+    style: { cursor: '' },
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 }),
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent() {},
+  };
+
+  const heap = new ArrayBuffer(6 * 1024 * 1024);
+  const HEAPU8 = new Uint8Array(heap);
+  const HEAPU32 = new Uint32Array(heap);
+  const HEAPF32 = new Float32Array(heap);
+  const HEAPF64 = new Float64Array(heap);
+  // Seed WASM live locale string at 5989556 ("en_US") with init flag 5989568 = 1,
+  // while <html lang="en"> is uninitialized and navigator.language is "zh-CN".
+  const encLang = Buffer.from('en_US');
+  HEAPU8.set(encLang, 5989556);
+  HEAPU8[5989567] = encLang.length;
+  HEAPU8[5989568] = 1;
+  HEAPU8[5440332] = 1; // worldActive = 1, no squad/guild split teammates.
+
+  const token = 'c'.repeat(64);
+  const langPosts = [];
+  let failFirstLangPost = true;
+  const runtime = { HEAPU8, HEAPU32, HEAPF32, HEAPF64 };
+  const window = {
+    devicePixelRatio: 1,
+    location: { href: 'http://localhost:8490/' },
+    localStorage: { getItem: (k) => (k === 'cp6_player_id' ? token : null), setItem: () => {} },
+    Module: runtime,
+    setTimeout,
+    clearTimeout,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async fetch(url, init) {
+      if (url === '/world/accounts/preferences') {
+        if (init?.method === 'POST') {
+          const patch = JSON.parse(init.body);
+          if (typeof patch.language === 'string') {
+            langPosts.push({ lang: patch.language, failed: failFirstLangPost });
+            if (failFirstLangPost) {
+              failFirstLangPost = false;
+              return { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) };
+            }
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({ autoSwitchTalents: false, hideLowRarityDrops: false }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  };
+  const document = {
+    documentElement: { lang: 'en' },
+    getElementById: (id) => (id === 'canvas' ? mainCanvas : null),
+  };
+  vm.runInNewContext(localSource, {
+    window,
+    document,
+    navigator: { language: 'zh-CN' },
+    URL,
+    performance,
+    fetch: window.fetch,
+    CanvasRenderingContext2D: BenchCtx,
+    TextDecoder,
+  });
+
+  // 1. First preMainLoop reads live WASM 5989556 ("en_US") despite <html lang="en"> and zh-CN browser,
+  //    receives HTTP 401, and does NOT stick: reconnecting WebSocket resets cache and immediately retries!
+  runtime.preMainLoop();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(langPosts.length, 1);
+  assert.deepEqual(langPosts[0], { lang: 'en_US', failed: true });
+
+  window.__worldLocal.socket('wss://world-map-0.s.m28n.net/');
+  runtime.preMainLoop();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(langPosts.length, 2);
+  assert.deepEqual(langPosts[1], { lang: 'en_US', failed: false });
+
+  // 2. Live world frame with no panel open & no split teammates must restore ALL 15 heavy
+  //    CanvasRenderingContext2D.prototype methods to exact native functions!
+  for (const name of nativeNames) {
+    assert.strictEqual(BenchCtx.prototype[name], nativeMethods[name],
+      `Expected ${name} to be restored to exact native method during live world rendering`);
+  }
+
+  // 3. Simulate a dense Eternal Antennae frame: 500 mob names/rarities + 20 roundRects + 50 drawImages.
+  //    Must incur ZERO getTransform, ZERO measureText, ZERO fillStyle gets, ZERO strokeStyle gets!
+  counts.getTransform = 0;
+  counts.measureText = 0;
+  counts.fillStyleGet = 0;
+  counts.strokeStyleGet = 0;
+  const ctx = new BenchCtx(mainCanvas);
+  const fakeSprite = { width: 64, height: 64 };
+  const mobNames = ['Bee', 'Hornet', 'Ladybug', 'Centipede', 'Spider', 'Common', 'Ultra', 'Super', '12.3k'];
+  for (let i = 0; i < 500; ++i) {
+    const label = mobNames[i % mobNames.length];
+    ctx.strokeText(label, 100 + i, 200);
+    ctx.fillText(label, 100 + i, 200);
+  }
+  for (let i = 0; i < 20; ++i) ctx.roundRect(10 * i, 10, 60, 24, 4);
+  for (let i = 0; i < 50; ++i) ctx.drawImage(fakeSprite, 10 * i, 50, 32, 32);
+  assert.equal(counts.getTransform, 0, `Expected 0 getTransform calls on Antennae world frame, got ${counts.getTransform}`);
+  assert.equal(counts.measureText, 0, `Expected 0 measureText calls on Antennae world frame, got ${counts.measureText}`);
+  assert.equal(counts.fillStyleGet, 0, `Expected 0 fillStyle gets on Antennae world frame, got ${counts.fillStyleGet}`);
+  assert.equal(counts.strokeStyleGet, 0, `Expected 0 strokeStyle gets on Antennae world frame, got ${counts.strokeStyleGet}`);
+
+  // 4. Clicking the top-left Settings icon wakes panel hooks immediately so Frame 1 renders custom settings!
+  for (const fn of listeners.get('pointerdown') || []) {
+    fn({ type: 'pointerdown', clientX: 30, clientY: 30, button: 0 });
+  }
+  assert.notStrictEqual(BenchCtx.prototype.fillRect, nativeMethods.fillRect,
+    'Clicking UI corner must wake panel hooks immediately before Frame 1');
+  drawnFillRects.length = 0;
+  ctx.save();
+  ctx.fillStyle = '#aaaaaa';
+  ctx.fillRect(100, 100, 320, 300);
+  ctx.fillStyle = '#666666';
+  ctx.fillRect(130, 260, 24, 24);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 15px Game';
+  ctx.fillText('Hide other petals', 170, 240);
+  ctx.fillText('Equip drops', 170, 272);
+  ctx.restore();
+  assert.ok(window.__worldExtendedUi.getSettingsRows().length === 2,
+    'Custom Settings checkboxes must render immediately on Frame 1 after UI wake');
+});

@@ -482,6 +482,7 @@ bool Sessions::set_session_language(const std::string& identity, std::string_vie
     (void)token;
     if (state->identity == identity) {
       state->language = normalized;
+      state->language_authoritative = true;
       matched = true;
     }
   }

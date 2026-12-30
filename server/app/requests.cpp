@@ -88,12 +88,14 @@ std::optional<std::pair<std::uint32_t, std::uint8_t>> find_primary_splitter(
     const wire::Equipment& equipment, std::size_t slots) {
   const auto splitter_type = world::client_petal(world::Petal::splitter);
   const auto limit = std::min<std::size_t>(slots, equipment.size());
+  std::optional<std::pair<std::uint32_t, std::uint8_t>> best;
   for (std::size_t slot = 0; slot < limit; ++slot) {
-    if (equipment[slot].type == splitter_type) {
-      return std::pair{static_cast<std::uint32_t>(slot), equipment[slot].rarity};
+    if (equipment[slot].type == splitter_type &&
+        (!best || equipment[slot].rarity > best->second)) {
+      best = std::pair{static_cast<std::uint32_t>(slot), equipment[slot].rarity};
     }
   }
-  return std::nullopt;
+  return best;
 }
 
 std::size_t split_part_count(std::uint8_t rarity) {
@@ -336,7 +338,8 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
       (void)fields.cstring();
       (void)fields.cstring();
       const auto lang = fields.cstring();
-      if (!lang.empty()) {
+      if (!lang.empty() && !state_->language_authoritative &&
+          !sessions_.has_authoritative_language(state_->identity)) {
         state_->language = Sessions::normalize_client_language(lang);
       }
       break;

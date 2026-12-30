@@ -3,28 +3,88 @@
 (() => {
   'use strict';
 
-  // Shared zero-allocation local-space path bounds tracker for all Canvas 2D UI hooks.
-  // Tracks path vertices as plain local-space scalars (no getTransform() or heap
-  // allocations per vertex) and projects the 4 local corners only after an O(1)
-  // style filter confirms a UI-relevant color.
-  const sharedCanvasPath = (() => {
+  // Shared zero-allocation local-space path bounds tracker + unified single-layer
+  // Canvas 2D hook dispatcher. In live gameplay (worldActive=1) when no modal UI
+  // panel (Settings/Talents/Guild) is open and no split teammate is missing a
+  // minimap dot, heavy shape/path methods (beginPath, moveTo, lineTo, curves,
+  // rect, arc, fill, stroke, fillRect, strokeRect, save, restore, clip) are
+  // restored directly to their native prototype implementations for zero JS
+  // overhead even under Eternal/Unique Antennae (+900% FOV).
+  const canvasHooks = (() => {
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
     let radius = 0;
-    let canvas = null;
-    let active = false;
+    let pathCanvas = null;
+    let pathActive = false;
     let reentrantDepth = 0;
+    let mainCanvas = null;
+    let worldActiveFlag = false;
+    let panelHooksUntil = 0;
+    let panelMode = true;
+    let minimapMode = true;
 
-    const reset = (c) => {
+    const trackedOffscreens = new WeakSet();
+    const callbacks = {
+      guildFillRect: null,
+      extFillRect: null,
+      extStrokeRect: null,
+      guildFill: null,
+      extFill: null,
+      guildStroke: null,
+      extStroke: null,
+      guildClip: null,
+      extSave: null,
+      extRestore: null,
+      extClip: null,
+      minimapArc: null,
+      minimapFill: null,
+      superCraftRoundRect: null,
+      guildStrokeTextMain: null,
+      guildStrokeTextOff: null,
+      guildFillTextMain: null,
+      guildFillTextOff: null,
+      superCraftFillTextMain: null,
+      superCraftFillTextOff: null,
+      extFillTextMain: null,
+      extFillTextOff: null,
+      guildDrawImageMain: null,
+      superCraftDrawImageMain: null,
+      extDrawImageMain: null,
+      clearMain: [],
+      clearOff: [],
+      resetPanelState: [],
+    };
+
+    const isMainCanvas = (ctx) => {
+      const c = ctx.canvas;
+      if (!c) return false;
+      if (c === mainCanvas) return true;
+      if (c.id === 'canvas') {
+        mainCanvas = c;
+        return true;
+      }
+      return false;
+    };
+
+    const resetPath = (c) => {
       minX = Infinity;
       minY = Infinity;
       maxX = -Infinity;
       maxY = -Infinity;
       radius = 0;
-      canvas = c;
-      active = true;
+      pathCanvas = c;
+      pathActive = true;
+    };
+    const clearPathState = () => {
+      minX = Infinity;
+      minY = Infinity;
+      maxX = -Infinity;
+      maxY = -Infinity;
+      radius = 0;
+      pathCanvas = null;
+      pathActive = false;
     };
     const addPt = (x, y) => {
       if (x < minX) minX = x;
@@ -32,106 +92,6 @@
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
     };
-    const patch = (proto) => {
-      if (!proto) return;
-      const origBeginPath = proto.beginPath;
-      if (typeof origBeginPath === 'function') {
-        proto.beginPath = function () {
-          if (reentrantDepth === 0 && this.canvas?.id === 'canvas') reset(this.canvas);
-          return origBeginPath.call(this);
-        };
-      }
-      const origMoveTo = proto.moveTo;
-      if (typeof origMoveTo === 'function') {
-        proto.moveTo = function (x, y) {
-          if (reentrantDepth === 0 && active && this.canvas === canvas) addPt(x, y);
-          return origMoveTo.call(this, x, y);
-        };
-      }
-      const origLineTo = proto.lineTo;
-      if (typeof origLineTo === 'function') {
-        proto.lineTo = function (x, y) {
-          if (reentrantDepth === 0 && active && this.canvas === canvas) addPt(x, y);
-          return origLineTo.call(this, x, y);
-        };
-      }
-      const origQuad = proto.quadraticCurveTo;
-      if (typeof origQuad === 'function') {
-        proto.quadraticCurveTo = function (cpx, cpy, x, y) {
-          if (reentrantDepth === 0 && active && this.canvas === canvas) {
-            addPt(cpx, cpy);
-            addPt(x, y);
-            if (radius === 0) {
-              const rx = Math.abs(x - cpx);
-              const ry = Math.abs(y - cpy);
-              const r = rx > ry ? rx : ry;
-              if (r > 0 && Number.isFinite(r)) radius = r;
-            }
-          }
-          return origQuad.call(this, cpx, cpy, x, y);
-        };
-      }
-      const origBezier = proto.bezierCurveTo;
-      if (typeof origBezier === 'function') {
-        proto.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
-          if (reentrantDepth === 0 && active && this.canvas === canvas) {
-            addPt(cp1x, cp1y);
-            addPt(cp2x, cp2y);
-            addPt(x, y);
-          }
-          return origBezier.call(this, cp1x, cp1y, cp2x, cp2y, x, y);
-        };
-      }
-      const origArcTo = proto.arcTo;
-      if (typeof origArcTo === 'function') {
-        proto.arcTo = function (x1, y1, x2, y2, r) {
-          if (reentrantDepth === 0 && active && this.canvas === canvas) {
-            addPt(x1, y1);
-            addPt(x2, y2);
-            if (radius === 0 && r > 0 && Number.isFinite(r)) radius = r;
-          }
-          return origArcTo.call(this, x1, y1, x2, y2, r);
-        };
-      }
-      const origRect = proto.rect;
-      if (typeof origRect === 'function') {
-        proto.rect = function (x, y, w, h) {
-          if (reentrantDepth === 0 && this.canvas?.id === 'canvas') {
-            if (!active || canvas !== this.canvas) {
-              canvas = this.canvas;
-              active = true;
-            }
-            addPt(x, y);
-            addPt(x + w, y + h);
-          }
-          return origRect.call(this, x, y, w, h);
-        };
-      }
-      const origRoundRect = proto.roundRect;
-      if (typeof origRoundRect === 'function') {
-        proto.roundRect = function (x, y, w, h, radii) {
-          if (reentrantDepth === 0 && this.canvas?.id === 'canvas') {
-            if (!active || canvas !== this.canvas) {
-              canvas = this.canvas;
-              active = true;
-            }
-            addPt(x, y);
-            addPt(x + w, y + h);
-            const r = radii && typeof radii === 'object' && 'length' in radii
-              ? Number(radii[0])
-              : Number(radii);
-            if (r > 0 && Number.isFinite(r)) radius = r;
-          }
-          return origRoundRect.call(this, x, y, w, h, radii);
-        };
-      }
-    };
-    if (typeof CanvasRenderingContext2D !== 'undefined') {
-      patch(CanvasRenderingContext2D.prototype);
-    }
-    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
-      patch(OffscreenCanvasRenderingContext2D.prototype);
-    }
 
     const projectUiBox = (ctx, x0, y0, x1, y1, localRadius) => {
       const m = typeof ctx.getTransform === 'function'
@@ -163,22 +123,498 @@
       };
     };
 
-    return {
+    const hasPath = (c) => (
+      pathActive && pathCanvas === c && minX < maxX && minY < maxY &&
+      Number.isFinite(minX) && Number.isFinite(maxX)
+    );
+
+    const sharedCanvasPath = {
       enterReentrant() { ++reentrantDepth; },
       leaveReentrant() { if (reentrantDepth > 0) --reentrantDepth; },
-      hasPath(c) {
-        return active && canvas === c && minX < maxX && minY < maxY &&
-          Number.isFinite(minX) && Number.isFinite(maxX);
-      },
+      isReentrant() { return reentrantDepth > 0; },
+      hasPath,
       projectCurrent(ctx) {
-        if (!this.hasPath(ctx.canvas)) return null;
+        if (!hasPath(ctx.canvas)) return null;
         return projectUiBox(ctx, minX, minY, maxX, maxY, radius);
       },
       projectRect(ctx, x, y, w, h) {
         return projectUiBox(ctx, x, y, x + w, y + h, 0);
       },
     };
+
+    const callDrawImage = (fn, ctx, argc, img, a1, a2, a3, a4, a5, a6, a7, a8) => {
+      if (argc === 3) return fn.call(ctx, img, a1, a2);
+      if (argc === 5) return fn.call(ctx, img, a1, a2, a3, a4);
+      if (argc === 9) return fn.call(ctx, img, a1, a2, a3, a4, a5, a6, a7, a8);
+      return fn.apply(ctx, Array.prototype.slice.call(arguments, 3));
+    };
+
+    const mainProto = typeof CanvasRenderingContext2D !== 'undefined'
+      ? CanvasRenderingContext2D.prototype
+      : null;
+    const offProto = typeof OffscreenCanvasRenderingContext2D !== 'undefined'
+      ? OffscreenCanvasRenderingContext2D.prototype
+      : null;
+
+    const orig = {};
+    const panelWrappers = {};
+    const installed = {};
+    let arcWrapper = null;
+    let fillPanelOnly = null;
+    let fillMinimapOnly = null;
+    let fillBoth = null;
+
+    const setProtoMethod = (name, fn) => {
+      if (!mainProto || typeof orig[name] !== 'function') return;
+      const prev = installed[name] || orig[name];
+      if (mainProto[name] === prev) {
+        mainProto[name] = fn;
+        installed[name] = fn;
+      }
+    };
+
+    const syncModes = (wantPanel, wantMinimap) => {
+      if (!mainProto) return;
+      if (wantPanel !== panelMode) {
+        panelMode = wantPanel;
+        for (const name of Object.keys(panelWrappers)) {
+          setProtoMethod(name, panelMode ? panelWrappers[name] : orig[name]);
+        }
+        clearPathState();
+        for (let i = 0; i < callbacks.resetPanelState.length; ++i) {
+          callbacks.resetPanelState[i]();
+        }
+      }
+      if (wantMinimap !== minimapMode) {
+        minimapMode = wantMinimap;
+        if (arcWrapper) {
+          setProtoMethod('arc', minimapMode ? arcWrapper : orig.arc);
+        }
+      }
+      if (typeof orig.fill === 'function') {
+        const targetFill = panelMode
+          ? (minimapMode ? fillBoth : fillPanelOnly)
+          : (minimapMode ? fillMinimapOnly : orig.fill);
+        if (installed.fill !== targetFill) {
+          setProtoMethod('fill', targetFill);
+        }
+      }
+    };
+
+    const wakePanelHooks = (now, durationMs = 450) => {
+      const target = (Number.isFinite(now) ? now : performance.now()) + durationMs;
+      if (target > panelHooksUntil) panelHooksUntil = target;
+    };
+
+    const installTextAndClearOnProto = (proto, isMainProto) => {
+      if (!proto) return;
+      const origFillText = proto.fillText;
+      if (typeof origFillText === 'function') {
+        proto.fillText = function (rawText, x, y, maxW) {
+          const argc = arguments.length;
+          if (reentrantDepth > 0 || !this.canvas) {
+            return argc <= 3 ? origFillText.call(this, rawText, x, y) : origFillText.call(this, rawText, x, y, maxW);
+          }
+          if (isMainProto && isMainCanvas(this)) {
+            const guildRes = callbacks.guildFillTextMain
+              ? callbacks.guildFillTextMain(this, rawText, x, y)
+              : null;
+            if (guildRes && guildRes.skip) return;
+            const drawText = guildRes && guildRes.text !== null && guildRes.text !== undefined
+              ? guildRes.text
+              : rawText;
+            const res = argc <= 3
+              ? origFillText.call(this, drawText, x, y)
+              : origFillText.call(this, drawText, x, y, maxW);
+            if (guildRes && guildRes.post) guildRes.post(this);
+            if (callbacks.superCraftFillTextMain) callbacks.superCraftFillTextMain(this, rawText, x, y);
+            if (callbacks.extFillTextMain) callbacks.extFillTextMain(this, rawText, x, y);
+            return res;
+          }
+          const guildOff = callbacks.guildFillTextOff
+            ? callbacks.guildFillTextOff(this, rawText, x, y, true)
+            : null;
+          if (guildOff && guildOff.skip) return;
+          const drawText = guildOff && guildOff.text !== null && guildOff.text !== undefined
+            ? guildOff.text
+            : rawText;
+          const res = argc <= 3
+            ? origFillText.call(this, drawText, x, y)
+            : origFillText.call(this, drawText, x, y, maxW);
+          if (guildOff && guildOff.post) guildOff.post(this);
+          if (callbacks.superCraftFillTextOff) callbacks.superCraftFillTextOff(this, rawText, x, y);
+          if (callbacks.extFillTextOff) callbacks.extFillTextOff(this, rawText, x, y);
+          return res;
+        };
+      }
+
+      const origStrokeText = proto.strokeText;
+      if (typeof origStrokeText === 'function') {
+        proto.strokeText = function (rawText, x, y, maxW) {
+          const argc = arguments.length;
+          if (reentrantDepth > 0 || !this.canvas) {
+            return argc <= 3 ? origStrokeText.call(this, rawText, x, y) : origStrokeText.call(this, rawText, x, y, maxW);
+          }
+          if (isMainProto && isMainCanvas(this)) {
+            const guildRes = callbacks.guildStrokeTextMain
+              ? callbacks.guildStrokeTextMain(this, rawText, x, y)
+              : null;
+            if (guildRes && guildRes.skip) return;
+            const drawText = guildRes && guildRes.text !== null && guildRes.text !== undefined
+              ? guildRes.text
+              : rawText;
+            return argc <= 3
+              ? origStrokeText.call(this, drawText, x, y)
+              : origStrokeText.call(this, drawText, x, y, maxW);
+          }
+          const guildOff = callbacks.guildStrokeTextOff
+            ? callbacks.guildStrokeTextOff(this, rawText, x, y, false)
+            : null;
+          if (guildOff && guildOff.skip) return;
+          const drawText = guildOff && guildOff.text !== null && guildOff.text !== undefined
+            ? guildOff.text
+            : rawText;
+          return argc <= 3
+            ? origStrokeText.call(this, drawText, x, y)
+            : origStrokeText.call(this, drawText, x, y, maxW);
+        };
+      }
+
+      const origClearRect = proto.clearRect;
+      if (typeof origClearRect === 'function') {
+        proto.clearRect = function (x, y, w, h) {
+          const res = origClearRect.call(this, x, y, w, h);
+          if (reentrantDepth > 0 || !this.canvas) return res;
+          if (isMainProto && isMainCanvas(this)) {
+            if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
+              clearPathState();
+              for (let i = 0; i < callbacks.clearMain.length; ++i) {
+                callbacks.clearMain[i]();
+              }
+            }
+          } else {
+            for (let i = 0; i < callbacks.clearOff.length; ++i) {
+              callbacks.clearOff[i](this, x, y, w, h);
+            }
+          }
+          return res;
+        };
+      }
+
+      const origRoundRect = proto.roundRect;
+      if (typeof origRoundRect === 'function') {
+        proto.roundRect = function (x, y, w, h, radii) {
+          if (isMainProto && panelMode && reentrantDepth === 0 && isMainCanvas(this)) {
+            if (!pathActive || pathCanvas !== this.canvas) {
+              pathCanvas = this.canvas;
+              pathActive = true;
+            }
+            addPt(x, y);
+            addPt(x + w, y + h);
+            const r = radii && typeof radii === 'object' && 'length' in radii
+              ? Number(radii[0])
+              : Number(radii);
+            if (r > 0 && Number.isFinite(r)) radius = r;
+          }
+          const res = origRoundRect.call(this, x, y, w, h, radii);
+          if (reentrantDepth === 0 && this.canvas && callbacks.superCraftRoundRect) {
+            callbacks.superCraftRoundRect(this, x, y, w, h, radii, isMainProto && isMainCanvas(this));
+          }
+          return res;
+        };
+      }
+    };
+
+    if (mainProto) {
+      const names = [
+        'beginPath', 'moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'arcTo',
+        'rect', 'arc', 'save', 'restore', 'clip', 'fillRect', 'strokeRect', 'fill',
+        'stroke', 'drawImage',
+      ];
+      for (const name of names) {
+        if (typeof mainProto[name] === 'function') orig[name] = mainProto[name];
+      }
+
+      if (orig.beginPath) {
+        panelWrappers.beginPath = function () {
+          if (reentrantDepth === 0 && isMainCanvas(this)) resetPath(this.canvas);
+          return orig.beginPath.call(this);
+        };
+      }
+      if (orig.moveTo) {
+        panelWrappers.moveTo = function (x, y) {
+          if (reentrantDepth === 0 && pathActive && this.canvas === pathCanvas) addPt(x, y);
+          return orig.moveTo.call(this, x, y);
+        };
+      }
+      if (orig.lineTo) {
+        panelWrappers.lineTo = function (x, y) {
+          if (reentrantDepth === 0 && pathActive && this.canvas === pathCanvas) addPt(x, y);
+          return orig.lineTo.call(this, x, y);
+        };
+      }
+      if (orig.quadraticCurveTo) {
+        panelWrappers.quadraticCurveTo = function (cpx, cpy, x, y) {
+          if (reentrantDepth === 0 && pathActive && this.canvas === pathCanvas) {
+            addPt(cpx, cpy);
+            addPt(x, y);
+            if (radius === 0) {
+              const rx = Math.abs(x - cpx);
+              const ry = Math.abs(y - cpy);
+              const r = rx > ry ? rx : ry;
+              if (r > 0 && Number.isFinite(r)) radius = r;
+            }
+          }
+          return orig.quadraticCurveTo.call(this, cpx, cpy, x, y);
+        };
+      }
+      if (orig.bezierCurveTo) {
+        panelWrappers.bezierCurveTo = function (cp1x, cp1y, cp2x, cp2y, x, y) {
+          if (reentrantDepth === 0 && pathActive && this.canvas === pathCanvas) {
+            addPt(cp1x, cp1y);
+            addPt(cp2x, cp2y);
+            addPt(x, y);
+          }
+          return orig.bezierCurveTo.call(this, cp1x, cp1y, cp2x, cp2y, x, y);
+        };
+      }
+      if (orig.arcTo) {
+        panelWrappers.arcTo = function (x1, y1, x2, y2, r) {
+          if (reentrantDepth === 0 && pathActive && this.canvas === pathCanvas) {
+            addPt(x1, y1);
+            addPt(x2, y2);
+            if (radius === 0 && r > 0 && Number.isFinite(r)) radius = r;
+          }
+          return orig.arcTo.call(this, x1, y1, x2, y2, r);
+        };
+      }
+      if (orig.rect) {
+        panelWrappers.rect = function (x, y, w, h) {
+          if (reentrantDepth === 0 && isMainCanvas(this)) {
+            if (!pathActive || pathCanvas !== this.canvas) {
+              pathCanvas = this.canvas;
+              pathActive = true;
+            }
+            addPt(x, y);
+            addPt(x + w, y + h);
+          }
+          return orig.rect.call(this, x, y, w, h);
+        };
+      }
+      if (orig.save) {
+        panelWrappers.save = function () {
+          if (reentrantDepth === 0 && isMainCanvas(this) && callbacks.extSave) callbacks.extSave();
+          return orig.save.call(this);
+        };
+      }
+      if (orig.restore) {
+        panelWrappers.restore = function () {
+          const res = orig.restore.call(this);
+          if (reentrantDepth === 0 && isMainCanvas(this) && callbacks.extRestore) callbacks.extRestore(this);
+          return res;
+        };
+      }
+      if (orig.clip) {
+        panelWrappers.clip = function (a, b) {
+          const argc = arguments.length;
+          const res = argc === 0 ? orig.clip.call(this) : argc === 1 ? orig.clip.call(this, a) : orig.clip.call(this, a, b);
+          if (reentrantDepth === 0 && isMainCanvas(this)) {
+            if (callbacks.guildClip && (argc === 0 || typeof a === 'string')) callbacks.guildClip(this);
+            if (callbacks.extClip) callbacks.extClip();
+          }
+          return res;
+        };
+      }
+      if (orig.fillRect) {
+        panelWrappers.fillRect = function (x, y, w, h) {
+          const res = orig.fillRect.call(this, x, y, w, h);
+          if (reentrantDepth === 0 && isMainCanvas(this)) {
+            const style = this.fillStyle;
+            if (callbacks.guildFillRect) callbacks.guildFillRect(this, x, y, w, h, style);
+            if (callbacks.extFillRect) callbacks.extFillRect(this, x, y, w, h, style);
+          }
+          return res;
+        };
+      }
+      if (orig.strokeRect) {
+        panelWrappers.strokeRect = function (x, y, w, h) {
+          const res = orig.strokeRect.call(this, x, y, w, h);
+          if (reentrantDepth === 0 && isMainCanvas(this) && callbacks.extStrokeRect) {
+            callbacks.extStrokeRect(this, x, y, w, h, this.strokeStyle);
+          }
+          return res;
+        };
+      }
+      if (orig.stroke) {
+        panelWrappers.stroke = function (a) {
+          const argc = arguments.length;
+          const res = argc === 0 ? orig.stroke.call(this) : orig.stroke.call(this, a);
+          if (reentrantDepth === 0 && argc === 0 && isMainCanvas(this) && hasPath(this.canvas)) {
+            const style = this.strokeStyle;
+            if (callbacks.guildStroke) callbacks.guildStroke(this, style);
+            if (callbacks.extStroke) callbacks.extStroke(this, style);
+          }
+          return res;
+        };
+      }
+      if (orig.arc) {
+        arcWrapper = function (x, y, r, s, e, ccw) {
+          if (reentrantDepth === 0 && isMainCanvas(this) && callbacks.minimapArc) {
+            callbacks.minimapArc(this, x, y, r);
+          }
+          return orig.arc.call(this, x, y, r, s, e, ccw);
+        };
+      }
+      if (orig.fill) {
+        const dispatchPanelFill = (ctx) => {
+          if (!hasPath(ctx.canvas)) return;
+          const style = ctx.fillStyle;
+          if (callbacks.guildFill) callbacks.guildFill(ctx, style);
+          if (callbacks.extFill) callbacks.extFill(ctx, style);
+        };
+        fillPanelOnly = function (a, b) {
+          const argc = arguments.length;
+          const res = argc === 0 ? orig.fill.call(this) : argc === 1 ? orig.fill.call(this, a) : orig.fill.call(this, a, b);
+          if (reentrantDepth === 0 && (argc === 0 || typeof a === 'string') && isMainCanvas(this)) {
+            dispatchPanelFill(this);
+          }
+          return res;
+        };
+        fillMinimapOnly = function (a, b) {
+          const argc = arguments.length;
+          const res = argc === 0 ? orig.fill.call(this) : argc === 1 ? orig.fill.call(this, a) : orig.fill.call(this, a, b);
+          if (reentrantDepth === 0 && argc === 0 && callbacks.minimapFill && isMainCanvas(this)) {
+            callbacks.minimapFill(this);
+          }
+          return res;
+        };
+        fillBoth = function (a, b) {
+          const argc = arguments.length;
+          const res = argc === 0 ? orig.fill.call(this) : argc === 1 ? orig.fill.call(this, a) : orig.fill.call(this, a, b);
+          if (reentrantDepth === 0 && isMainCanvas(this)) {
+            if (argc === 0 || typeof a === 'string') dispatchPanelFill(this);
+            if (argc === 0 && callbacks.minimapFill) callbacks.minimapFill(this);
+          }
+          return res;
+        };
+      }
+
+      // Install panel + minimap wrappers initially so synchronous unit tests
+      // that never invoke preMainLoop work identically out of the box.
+      for (const name of Object.keys(panelWrappers)) {
+        mainProto[name] = panelWrappers[name];
+        installed[name] = panelWrappers[name];
+      }
+      if (arcWrapper) {
+        mainProto.arc = arcWrapper;
+        installed.arc = arcWrapper;
+      }
+      if (fillBoth) {
+        mainProto.fill = fillBoth;
+        installed.fill = fillBoth;
+      }
+
+      installTextAndClearOnProto(mainProto, true);
+      if (offProto) installTextAndClearOnProto(offProto, false);
+
+      if (orig.drawImage) {
+        mainProto.drawImage = function (img, a1, a2, a3, a4, a5, a6, a7, a8) {
+          const argc = arguments.length;
+          if (reentrantDepth > 0 || !img || !trackedOffscreens.has(img) || !isMainCanvas(this)) {
+            return callDrawImage(orig.drawImage, this, argc, img, a1, a2, a3, a4, a5, a6, a7, a8);
+          }
+          const srcW = Number(img.width) || 0;
+          const srcH = Number(img.height) || 0;
+          if (srcW <= 0 || srcH <= 0) {
+            return callDrawImage(orig.drawImage, this, argc, img, a1, a2, a3, a4, a5, a6, a7, a8);
+          }
+          let sx = 0, sy = 0, sw = srcW, sh = srcH, dx, dy, dw, dh;
+          if (argc === 3) {
+            dx = a1; dy = a2; dw = srcW; dh = srcH;
+          } else if (argc === 5) {
+            dx = a1; dy = a2; dw = a3; dh = a4;
+          } else if (argc >= 9) {
+            sx = a1; sy = a2; sw = a3; sh = a4;
+            dx = a5; dy = a6; dw = a7; dh = a8;
+          } else {
+            return callDrawImage(orig.drawImage, this, argc, img, a1, a2, a3, a4, a5, a6, a7, a8);
+          }
+          if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) {
+            return callDrawImage(orig.drawImage, this, argc, img, a1, a2, a3, a4, a5, a6, a7, a8);
+          }
+          const drawOrig = () => callDrawImage(orig.drawImage, this, argc, img, a1, a2, a3, a4, a5, a6, a7, a8);
+          let res;
+          let handledByGuild = false;
+          if (callbacks.guildDrawImageMain) {
+            const g = callbacks.guildDrawImageMain(this, img, sx, sy, sw, sh, dx, dy, dw, dh, drawOrig);
+            if (g && g.handled) {
+              handledByGuild = true;
+              res = g.res;
+            }
+          }
+          if (!handledByGuild) res = drawOrig();
+          if (callbacks.superCraftDrawImageMain) {
+            callbacks.superCraftDrawImageMain(this, img, argc, sx, sy, sw, sh, dx, dy, dw, dh);
+          }
+          if (callbacks.extDrawImageMain) {
+            callbacks.extDrawImageMain(this, img, sx, sy, sw, sh, dx, dy, dw, dh);
+          }
+          return res;
+        };
+      }
+    }
+
+    // Wake panel hooks immediately before the next frame when the user clicks a
+    // UI corner button or presses a panel toggle key, so Frame 1 of opening
+    // Settings / Talents / Guild has full geometry with zero 1-frame delay.
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onUiWakePointer = (event) => {
+        if (!worldActiveFlag || panelMode) return;
+        const c = mainCanvas || document?.getElementById?.('canvas');
+        if (!c) return;
+        const pt = sharedEventToCanvasPoint(c, event);
+        if (!pt) return;
+        // Native UI toggle buttons sit along the left column, top-left bar, or bottom-left bar.
+        if (pt.x <= c.width * 0.45 || pt.y <= c.height * 0.22 || pt.y >= c.height * 0.72) {
+          const now = performance.now();
+          wakePanelHooks(now, 500);
+          syncModes(true, minimapMode);
+        }
+      };
+      const onUiWakeKey = (event) => {
+        if (!worldActiveFlag || panelMode) return;
+        const code = String(event?.code || '');
+        if (code === 'Escape' || code === 'KeyX' || code === 'KeyC' ||
+            code === 'KeyZ' || code === 'KeyT' || code === 'KeyG') {
+          const now = performance.now();
+          wakePanelHooks(now, 500);
+          syncModes(true, minimapMode);
+        }
+      };
+      window.addEventListener('pointerdown', onUiWakePointer, { capture: true, passive: true });
+      window.addEventListener('touchstart', onUiWakePointer, { capture: true, passive: true });
+      window.addEventListener('keydown', onUiWakeKey, { capture: true, passive: true });
+    }
+
+    return {
+      path: sharedCanvasPath,
+      callbacks,
+      orig,
+      isMainCanvas,
+      markOffscreen(c) { if (c) trackedOffscreens.add(c); },
+      isWorldActive() { return worldActiveFlag; },
+      wakePanelHooks,
+      syncFrame(worldActive, now, wantMinimap) {
+        worldActiveFlag = Boolean(worldActive);
+        const wantPanel = !worldActiveFlag || now <= panelHooksUntil;
+        syncModes(wantPanel, Boolean(wantMinimap));
+      },
+      getStats() {
+        return { panelMode, minimapMode, worldActive: worldActiveFlag };
+      },
+    };
   })();
+  const sharedCanvasPath = canvasHooks.path;
 
   // Convert pointer/touch/mouse client coordinates into canvas backing-store pixels,
   // inverting the 90° clockwise CSS rotation applied in mobile portrait fake-landscape mode
@@ -517,6 +953,9 @@
     // 5818032). Toggle entry.lines_size (+4) to 0 while Super Craft is off so
     // f1959/f612/f3969 collapse the row to 0px immediately, and restore it when
     // re-enabled (or right before ring-buffer eviction at slot 0 of 100).
+    let lastSyncedChatCount = -1;
+    let lastSyncedChatTailPtr = -1;
+    let lastSyncedChatEnabled = null;
     syncSuperCraftChatEntries = () => {
       const bytes = runtime.HEAPU8;
       const words = runtime.HEAPU32;
@@ -524,8 +963,20 @@
       const count = bytes[5818032];
       if (count === 0 || count > 100) {
         hiddenChatEntries.clear();
+        lastSyncedChatCount = count;
+        lastSyncedChatTailPtr = -1;
+        lastSyncedChatEnabled = superCraftEnabled;
         return;
       }
+      const tailEntry = 5818040 + (count - 1) * 1632;
+      const tailPtr = words[(tailEntry + 12) >>> 2];
+      if (count === lastSyncedChatCount && tailPtr === lastSyncedChatTailPtr &&
+          superCraftEnabled === lastSyncedChatEnabled) {
+        return;
+      }
+      lastSyncedChatCount = count;
+      lastSyncedChatTailPtr = tailPtr;
+      lastSyncedChatEnabled = superCraftEnabled;
       const livePtrs = new Set();
       for (let i = 0; i < count; ++i) {
         const entry = 5818040 + i * 1632;
@@ -1116,290 +1567,254 @@
       }
     };
 
-    const patchContextPrototype = (proto) => {
-      if (!proto) return;
-      const origFillText = proto.fillText;
-      if (typeof origFillText === 'function') {
-        proto.fillText = function (text, x, y, ...rest) {
-          const result = origFillText.call(this, text, x, y, ...rest);
-          if (reentrant || !this.canvas) return result;
-          const trimmed = String(text ?? '').trim();
-          const role = channelRoles.get(trimmed);
-          if (this.canvas.id === 'canvas') {
-            if (role !== undefined) {
-              const fontSize = parseFontSize(this.font);
-              const box = measureTextBox(this, trimmed, x, y, fontSize);
-              const scale = box.scaleY * (fontSize / 14);
-              onChannelDrawn(this, role, trimmed, box, scale);
-            }
-          } else {
-            const fontSize = parseFontSize(this.font);
-            const box = measureTextBox(this, trimmed, x, y, fontSize);
-            let entries = offscreenLabels.get(this.canvas);
-            if (entries) {
-              if (this.canvas.width <= 256 && this.canvas.height <= 64) {
-                entries.length = 0;
-              } else {
-                for (let i = entries.length - 1; i >= 0; --i) {
-                  const prev = entries[i];
-                  if (prev.cx >= box.left - 2 && prev.cx <= box.right + 2 &&
-                      prev.cy >= box.top - 2 && prev.cy <= box.bottom + 2) {
-                    entries.splice(i, 1);
-                  }
-                }
-              }
-            }
-            if (role !== undefined) {
-              if (!entries) {
-                entries = [];
-                offscreenLabels.set(this.canvas, entries);
-              }
-              let attachedPill = null;
-              const offRects = offscreenRoundRects.get(this.canvas);
-              if (offRects) {
-                const minH = Math.max(10, 14 * box.scaleY * (fontSize / 14));
-                const maxH = Math.max(36, 42 * box.scaleY * (fontSize / 14));
-                for (let i = offRects.length - 1; i >= 0; --i) {
-                  const r = offRects[i];
-                  if (r.height < minH || r.height > maxH) continue;
-                  if (box.cx >= r.left && box.cx <= r.right && box.cy >= r.top && box.cy <= r.bottom) {
-                    attachedPill = r;
-                    break;
-                  }
-                }
-              }
-              entries.push({
-                role,
-                text: trimmed,
-                left: box.left,
-                top: box.top,
-                right: box.right,
-                bottom: box.bottom,
-                cx: box.cx,
-                cy: box.cy,
-                fontSize,
-                scaleX: box.scaleX,
-                scaleY: box.scaleY,
-                pill: attachedPill,
-              });
-              if (entries.length > 64) entries.shift();
-            } else if (entries && entries.length === 0) {
-              offscreenLabels.delete(this.canvas);
-            }
-          }
-          return result;
-        };
-      }
+    let chatBarActiveUntil = 0;
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.keyCode === 13) {
+          chatBarActiveUntil = Math.max(chatBarActiveUntil, performance.now() + 800);
+        }
+      }, { capture: true, passive: true });
+    }
 
-      const origClearRect = proto.clearRect;
-      if (typeof origClearRect === 'function') {
-        proto.clearRect = function (x, y, w, h) {
-          const result = origClearRect.call(this, x, y, w, h);
-          if (reentrant || !this.canvas) return result;
-          if (this.canvas.id === 'canvas') {
-            if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
-              recentRoundRects.length = 0;
-              row.count = 0;
-            }
-          } else {
-            const full = w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9;
-            if (full) {
-              offscreenLabels.delete(this.canvas);
-              offscreenRoundRects.delete(this.canvas);
-            } else {
-              const entries = offscreenLabels.get(this.canvas);
-              if (entries) {
-                const m = getMatrix(this);
-                const p0 = transformPoint(m, x, y);
-                const p1 = transformPoint(m, x + w, y + h);
-                const left = Math.min(p0.x, p1.x);
-                const right = Math.max(p0.x, p1.x);
-                const top = Math.min(p0.y, p1.y);
-                const bottom = Math.max(p0.y, p1.y);
-                for (let i = entries.length - 1; i >= 0; --i) {
-                  const item = entries[i];
-                  if (item.cx >= left && item.cx <= right && item.cy >= top && item.cy <= bottom) {
-                    entries.splice(i, 1);
-                  }
-                }
-                if (entries.length === 0) offscreenLabels.delete(this.canvas);
-              }
-            }
-          }
-          return result;
-        };
-      }
+    const fastTrim = (raw) => {
+      if (typeof raw !== 'string') raw = String(raw ?? '');
+      const len = raw.length;
+      if (len === 0) return '';
+      return (raw.charCodeAt(0) <= 32 || raw.charCodeAt(len - 1) <= 32) ? raw.trim() : raw;
+    };
 
-      const origRoundRect = proto.roundRect;
-      if (typeof origRoundRect === 'function') {
-        proto.roundRect = function (x, y, w, h, radii) {
-          const result = origRoundRect.call(this, x, y, w, h, radii);
-          if (reentrant || !this.canvas) return result;
-          const m = getMatrix(this);
-          const p0 = transformPoint(m, x, y);
-          const p1 = transformPoint(m, x + w, y + h);
-          const left = Math.min(p0.x, p1.x);
-          const right = Math.max(p0.x, p1.x);
-          const top = Math.min(p0.y, p1.y);
-          const bottom = Math.max(p0.y, p1.y);
-          const width = right - left;
-          const height = bottom - top;
-          if (height >= 10 && height <= 120 && width >= 20 && width <= 480) {
-            const rawRadius = Array.isArray(radii) ? Number(radii[0]) : Number(radii);
-            const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
-            const record = {
-              left,
-              top,
-              right,
-              bottom,
-              width,
-              height,
-              radius: Number.isFinite(rawRadius) && rawRadius > 0 ? rawRadius * scaleY : 0,
-              time: performance.now(),
-            };
-            if (this.canvas.id === 'canvas') {
-              recentRoundRects.push(record);
-              if (recentRoundRects.length > 32) recentRoundRects.shift();
-            } else {
-              let list = offscreenRoundRects.get(this.canvas);
-              if (!list) {
-                list = [];
-                offscreenRoundRects.set(this.canvas, list);
-              }
-              list.push(record);
-              if (list.length > 32) list.shift();
+    canvasHooks.callbacks.superCraftFillTextMain = (ctx, text, x, y) => {
+      if (reentrant) return;
+      const trimmed = fastTrim(text);
+      if (!trimmed) return;
+      const role = channelRoles.get(trimmed);
+      if (role === undefined) return;
+      chatBarActiveUntil = Math.max(chatBarActiveUntil, performance.now() + 600);
+      const fontSize = parseFontSize(ctx.font);
+      const box = measureTextBox(ctx, trimmed, x, y, fontSize);
+      const scale = box.scaleY * (fontSize / 14);
+      onChannelDrawn(ctx, role, trimmed, box, scale);
+    };
+
+    canvasHooks.callbacks.superCraftFillTextOff = (ctx, text, x, y) => {
+      if (reentrant) return;
+      const trimmed = fastTrim(text);
+      const role = trimmed ? channelRoles.get(trimmed) : undefined;
+      let entries = offscreenLabels.get(ctx.canvas);
+      if (role === undefined && !entries) return;
+      const fontSize = parseFontSize(ctx.font);
+      const box = measureTextBox(ctx, trimmed, x, y, fontSize);
+      if (entries) {
+        if (ctx.canvas.width <= 256 && ctx.canvas.height <= 64) {
+          entries.length = 0;
+        } else {
+          for (let i = entries.length - 1; i >= 0; --i) {
+            const prev = entries[i];
+            if (prev.cx >= box.left - 2 && prev.cx <= box.right + 2 &&
+                prev.cy >= box.top - 2 && prev.cy <= box.bottom + 2) {
+              entries.splice(i, 1);
             }
           }
-          return result;
-        };
+        }
+      }
+      if (role !== undefined) {
+        if (!entries) {
+          entries = [];
+          offscreenLabels.set(ctx.canvas, entries);
+        }
+        canvasHooks.markOffscreen(ctx.canvas);
+        let attachedPill = null;
+        const offRects = offscreenRoundRects.get(ctx.canvas);
+        if (offRects) {
+          const minH = Math.max(10, 14 * box.scaleY * (fontSize / 14));
+          const maxH = Math.max(36, 42 * box.scaleY * (fontSize / 14));
+          for (let i = offRects.length - 1; i >= 0; --i) {
+            const r = offRects[i];
+            if (r.height < minH || r.height > maxH) continue;
+            if (box.cx >= r.left && box.cx <= r.right && box.cy >= r.top && box.cy <= r.bottom) {
+              attachedPill = r;
+              break;
+            }
+          }
+        }
+        entries.push({
+          role,
+          text: trimmed,
+          left: box.left,
+          top: box.top,
+          right: box.right,
+          bottom: box.bottom,
+          cx: box.cx,
+          cy: box.cy,
+          fontSize,
+          scaleX: box.scaleX,
+          scaleY: box.scaleY,
+          pill: attachedPill,
+        });
+        if (entries.length > 64) entries.shift();
+      } else if (entries && entries.length === 0) {
+        offscreenLabels.delete(ctx.canvas);
       }
     };
 
-    patchContextPrototype(CanvasRenderingContext2D.prototype);
-    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
-      patchContextPrototype(OffscreenCanvasRenderingContext2D.prototype);
-    }
+    canvasHooks.callbacks.clearMain.push(() => {
+      recentRoundRects.length = 0;
+      row.count = 0;
+    });
 
-    const origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
-    if (typeof origDrawImage === 'function') {
-      CanvasRenderingContext2D.prototype.drawImage = function (...args) {
-        const result = origDrawImage.apply(this, args);
-        if (reentrant || this.canvas?.id !== 'canvas') return result;
-        const source = args[0];
-        const entries = source ? offscreenLabels.get(source) : undefined;
-        if (!entries || entries.length === 0) return result;
-        const srcWidth = Number(source.width) || 0;
-        const srcHeight = Number(source.height) || 0;
-        if (srcWidth <= 0 || srcHeight <= 0) return result;
-
-        let sx = 0;
-        let sy = 0;
-        let sw = srcWidth;
-        let sh = srcHeight;
-        let dx;
-        let dy;
-        let dw;
-        let dh;
-        if (args.length === 3) {
-          dx = args[1];
-          dy = args[2];
-          dw = srcWidth;
-          dh = srcHeight;
-        } else if (args.length === 5) {
-          dx = args[1];
-          dy = args[2];
-          dw = args[3];
-          dh = args[4];
-        } else if (args.length >= 9) {
-          sx = args[1];
-          sy = args[2];
-          sw = args[3];
-          sh = args[4];
-          dx = args[5];
-          dy = args[6];
-          dw = args[7];
-          dh = args[8];
-        } else {
-          return result;
-        }
-        if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return result;
-
-        const matchedList = [];
-        for (let i = 0; i < entries.length; ++i) {
-          const entry = entries[i];
-          if (entry.cx < sx - 4 || entry.cx > sx + sw + 4 ||
-              entry.cy < sy - 4 || entry.cy > sy + sh + 4) continue;
-          matchedList.push(entry);
-        }
-        if (matchedList.length === 0) return result;
-        if (matchedList.length === 1 && args.length >= 9) {
-          const entry = matchedList[0];
-          const ew = Math.max(1, entry.right - entry.left);
-          const eh = Math.max(1, entry.bottom - entry.top);
-          if (sw > ew * 4 + 48 || sh > eh * 4 + 48) return result;
-        }
-
-        const m = getMatrix(this);
-        const rx = dw / sw;
-        const ry = dh / sh;
-        const blitP0 = transformPoint(m, dx, dy);
-        const blitP1 = transformPoint(m, dx + dw, dy + dh);
-        const bLeft = Math.min(blitP0.x, blitP1.x);
-        const bRight = Math.max(blitP0.x, blitP1.x);
-        const bTop = Math.min(blitP0.y, blitP1.y);
-        const bBottom = Math.max(blitP0.y, blitP1.y);
-        const blitRect = matchedList.length === 1 ? {
-          left: bLeft,
-          top: bTop,
-          right: bRight,
-          bottom: bBottom,
-          width: bRight - bLeft,
-          height: bBottom - bTop,
-          radius: 0,
-        } : null;
-
-        for (let i = 0; i < matchedList.length; ++i) {
-          const matched = matchedList[i];
-          const textP0 = transformPoint(m, dx + (matched.left - sx) * rx, dy + (matched.top - sy) * ry);
-          const textP1 = transformPoint(m, dx + (matched.right - sx) * rx, dy + (matched.bottom - sy) * ry);
-          const tLeft = Math.min(textP0.x, textP1.x);
-          const tRight = Math.max(textP0.x, textP1.x);
-          const tTop = Math.min(textP0.y, textP1.y);
-          const tBottom = Math.max(textP0.y, textP1.y);
-          const textBox = {
-            left: tLeft,
-            top: tTop,
-            right: tRight,
-            bottom: tBottom,
-            width: tRight - tLeft,
-            height: tBottom - tTop,
-            cx: (tLeft + tRight) / 2,
-            cy: (tTop + tBottom) / 2,
-          };
-          let mappedPill = blitRect;
-          if (matched.pill) {
-            const p0 = transformPoint(m, dx + (matched.pill.left - sx) * rx, dy + (matched.pill.top - sy) * ry);
-            const p1 = transformPoint(m, dx + (matched.pill.right - sx) * rx, dy + (matched.pill.bottom - sy) * ry);
-            const pLeft = Math.min(p0.x, p1.x);
-            const pRight = Math.max(p0.x, p1.x);
-            const pTop = Math.min(p0.y, p1.y);
-            const pBottom = Math.max(p0.y, p1.y);
-            mappedPill = {
-              left: pLeft,
-              top: pTop,
-              right: pRight,
-              bottom: pBottom,
-              width: pRight - pLeft,
-              height: pBottom - pTop,
-              radius: matched.pill.radius * Math.hypot(m.c, m.d) * ry,
-            };
+    canvasHooks.callbacks.clearOff.push((ctx, x, y, w, h) => {
+      const full = w >= ctx.canvas.width * 0.9 && h >= ctx.canvas.height * 0.9;
+      if (full) {
+        offscreenLabels.delete(ctx.canvas);
+        offscreenRoundRects.delete(ctx.canvas);
+      } else {
+        const entries = offscreenLabels.get(ctx.canvas);
+        if (entries) {
+          const m = getMatrix(ctx);
+          const p0x = m.a * x + m.c * y + m.e;
+          const p0y = m.b * x + m.d * y + m.f;
+          const p1x = m.a * (x + w) + m.c * (y + h) + m.e;
+          const p1y = m.b * (x + w) + m.d * (y + h) + m.f;
+          const left = p0x < p1x ? p0x : p1x;
+          const right = p0x > p1x ? p0x : p1x;
+          const top = p0y < p1y ? p0y : p1y;
+          const bottom = p0y > p1y ? p0y : p1y;
+          for (let i = entries.length - 1; i >= 0; --i) {
+            const item = entries[i];
+            if (item.cx >= left && item.cx <= right && item.cy >= top && item.cy <= bottom) {
+              entries.splice(i, 1);
+            }
           }
-          const scale = Math.max(0.01, Math.hypot(m.c, m.d) * ry * matched.scaleY * (matched.fontSize / 14));
-          onChannelDrawn(this, matched.role, matched.text, textBox, scale, mappedPill);
+          if (entries.length === 0) offscreenLabels.delete(ctx.canvas);
         }
-        return result;
-      };
-    }
+      }
+    });
+
+    canvasHooks.callbacks.superCraftRoundRect = (ctx, x, y, w, h, radii, isMain) => {
+      if (reentrant) return;
+      if (isMain) {
+        if (canvasHooks.isWorldActive() && performance.now() > chatBarActiveUntil) return;
+      } else if (ctx.canvas.width > 640 || ctx.canvas.height > 200) {
+        return;
+      }
+      const m = getMatrix(ctx);
+      const p0x = m.a * x + m.c * y + m.e;
+      const p0y = m.b * x + m.d * y + m.f;
+      const p1x = m.a * (x + w) + m.c * (y + h) + m.e;
+      const p1y = m.b * (x + w) + m.d * (y + h) + m.f;
+      const left = p0x < p1x ? p0x : p1x;
+      const right = p0x > p1x ? p0x : p1x;
+      const top = p0y < p1y ? p0y : p1y;
+      const bottom = p0y > p1y ? p0y : p1y;
+      const width = right - left;
+      const height = bottom - top;
+      if (height >= 10 && height <= 120 && width >= 20 && width <= 480) {
+        const rawRadius = radii && typeof radii === 'object' && 'length' in radii ? Number(radii[0]) : Number(radii);
+        const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
+        const record = {
+          left,
+          top,
+          right,
+          bottom,
+          width,
+          height,
+          radius: Number.isFinite(rawRadius) && rawRadius > 0 ? rawRadius * scaleY : 0,
+          time: performance.now(),
+        };
+        if (isMain) {
+          recentRoundRects.push(record);
+          if (recentRoundRects.length > 32) recentRoundRects.shift();
+        } else {
+          let list = offscreenRoundRects.get(ctx.canvas);
+          if (!list) {
+            list = [];
+            offscreenRoundRects.set(ctx.canvas, list);
+          }
+          list.push(record);
+          if (list.length > 32) list.shift();
+        }
+      }
+    };
+
+    canvasHooks.callbacks.superCraftDrawImageMain = (ctx, source, argc, sx, sy, sw, sh, dx, dy, dw, dh) => {
+      if (reentrant) return;
+      const entries = offscreenLabels.get(source);
+      if (!entries || entries.length === 0) return;
+
+      const matchedList = [];
+      for (let i = 0; i < entries.length; ++i) {
+        const entry = entries[i];
+        if (entry.cx < sx - 4 || entry.cx > sx + sw + 4 ||
+            entry.cy < sy - 4 || entry.cy > sy + sh + 4) continue;
+        matchedList.push(entry);
+      }
+      if (matchedList.length === 0) return;
+      if (matchedList.length === 1 && argc >= 9) {
+        const entry = matchedList[0];
+        const ew = Math.max(1, entry.right - entry.left);
+        const eh = Math.max(1, entry.bottom - entry.top);
+        if (sw > ew * 4 + 48 || sh > eh * 4 + 48) return;
+      }
+
+      const m = getMatrix(ctx);
+      const rx = dw / sw;
+      const ry = dh / sh;
+      const blitP0 = transformPoint(m, dx, dy);
+      const blitP1 = transformPoint(m, dx + dw, dy + dh);
+      const bLeft = Math.min(blitP0.x, blitP1.x);
+      const bRight = Math.max(blitP0.x, blitP1.x);
+      const bTop = Math.min(blitP0.y, blitP1.y);
+      const bBottom = Math.max(blitP0.y, blitP1.y);
+      const blitRect = matchedList.length === 1 ? {
+        left: bLeft,
+        top: bTop,
+        right: bRight,
+        bottom: bBottom,
+        width: bRight - bLeft,
+        height: bBottom - bTop,
+        radius: 0,
+      } : null;
+
+      for (let i = 0; i < matchedList.length; ++i) {
+        const matched = matchedList[i];
+        const textP0 = transformPoint(m, dx + (matched.left - sx) * rx, dy + (matched.top - sy) * ry);
+        const textP1 = transformPoint(m, dx + (matched.right - sx) * rx, dy + (matched.bottom - sy) * ry);
+        const tLeft = Math.min(textP0.x, textP1.x);
+        const tRight = Math.max(textP0.x, textP1.x);
+        const tTop = Math.min(textP0.y, textP1.y);
+        const tBottom = Math.max(textP0.y, textP1.y);
+        const textBox = {
+          left: tLeft,
+          top: tTop,
+          right: tRight,
+          bottom: tBottom,
+          width: tRight - tLeft,
+          height: tBottom - tTop,
+          cx: (tLeft + tRight) / 2,
+          cy: (tTop + tBottom) / 2,
+        };
+        let mappedPill = blitRect;
+        if (matched.pill) {
+          const p0 = transformPoint(m, dx + (matched.pill.left - sx) * rx, dy + (matched.pill.top - sy) * ry);
+          const p1 = transformPoint(m, dx + (matched.pill.right - sx) * rx, dy + (matched.pill.bottom - sy) * ry);
+          const pLeft = Math.min(p0.x, p1.x);
+          const pRight = Math.max(p0.x, p1.x);
+          const pTop = Math.min(p0.y, p1.y);
+          const pBottom = Math.max(p0.y, p1.y);
+          mappedPill = {
+            left: pLeft,
+            top: pTop,
+            right: pRight,
+            bottom: pBottom,
+            width: pRight - pLeft,
+            height: pBottom - pTop,
+            radius: matched.pill.radius * Math.hypot(m.c, m.d) * ry,
+          };
+        }
+        const scale = Math.max(0.01, Math.hypot(m.c, m.d) * ry * matched.scaleY * (matched.fontSize / 14));
+        onChannelDrawn(ctx, matched.role, matched.text, textBox, scale, mappedPill);
+      }
+    };
 
     const eventToCanvasPoint = (event) => (
       sharedEventToCanvasPoint(document.getElementById('canvas'), event)
@@ -1590,6 +2005,7 @@
     let officerNameSet = new Set();
     let memberNameMap = new Map();
     let leaderNameLower = '';
+    let guildStateLoaded = false;
     let lastFetchAt = 0;
     let fetchInFlight = false;
     let pagePostInFlight = false;
@@ -1597,6 +2013,7 @@
 
     const applyGuildState = (data) => {
       if (!data || typeof data !== 'object') return;
+      guildStateLoaded = true;
       guildState = {
         inGuild: Boolean(data.inGuild),
         name: String(data.name || ''),
@@ -2391,43 +2808,119 @@
       return null;
     };
 
-    const resolveMainTextReplacement = (ctx, trimmed, x, y, now) => {
-      const fontSize = parseFontSize(ctx.font);
-      const box = measureBox(ctx, trimmed, x, y, fontSize);
-      const lastCh = trimmed.charCodeAt(trimmed.length - 1);
-      if (lastCh === 46 || lastCh === 12290) {
+    const fastTrim = (raw) => {
+      if (typeof raw !== 'string') raw = String(raw ?? '');
+      const len = raw.length;
+      if (len === 0) return '';
+      return (raw.charCodeAt(0) <= 32 || raw.charCodeAt(len - 1) <= 32) ? raw.trim() : raw;
+    };
+    const isInvitedByStart = (c0) => (
+      c0 === 73 || c0 === 36992 || c0 === 20358 || c0 === 25307 || c0 === 67 || c0 === 1054 || c0 === 66
+    );
+    const isHeaderEnd = (ch) => ch === 41 || ch === 65289 || ch === 21592;
+    const isLeaderEnd = (ch) => ch === 41 || ch === 65289;
+
+    const resolveMainTextReplacement = (ctx, trimmed, x, y, isFill) => {
+      const len = trimmed.length;
+      const lastCh = trimmed.charCodeAt(len - 1);
+      if (isFill && len >= 12 && (lastCh === 46 || lastCh === 12290)) {
         recordSquadNoticeFallback(trimmed);
       }
-      const squadReplacement = resolveSquadPopupText(trimmed, box, now);
-      if (squadReplacement !== null) {
-        return { text: squadReplacement };
+
+      const isSquadTitle = squadTitleToLang.has(trimmed);
+      const isSquadJoin = activeSquadPopup !== null && squadJoinBtnToLang.has(trimmed);
+      const invitedBy = len >= 6 && isInvitedByStart(trimmed.charCodeAt(0))
+        ? matchSquadInvitedBy(trimmed)
+        : null;
+      if (isSquadTitle || isSquadJoin || invitedBy) {
+        const now = performance.now();
+        let box = null;
+        if (isSquadJoin || invitedBy) {
+          const fontSize = parseFontSize(ctx.font);
+          box = measureBox(ctx, trimmed, x, y, fontSize);
+        }
+        const squadReplacement = resolveSquadPopupText(trimmed, box, now);
+        if (squadReplacement !== null) {
+          return { text: squadReplacement };
+        }
       }
-      const headerMatch = matchMembersHeader(trimmed);
-      if (headerMatch) {
-        activeGuildLang = headerMatch.lang;
-        void refreshGuildState();
-        if (guildState.inGuild && guildState.totalMembers > 0) {
-          const replacement = headerMatch.format(guildState.totalMembers, guildState.maxMembers);
-          const replacedBox = measureBox(ctx, replacement, x, y, fontSize);
-          return { text: replacement, headerCx: replacedBox.cx, headerCy: replacedBox.cy, fontSize: fontSize * box.scaleY };
+
+      if (len >= 6 && isHeaderEnd(lastCh)) {
+        const headerMatch = matchMembersHeader(trimmed);
+        if (headerMatch) {
+          const now = performance.now();
+          canvasHooks.wakePanelHooks(now);
+          activeGuildLang = headerMatch.lang;
+          void refreshGuildState();
+          if (guildState.inGuild && guildState.totalMembers > 0) {
+            const fontSize = parseFontSize(ctx.font);
+            const box = measureBox(ctx, trimmed, x, y, fontSize);
+            const replacement = headerMatch.format(guildState.totalMembers, guildState.maxMembers);
+            const replacedBox = measureBox(ctx, replacement, x, y, fontSize);
+            return {
+              text: replacement,
+              post: isFill
+                ? () => {
+                    lastGuildHeader = { cx: replacedBox.cx, cy: replacedBox.cy, fontSize: fontSize * box.scaleY, time: now };
+                    frameMemberRows.length = 0;
+                  }
+                : null,
+            };
+          }
+          return null;
+        }
+      }
+
+      if (isFill && leaveButtonLabels.has(trimmed)) {
+        const now = performance.now();
+        canvasHooks.wakePanelHooks(now);
+        if (guildState.inGuild && lastGuildHeader && now - lastGuildHeader.time <= 100) {
+          const fontSize = parseFontSize(ctx.font);
+          const box = measureBox(ctx, trimmed, x, y, fontSize);
+          return {
+            text: null,
+            post: (drawCtx) => { maybeDrawGuildOverlays(drawCtx, box, now); },
+          };
         }
         return null;
       }
-      if (leaveButtonLabels.has(trimmed)) {
-        return { text: null, leaveBox: box };
-      }
-      if (guildState.inGuild) {
-        recordMainMemberRow(trimmed, box, now);
-        if (kickButtonLabels.has(trimmed) && lastScrollBox && now - lastScrollBox.time <= 80 &&
-            box.cx > lastScrollBox.left + lastScrollBox.width * 0.52) {
-          lastKickFont = {
-            size: fontSize * box.scaleY,
-            lineWidth: (Number(ctx.lineWidth) || 0) * box.scaleY,
-            time: now,
-          };
+
+      if (!guildState.inGuild) return null;
+
+      let now = -1;
+      let fontSize = 0;
+      let box = null;
+      const ensureBox = () => {
+        if (box === null) {
+          now = performance.now();
+          fontSize = parseFontSize(ctx.font);
+          box = measureBox(ctx, trimmed, x, y, fontSize);
         }
+        return box;
+      };
+
+      if (isFill && lastGuildHeader !== null) {
+        const lower = trimmed.toLowerCase();
+        if (memberNameMap.has(lower)) {
+          ensureBox();
+          recordMainMemberRow(trimmed, box, now);
+        } else if (lastScrollBox !== null && kickButtonLabels.has(trimmed)) {
+          ensureBox();
+          if (now - lastScrollBox.time <= 80 && box.cx > lastScrollBox.left + lastScrollBox.width * 0.52) {
+            lastKickFont = {
+              size: fontSize * box.scaleY,
+              lineWidth: (Number(ctx.lineWidth) || 0) * box.scaleY,
+              time: now,
+            };
+          }
+        }
+      }
+
+      if (len >= 4 && isLeaderEnd(lastCh)) {
         const suffix = matchLeaderSuffix(trimmed);
         if (suffix) {
+          ensureBox();
+          canvasHooks.wakePanelHooks(now);
           activeGuildLang = suffix.lang;
           const actualLeader = suffix.prefix.length > 0
             ? suffix.prefix.toLowerCase() === leaderNameLower
@@ -2453,397 +2946,353 @@
       return null;
     };
 
-    const patchContext = (proto) => {
-      if (!proto) return;
-      const origFillText = proto.fillText;
-      const origStrokeText = proto.strokeText;
-      const origClearRect = proto.clearRect;
-      const origFillRect = proto.fillRect;
-      const origFill = proto.fill;
-      const origStroke = proto.stroke;
-      const origClip = proto.clip;
+    const guildStyleCache = new Map();
+    const classifyGuildStyle = (style) => {
+      if (typeof style !== 'string' || style.length === 0) return 0;
+      let tag = guildStyleCache.get(style);
+      if (tag !== undefined) return tag;
+      tag = 0;
+      if (isGuildScrollboxColor(style)) tag |= 1;
+      const kick = classifyKickButtonColor(style);
+      if (kick === 'red') tag |= 2;
+      else if (kick === 'gray') tag |= 4;
+      if (guildStyleCache.size > 512) guildStyleCache.clear();
+      guildStyleCache.set(style, tag);
+      return tag;
+    };
 
-      const guildStyleCache = new Map();
-      const classifyGuildStyle = (style) => {
-        if (typeof style !== 'string' || style.length === 0) return 0;
-        let tag = guildStyleCache.get(style);
-        if (tag !== undefined) return tag;
-        tag = 0;
-        if (isGuildScrollboxColor(style)) tag |= 1;
-        const kick = classifyKickButtonColor(style);
-        if (kick === 'red') tag |= 2;
-        else if (kick === 'gray') tag |= 4;
-        if (guildStyleCache.size > 512) guildStyleCache.clear();
-        guildStyleCache.set(style, tag);
-        return tag;
+    const maybeRecordScrollBox = (box) => {
+      if (!box || box.width < 180 || box.height < 100) return;
+      lastScrollBox = {
+        left: box.left, top: box.top, right: box.right, bottom: box.bottom,
+        width: box.width, height: box.height, time: performance.now(),
       };
-
-      const maybeRecordScrollBox = (box) => {
-        if (!box || box.width < 180 || box.height < 100) return;
-        lastScrollBox = {
-          left: box.left, top: box.top, right: box.right, bottom: box.bottom,
-          width: box.width, height: box.height, time: performance.now(),
-        };
-      };
-      const maybeRecordKickBtn = (ctx, box, isStroke, styleTag) => {
-        if (!box || !lastScrollBox) return;
-        const now = performance.now();
-        if (now - lastScrollBox.time > 80) return;
-        const { left, top, right, bottom, width: w, height: h } = box;
-        const cy = (top + bottom) / 2;
-        const uScroll = Math.max(0.5, lastScrollBox.width / 360);
-        if (w < 20 * uScroll || w > 110 * uScroll || h < 10 * uScroll || h > 30 * uScroll) return;
-        if (left < lastScrollBox.left + lastScrollBox.width * 0.52 || right > lastScrollBox.right + 8) return;
-        // Strictly inside the member scrollbox so the taller gray Leave button below the list is never captured.
-        if (cy < lastScrollBox.top || cy > lastScrollBox.bottom) return;
-        if (top < lastScrollBox.top - 6 || bottom > lastScrollBox.bottom + 6) return;
-        const isRed = (styleTag & 2) !== 0;
-        const lw = (Number(ctx.lineWidth) || 0) * box.scaleY;
-        const rad = box.radius;
-        if (isStroke) {
-          if (!isRed && lastKickStroke && now - lastKickStroke.time <= 40 && lastKickStroke.isRed) return;
-          lastKickStroke = { left, top, width: w, height: h, lineWidth: lw, radius: rad, isRed, time: now };
-          if (lastKickBtn && now - lastKickBtn.time <= 25 &&
-              Math.abs(lastKickBtn.left - left) <= 2 && Math.abs(lastKickBtn.top - top) <= 2 &&
-              Math.abs(lastKickBtn.width - w) <= 2 && Math.abs(lastKickBtn.height - h) <= 2) {
-            lastKickBtn.lineWidth = lw;
-            lastKickBtn.strokeBeforeFill = false;
-            if (rad > 0 && !(lastKickBtn.radius > 0)) lastKickBtn.radius = rad;
-          }
-        } else {
-          if (!isRed && lastKickBtn && now - lastKickBtn.time <= 40 && lastKickBtn.isRed) return;
-          const matchedStroke = lastKickStroke && now - lastKickStroke.time <= 25 &&
-            Math.abs(lastKickStroke.left - left) <= 2 && Math.abs(lastKickStroke.top - top) <= 2 &&
-            Math.abs(lastKickStroke.width - w) <= 2 && Math.abs(lastKickStroke.height - h) <= 2;
-          lastKickBtn = {
-            left, top, width: w, height: h,
-            radius: rad > 0 ? rad : (matchedStroke ? lastKickStroke.radius : 0),
-            lineWidth: matchedStroke ? lastKickStroke.lineWidth : lw,
-            strokeBeforeFill: true,
-            isRed,
-            time: now,
-          };
+    };
+    const maybeRecordKickBtn = (ctx, box, isStroke, styleTag) => {
+      if (!box || !lastScrollBox) return;
+      const now = performance.now();
+      if (now - lastScrollBox.time > 80) return;
+      const { left, top, right, bottom, width: w, height: h } = box;
+      const cy = (top + bottom) / 2;
+      const uScroll = Math.max(0.5, lastScrollBox.width / 360);
+      if (w < 20 * uScroll || w > 110 * uScroll || h < 10 * uScroll || h > 30 * uScroll) return;
+      if (left < lastScrollBox.left + lastScrollBox.width * 0.52 || right > lastScrollBox.right + 8) return;
+      // Strictly inside the member scrollbox so the taller gray Leave button below the list is never captured.
+      if (cy < lastScrollBox.top || cy > lastScrollBox.bottom) return;
+      if (top < lastScrollBox.top - 6 || bottom > lastScrollBox.bottom + 6) return;
+      const isRed = (styleTag & 2) !== 0;
+      const lw = (Number(ctx.lineWidth) || 0) * box.scaleY;
+      const rad = box.radius;
+      if (isStroke) {
+        if (!isRed && lastKickStroke && now - lastKickStroke.time <= 40 && lastKickStroke.isRed) return;
+        lastKickStroke = { left, top, width: w, height: h, lineWidth: lw, radius: rad, isRed, time: now };
+        if (lastKickBtn && now - lastKickBtn.time <= 25 &&
+            Math.abs(lastKickBtn.left - left) <= 2 && Math.abs(lastKickBtn.top - top) <= 2 &&
+            Math.abs(lastKickBtn.width - w) <= 2 && Math.abs(lastKickBtn.height - h) <= 2) {
+          lastKickBtn.lineWidth = lw;
+          lastKickBtn.strokeBeforeFill = false;
+          if (rad > 0 && !(lastKickBtn.radius > 0)) lastKickBtn.radius = rad;
         }
-      };
-
-      if (typeof origFillRect === 'function') {
-        proto.fillRect = function (x, y, w, h) {
-          const res = origFillRect.call(this, x, y, w, h);
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            const tag = classifyGuildStyle(this.fillStyle);
-            if (tag & 1) {
-              maybeRecordScrollBox(sharedCanvasPath.projectRect(this, x, y, w, h));
-            }
-          }
-          return res;
-        };
-      }
-      if (typeof origFill === 'function') {
-        proto.fill = function (...args) {
-          const res = origFill.apply(this, args);
-          if (!reentrant && (args.length === 0 || typeof args[0] === 'string') &&
-              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
-            const tag = classifyGuildStyle(this.fillStyle);
-            if (tag !== 0) {
-              const needScroll = (tag & 1) !== 0;
-              const needKick = (tag & 6) !== 0 && lastScrollBox !== null;
-              if (needScroll || needKick) {
-                const box = sharedCanvasPath.projectCurrent(this);
-                if (box) {
-                  if (needScroll) maybeRecordScrollBox(box);
-                  if (needKick) maybeRecordKickBtn(this, box, false, tag);
-                }
-              }
-            }
-          }
-          return res;
-        };
-      }
-      if (typeof origStroke === 'function') {
-        proto.stroke = function (...args) {
-          const res = origStroke.apply(this, args);
-          if (!reentrant && args.length === 0 && lastScrollBox !== null &&
-              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
-            const tag = classifyGuildStyle(this.strokeStyle);
-            if (tag & 6) {
-              const box = sharedCanvasPath.projectCurrent(this);
-              if (box) maybeRecordKickBtn(this, box, true, tag);
-            }
-          }
-          return res;
-        };
-      }
-      if (typeof origClip === 'function') {
-        proto.clip = function (...args) {
-          const res = origClip.apply(this, args);
-          if (!reentrant && lastScrollBox !== null &&
-              (args.length === 0 || typeof args[0] === 'string') &&
-              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
-            const now = performance.now();
-            if (now - lastScrollBox.time <= 80) {
-              const box = sharedCanvasPath.projectCurrent(this);
-              if (box && box.width >= lastScrollBox.width * 0.8 && box.height >= lastScrollBox.height * 0.65 &&
-                  box.left >= lastScrollBox.left - 8 && box.right <= lastScrollBox.right + 8 &&
-                  box.top >= lastScrollBox.top - 4 && box.bottom <= lastScrollBox.bottom + 4) {
-                lastScrollClip = { left: box.left, top: box.top, right: box.right, bottom: box.bottom, time: now };
-              }
-            }
-          }
-          return res;
-        };
-      }
-
-      const wrapText = (origFn, isFill) => function (rawText, x, y, ...rest) {
-        if (reentrant || !this.canvas) return origFn.call(this, rawText, x, y, ...rest);
-        const trimmed = String(rawText ?? '').trim();
-        if (!trimmed) return origFn.call(this, rawText, x, y, ...rest);
-        const now = performance.now();
-
-        if (this.canvas.id === 'canvas') {
-          const resolved = resolveMainTextReplacement(this, trimmed, x, y, now);
-          if (resolved?.skip) return;
-          const textToDraw = resolved && resolved.text !== null && resolved.text !== undefined ? resolved.text : rawText;
-          const res = origFn.call(this, textToDraw, x, y, ...rest);
-          if (isFill && resolved?.headerCx !== undefined) {
-            lastGuildHeader = { cx: resolved.headerCx, cy: resolved.headerCy, fontSize: resolved.fontSize, time: now };
-            frameMemberRows.length = 0;
-          } else if (isFill && resolved?.leaveBox) {
-            maybeDrawGuildOverlays(this, resolved.leaveBox, now);
-          }
-          return res;
-        }
-
-        // Offscreen canvas path (handles both per-string sprite caches and panel offscreens).
-        const fontSize = parseFontSize(this.font);
-        const box = measureBox(this, trimmed, x, y, fontSize);
-        const isSmallCache = this.canvas.width <= 320 && this.canvas.height <= 80;
-        const headerMatch = matchMembersHeader(trimmed);
-        const suffix = matchLeaderSuffix(trimmed);
-        const isLeaveButton = leaveButtonLabels.has(trimmed);
-        const isSquadTitle = squadTitleToLang.has(trimmed);
-        const isSquadInvitedBy = !isSquadTitle && matchSquadInvitedBy(trimmed) !== null;
-        const isSquadJoinBtn = !isSquadTitle && !isSquadInvitedBy && squadJoinBtnToLang.has(trimmed);
-
-        if (!isSmallCache && guildState.inGuild) {
-          let rowList = offscreenRowNames.get(this.canvas);
-          if (!rowList) {
-            rowList = [];
-            offscreenRowNames.set(this.canvas, rowList);
-          }
-          recordRowName(rowList, trimmed, box.cy, box.right, now);
-          if (suffix) {
-            if (suffix.prefix.length > 0) {
-              const pLower = suffix.prefix.toLowerCase();
-              if (officerNameSet.has(pLower) && pLower !== leaderNameLower) {
-                return origFn.call(
-                  this,
-                  trimmed.slice(0, trimmed.length - suffix.leaderLabel.length) + suffix.officerLabel,
-                  x, y, ...rest,
-                );
-              }
-            } else if (guildState.isLeader && !isRowActualLeader(rowList, box.cy, fontSize * box.scaleY, now)) {
-              return;
-            } else if (isRowOfficer(rowList, box.cy, fontSize * box.scaleY, now)) {
-              return origFn.call(this, suffix.officerLabel, x, y, ...rest);
-            }
-          }
-        }
-
-        const res = origFn.call(this, rawText, x, y, ...rest);
-        if (!isFill) return res;
-
-        const lower = trimmed.toLowerCase();
-        const isShortLabel = isSmallCache && trimmed.length >= 1 && trimmed.length <= 32;
-        const isRowName = guildState.inGuild && memberNameMap.has(lower);
-        const isSquadPopupText = (isSquadTitle || isSquadInvitedBy || isSquadJoinBtn) &&
-          this.canvas.width <= 640 && this.canvas.height <= 120;
-        if (headerMatch || suffix || isLeaveButton || isRowName || isShortLabel || isSquadPopupText) {
-          let list = offscreenTexts.get(this.canvas);
-          if (!list) {
-            list = [];
-            offscreenTexts.set(this.canvas, list);
-          }
-          if (isSmallCache || isSquadPopupText) list.length = 0;
-          list.push({
-            kind: headerMatch
-              ? 'members-header'
-              : suffix
-                ? 'leader-badge'
-                : isLeaveButton
-                  ? 'leave-button'
-                  : isSquadPopupText
-                    ? 'squad-popup'
-                    : 'text',
-            text: trimmed,
-            lower,
-            headerMatch,
-            suffix,
-            font: this.font,
-            fillStyle: typeof this.fillStyle === 'string' ? this.fillStyle : '#ffffff',
-            strokeStyle: typeof this.strokeStyle === 'string' ? this.strokeStyle : '#000000',
-            lineWidth: this.lineWidth,
-            left: box.left,
-            top: box.top,
-            right: box.right,
-            bottom: box.bottom,
-            cx: box.cx,
-            cy: box.cy,
-            fontSize,
-            scaleX: box.scaleX,
-            scaleY: box.scaleY,
-          });
-          if (list.length > 96) list.shift();
-        }
-        return res;
-      };
-
-      if (typeof origFillText === 'function') proto.fillText = wrapText(origFillText, true);
-      if (typeof origStrokeText === 'function') proto.strokeText = wrapText(origStrokeText, false);
-      if (typeof origClearRect === 'function') {
-        proto.clearRect = function (x, y, w, h) {
-          const res = origClearRect.call(this, x, y, w, h);
-          if (reentrant || !this.canvas) return res;
-          if (this.canvas.id === 'canvas') {
-            if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
-              recentRowNames.length = 0;
-              frameMemberRows.length = 0;
-              lastGuildHeader = null;
-            }
-          } else if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
-            offscreenTexts.delete(this.canvas);
-            offscreenRowNames.delete(this.canvas);
-          }
-          return res;
+      } else {
+        if (!isRed && lastKickBtn && now - lastKickBtn.time <= 40 && lastKickBtn.isRed) return;
+        const matchedStroke = lastKickStroke && now - lastKickStroke.time <= 25 &&
+          Math.abs(lastKickStroke.left - left) <= 2 && Math.abs(lastKickStroke.top - top) <= 2 &&
+          Math.abs(lastKickStroke.width - w) <= 2 && Math.abs(lastKickStroke.height - h) <= 2;
+        lastKickBtn = {
+          left, top, width: w, height: h,
+          radius: rad > 0 ? rad : (matchedStroke ? lastKickStroke.radius : 0),
+          lineWidth: matchedStroke ? lastKickStroke.lineWidth : lw,
+          strokeBeforeFill: true,
+          isRed,
+          time: now,
         };
       }
     };
 
-    patchContext(CanvasRenderingContext2D.prototype);
-    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
-      patchContext(OffscreenCanvasRenderingContext2D.prototype);
-    }
-
-    const origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
-    if (typeof origDrawImage === 'function') {
-      CanvasRenderingContext2D.prototype.drawImage = function (...args) {
-        if (reentrant || this.canvas?.id !== 'canvas') return origDrawImage.apply(this, args);
-        const source = args[0];
-        const entries = source ? offscreenTexts.get(source) : undefined;
-        if (!entries || entries.length === 0) return origDrawImage.apply(this, args);
-
-        const srcW = Number(source.width) || 0;
-        const srcH = Number(source.height) || 0;
-        if (srcW <= 0 || srcH <= 0) return origDrawImage.apply(this, args);
-
-        let sx = 0, sy = 0, sw = srcW, sh = srcH, dx, dy, dw, dh;
-        if (args.length === 3) {
-          dx = args[1]; dy = args[2]; dw = srcW; dh = srcH;
-        } else if (args.length === 5) {
-          dx = args[1]; dy = args[2]; dw = args[3]; dh = args[4];
-        } else if (args.length >= 9) {
-          sx = args[1]; sy = args[2]; sw = args[3]; sh = args[4];
-          dx = args[5]; dy = args[6]; dw = args[7]; dh = args[8];
-        } else {
-          return origDrawImage.apply(this, args);
+    canvasHooks.callbacks.guildFillRect = (ctx, x, y, w, h, style) => {
+      if (reentrant) return;
+      const tag = classifyGuildStyle(style);
+      if (tag & 1) {
+        maybeRecordScrollBox(sharedCanvasPath.projectRect(ctx, x, y, w, h));
+      }
+    };
+    canvasHooks.callbacks.guildFill = (ctx, style) => {
+      if (reentrant) return;
+      const tag = classifyGuildStyle(style);
+      if (tag === 0) return;
+      const needScroll = (tag & 1) !== 0;
+      const needKick = (tag & 6) !== 0 && lastScrollBox !== null;
+      if (needScroll || needKick) {
+        const box = sharedCanvasPath.projectCurrent(ctx);
+        if (box) {
+          if (needScroll) maybeRecordScrollBox(box);
+          if (needKick) maybeRecordKickBtn(ctx, box, false, tag);
         }
-        if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return origDrawImage.apply(this, args);
+      }
+    };
+    canvasHooks.callbacks.guildStroke = (ctx, style) => {
+      if (reentrant || lastScrollBox === null) return;
+      const tag = classifyGuildStyle(style);
+      if (tag & 6) {
+        const box = sharedCanvasPath.projectCurrent(ctx);
+        if (box) maybeRecordKickBtn(ctx, box, true, tag);
+      }
+    };
+    canvasHooks.callbacks.guildClip = (ctx) => {
+      if (reentrant || lastScrollBox === null || !sharedCanvasPath.hasPath(ctx.canvas)) return;
+      const now = performance.now();
+      if (now - lastScrollBox.time <= 80) {
+        const box = sharedCanvasPath.projectCurrent(ctx);
+        if (box && box.width >= lastScrollBox.width * 0.8 && box.height >= lastScrollBox.height * 0.65 &&
+            box.left >= lastScrollBox.left - 8 && box.right <= lastScrollBox.right + 8 &&
+            box.top >= lastScrollBox.top - 4 && box.bottom <= lastScrollBox.bottom + 4) {
+          lastScrollClip = { left: box.left, top: box.top, right: box.right, bottom: box.bottom, time: now };
+        }
+      }
+    };
 
-        const m = getMatrix(this);
-        const rx = dw / sw;
-        const ry = dh / sh;
-        const now = performance.now();
-        const mapBox = (entry) => {
-          const p0 = transformPt(m, dx + (entry.left - sx) * rx, dy + (entry.top - sy) * ry);
-          const p1 = transformPt(m, dx + (entry.right - sx) * rx, dy + (entry.bottom - sy) * ry);
-          const left = Math.min(p0.x, p1.x);
-          const right = Math.max(p0.x, p1.x);
-          const top = Math.min(p0.y, p1.y);
-          const bottom = Math.max(p0.y, p1.y);
-          return { left, top, right, bottom, width: right - left, height: bottom - top, cx: (left + right) / 2, cy: (top + bottom) / 2 };
+    canvasHooks.callbacks.guildFillTextMain = (ctx, rawText, x, y) => {
+      if (reentrant) return null;
+      const trimmed = fastTrim(rawText);
+      if (!trimmed) return null;
+      return resolveMainTextReplacement(ctx, trimmed, x, y, true);
+    };
+    canvasHooks.callbacks.guildStrokeTextMain = (ctx, rawText, x, y) => {
+      if (reentrant) return null;
+      const trimmed = fastTrim(rawText);
+      if (!trimmed) return null;
+      return resolveMainTextReplacement(ctx, trimmed, x, y, false);
+    };
+
+    const handleOffscreenText = (ctx, rawText, x, y, isFill) => {
+      if (reentrant) return null;
+      const trimmed = fastTrim(rawText);
+      if (!trimmed) return null;
+      const len = trimmed.length;
+      const lastCh = trimmed.charCodeAt(len - 1);
+      const isSmallCache = ctx.canvas.width <= 320 && ctx.canvas.height <= 80;
+      const headerMatch = len >= 6 && isHeaderEnd(lastCh) ? matchMembersHeader(trimmed) : null;
+      const suffix = len >= 4 && isLeaderEnd(lastCh) ? matchLeaderSuffix(trimmed) : null;
+      const isLeaveButton = isFill && leaveButtonLabels.has(trimmed);
+      const isSquadTitle = isFill && squadTitleToLang.has(trimmed);
+      const isSquadInvitedBy = isFill && !isSquadTitle && len >= 6 && isInvitedByStart(trimmed.charCodeAt(0)) &&
+        matchSquadInvitedBy(trimmed) !== null;
+      const isSquadJoinBtn = isFill && !isSquadTitle && !isSquadInvitedBy && squadJoinBtnToLang.has(trimmed);
+      const lower = (guildState.inGuild || isFill) ? trimmed.toLowerCase() : '';
+      const isRowName = guildState.inGuild && memberNameMap.has(lower);
+      const isSquadPopupText = (isSquadTitle || isSquadInvitedBy || isSquadJoinBtn) &&
+        ctx.canvas.width <= 640 && ctx.canvas.height <= 120;
+      const isPreloadShortLabel = isFill && !guildStateLoaded && !canvasHooks.isWorldActive() &&
+        isSmallCache && len >= 1 && len <= 32;
+
+      const needLargePanelRow = !isSmallCache && guildState.inGuild && (isRowName || suffix !== null);
+      if (!needLargePanelRow && !headerMatch && !suffix && !isLeaveButton &&
+          !isRowName && !isPreloadShortLabel && !isSquadPopupText) {
+        return null;
+      }
+
+      const now = performance.now();
+      const fontSize = parseFontSize(ctx.font);
+      const box = measureBox(ctx, trimmed, x, y, fontSize);
+
+      if (needLargePanelRow) {
+        let rowList = offscreenRowNames.get(ctx.canvas);
+        if (!rowList) {
+          rowList = [];
+          offscreenRowNames.set(ctx.canvas, rowList);
+        }
+        recordRowName(rowList, trimmed, box.cy, box.right, now);
+        if (suffix) {
+          if (suffix.prefix.length > 0) {
+            const pLower = suffix.prefix.toLowerCase();
+            if (officerNameSet.has(pLower) && pLower !== leaderNameLower) {
+              return {
+                text: trimmed.slice(0, trimmed.length - suffix.leaderLabel.length) + suffix.officerLabel,
+              };
+            }
+          } else if (guildState.isLeader && !isRowActualLeader(rowList, box.cy, fontSize * box.scaleY, now)) {
+            return { skip: true };
+          } else if (isRowOfficer(rowList, box.cy, fontSize * box.scaleY, now)) {
+            return { text: suffix.officerLabel };
+          }
+        }
+      }
+
+      if (!isFill) return null;
+      if (headerMatch || suffix || isLeaveButton || isRowName || isPreloadShortLabel || isSquadPopupText) {
+        return {
+          text: null,
+          post: (drawCtx) => {
+            let list = offscreenTexts.get(drawCtx.canvas);
+            if (!list) {
+              list = [];
+              offscreenTexts.set(drawCtx.canvas, list);
+            }
+            canvasHooks.markOffscreen(drawCtx.canvas);
+            if (isSmallCache || isSquadPopupText) list.length = 0;
+            list.push({
+              kind: headerMatch
+                ? 'members-header'
+                : suffix
+                  ? 'leader-badge'
+                  : isLeaveButton
+                    ? 'leave-button'
+                    : isSquadPopupText
+                      ? 'squad-popup'
+                      : 'text',
+              text: trimmed,
+              lower,
+              headerMatch,
+              suffix,
+              font: drawCtx.font,
+              fillStyle: typeof drawCtx.fillStyle === 'string' ? drawCtx.fillStyle : '#ffffff',
+              strokeStyle: typeof drawCtx.strokeStyle === 'string' ? drawCtx.strokeStyle : '#000000',
+              lineWidth: drawCtx.lineWidth,
+              left: box.left,
+              top: box.top,
+              right: box.right,
+              bottom: box.bottom,
+              cx: box.cx,
+              cy: box.cy,
+              fontSize,
+              scaleX: box.scaleX,
+              scaleY: box.scaleY,
+            });
+            if (list.length > 96) list.shift();
+          },
         };
+      }
+      return null;
+    };
+    canvasHooks.callbacks.guildFillTextOff = handleOffscreenText;
+    canvasHooks.callbacks.guildStrokeTextOff = handleOffscreenText;
 
-        const matched = entries.filter(
-          (e) => e.cx >= sx - 4 && e.cx <= sx + sw + 4 && e.cy >= sy - 4 && e.cy <= sy + sh + 4,
-        );
-        if (matched.length === 1) {
-          const entry = matched[0];
-          const box = mapBox(entry);
-          if (entry.kind === 'text') {
-            if (guildState.inGuild && memberNameMap.has(entry.lower)) {
-              recordMainMemberRow(entry.text, box, now);
-            }
-            return origDrawImage.apply(this, args);
-          }
-          if (entry.kind === 'squad-popup') {
-            const replacement = resolveSquadPopupText(entry.text, box, now);
-            if (replacement !== null) {
-              drawStyledReplacement(
-                this, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'center',
-              );
-              return;
-            }
-            return origDrawImage.apply(this, args);
-          }
-          if (entry.kind === 'members-header') {
-            activeGuildLang = entry.headerMatch.lang;
-            void refreshGuildState();
-            if (guildState.inGuild && guildState.totalMembers > 0) {
-              const replacement = entry.headerMatch.format(guildState.totalMembers, guildState.maxMembers);
-              const drawn = drawStyledReplacement(
-                this, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'center',
-              );
-              lastGuildHeader = { cx: box.cx, cy: box.cy, fontSize: drawn.fontSize, time: now };
-              frameMemberRows.length = 0;
-              return;
-            }
-            return origDrawImage.apply(this, args);
-          }
-          if (entry.kind === 'leave-button') {
-            const res = origDrawImage.apply(this, args);
-            maybeDrawGuildOverlays(this, box, now);
-            return res;
-          }
-          if (entry.kind === 'leader-badge' && guildState.inGuild) {
-            activeGuildLang = entry.suffix.lang;
-            const actualLeader = entry.suffix.prefix.length > 0
-              ? entry.suffix.prefix.toLowerCase() === leaderNameLower
-              : isRowActualLeader(recentRowNames, box.cy, box.height, now);
-            const isOfficer = entry.suffix.prefix.length > 0
-              ? (officerNameSet.has(entry.suffix.prefix.toLowerCase()) &&
-                 entry.suffix.prefix.toLowerCase() !== leaderNameLower)
-              : isRowOfficer(recentRowNames, box.cy, box.height, now);
-            if (actualLeader && lastGuildHeader && now - lastGuildHeader.time <= 80) {
-              lastLeaderColOffset = box.cx - lastGuildHeader.cx;
-            }
-            if (guildState.isLeader && entry.suffix.prefix.length === 0 && !actualLeader) {
-              return;
-            }
-            if (isOfficer) {
-              const replacement = entry.suffix.prefix.length > 0
-                ? entry.text.slice(0, entry.text.length - entry.suffix.leaderLabel.length) + entry.suffix.officerLabel
-                : entry.suffix.officerLabel;
-              drawStyledReplacement(
-                this, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'left',
-              );
-              return;
-            }
-          }
-        } else {
-          const res = origDrawImage.apply(this, args);
-          for (let i = 0; i < matched.length; ++i) {
-            if (matched[i].kind === 'text') {
-              if (guildState.inGuild && memberNameMap.has(matched[i].lower)) {
-                recordMainMemberRow(matched[i].text, mapBox(matched[i]), now);
-              }
-            } else if (matched[i].kind === 'leave-button') {
-              maybeDrawGuildOverlays(this, mapBox(matched[i]), now);
-            }
-          }
-          return res;
+    canvasHooks.callbacks.clearMain.push(() => {
+      recentRowNames.length = 0;
+      frameMemberRows.length = 0;
+      lastGuildHeader = null;
+    });
+    canvasHooks.callbacks.clearOff.push((ctx, x, y, w, h) => {
+      if (w >= ctx.canvas.width * 0.9 && h >= ctx.canvas.height * 0.9) {
+        offscreenTexts.delete(ctx.canvas);
+        offscreenRowNames.delete(ctx.canvas);
+      }
+    });
+
+    canvasHooks.callbacks.guildDrawImageMain = (ctx, source, sx, sy, sw, sh, dx, dy, dw, dh, drawOrig) => {
+      if (reentrant) return null;
+      const entries = offscreenTexts.get(source);
+      if (!entries || entries.length === 0) return null;
+
+      const matched = [];
+      for (let i = 0; i < entries.length; ++i) {
+        const e = entries[i];
+        if (e.cx >= sx - 4 && e.cx <= sx + sw + 4 && e.cy >= sy - 4 && e.cy <= sy + sh + 4) {
+          matched.push(e);
         }
-        return origDrawImage.apply(this, args);
+      }
+      if (matched.length === 0) return null;
+      if (matched.length === 1 && matched[0].kind === 'text' &&
+          (!guildState.inGuild || !lastGuildHeader || !memberNameMap.has(matched[0].lower))) {
+        return null;
+      }
+
+      const m = getMatrix(ctx);
+      const rx = dw / sw;
+      const ry = dh / sh;
+      const now = performance.now();
+      const mapBox = (entry) => {
+        const p0 = transformPt(m, dx + (entry.left - sx) * rx, dy + (entry.top - sy) * ry);
+        const p1 = transformPt(m, dx + (entry.right - sx) * rx, dy + (entry.bottom - sy) * ry);
+        const left = Math.min(p0.x, p1.x);
+        const right = Math.max(p0.x, p1.x);
+        const top = Math.min(p0.y, p1.y);
+        const bottom = Math.max(p0.y, p1.y);
+        return { left, top, right, bottom, width: right - left, height: bottom - top, cx: (left + right) / 2, cy: (top + bottom) / 2 };
       };
-    }
+
+      if (matched.length === 1) {
+        const entry = matched[0];
+        const box = mapBox(entry);
+        if (entry.kind === 'text') {
+          if (guildState.inGuild && memberNameMap.has(entry.lower)) {
+            recordMainMemberRow(entry.text, box, now);
+          }
+          return null;
+        }
+        if (entry.kind === 'squad-popup') {
+          const replacement = resolveSquadPopupText(entry.text, box, now);
+          if (replacement !== null) {
+            drawStyledReplacement(
+              ctx, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'center',
+            );
+            return { handled: true, res: undefined };
+          }
+          return null;
+        }
+        if (entry.kind === 'members-header') {
+          canvasHooks.wakePanelHooks(now);
+          activeGuildLang = entry.headerMatch.lang;
+          void refreshGuildState();
+          if (guildState.inGuild && guildState.totalMembers > 0) {
+            const replacement = entry.headerMatch.format(guildState.totalMembers, guildState.maxMembers);
+            const drawn = drawStyledReplacement(
+              ctx, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'center',
+            );
+            lastGuildHeader = { cx: box.cx, cy: box.cy, fontSize: drawn.fontSize, time: now };
+            frameMemberRows.length = 0;
+            return { handled: true, res: undefined };
+          }
+          return null;
+        }
+        if (entry.kind === 'leave-button') {
+          canvasHooks.wakePanelHooks(now);
+          const res = drawOrig();
+          maybeDrawGuildOverlays(ctx, box, now);
+          return { handled: true, res };
+        }
+        if (entry.kind === 'leader-badge' && guildState.inGuild) {
+          canvasHooks.wakePanelHooks(now);
+          activeGuildLang = entry.suffix.lang;
+          const actualLeader = entry.suffix.prefix.length > 0
+            ? entry.suffix.prefix.toLowerCase() === leaderNameLower
+            : isRowActualLeader(recentRowNames, box.cy, box.height, now);
+          const isOfficer = entry.suffix.prefix.length > 0
+            ? (officerNameSet.has(entry.suffix.prefix.toLowerCase()) &&
+               entry.suffix.prefix.toLowerCase() !== leaderNameLower)
+            : isRowOfficer(recentRowNames, box.cy, box.height, now);
+          if (actualLeader && lastGuildHeader && now - lastGuildHeader.time <= 80) {
+            lastLeaderColOffset = box.cx - lastGuildHeader.cx;
+          }
+          if (guildState.isLeader && entry.suffix.prefix.length === 0 && !actualLeader) {
+            return { handled: true, res: undefined };
+          }
+          if (isOfficer) {
+            const replacement = entry.suffix.prefix.length > 0
+              ? entry.text.slice(0, entry.text.length - entry.suffix.leaderLabel.length) + entry.suffix.officerLabel
+              : entry.suffix.officerLabel;
+            drawStyledReplacement(
+              ctx, replacement, box, entry.font, entry.fillStyle, entry.strokeStyle, 0, 'left',
+            );
+            return { handled: true, res: undefined };
+          }
+        }
+      } else {
+        const res = drawOrig();
+        for (let i = 0; i < matched.length; ++i) {
+          if (matched[i].kind === 'text') {
+            if (guildState.inGuild && memberNameMap.has(matched[i].lower)) {
+              recordMainMemberRow(matched[i].text, mapBox(matched[i]), now);
+            }
+          } else if (matched[i].kind === 'leave-button') {
+            canvasHooks.wakePanelHooks(now);
+            maybeDrawGuildOverlays(ctx, mapBox(matched[i]), now);
+          }
+        }
+        return { handled: true, res };
+      }
+      return null;
+    };
 
     const eventToPoint = (event) => (
       sharedEventToCanvasPoint(document.getElementById('canvas'), event)
@@ -2945,6 +3394,8 @@
     });
   }
   installGuildUiEnhancer();
+
+  let resetReportedClientLang = null;
 
   function installExtendedSettingsAndTalentPresets() {
     if (typeof CanvasRenderingContext2D === 'undefined') return;
@@ -3072,11 +3523,38 @@
       if (lower.startsWith('en')) return 'en_US';
       return 'en_US';
     };
-    // Native client.wasm (4632879 / 4633018) writes the exact in-game locale with
-    // region subtag (e.g. "en-US", "zh-CN") to document.documentElement.lang on boot
-    // and on every language change. Ignore the static <html lang="en"> shell tag
-    // before WASM initializes (no hyphen).
+    // Build 52618cae. Native client.wasm stores its live active i18n locale in a
+    // 12-byte libc++ SSO std::string at 5989556 (initialized when u8[5989568] != 0),
+    // and also mirrors it onto document.documentElement.lang (with region subtag,
+    // e.g. "en-US", "zh-CN"). Read WASM memory first, falling back to <html lang>
+    // while ignoring the static <html lang="en"> shell tag (no hyphen/underscore).
+    const readWasmLiveLang = () => {
+      const bytes = runtime?.HEAPU8;
+      const words = runtime?.HEAPU32;
+      if (!bytes || !words || bytes.length <= 5989568 || bytes[5989568] === 0) return '';
+      const flag = bytes[5989567];
+      let start;
+      let len;
+      if (flag & 0x80) {
+        start = words[5989556 >>> 2];
+        len = words[(5989556 + 4) >>> 2];
+      } else {
+        start = 5989556;
+        len = flag;
+      }
+      if (!len || len < 2 || len > 32 || !start || start + len > bytes.length) return '';
+      let raw = '';
+      for (let i = 0; i < len; ++i) {
+        const ch = bytes[start + i];
+        if (ch < 0x21 || ch > 0x7e) return '';
+        raw += String.fromCharCode(ch);
+      }
+      if (!raw.includes('-') && !raw.includes('_')) return '';
+      return normalizeClientLang(raw);
+    };
     const readAuthoritativeClientLang = () => {
+      const wasmLang = readWasmLiveLang();
+      if (wasmLang) return wasmLang;
       const raw = String(document?.documentElement?.lang || '').trim();
       if (!raw || (!raw.includes('-') && !raw.includes('_'))) return '';
       return normalizeClientLang(raw);
@@ -3091,14 +3569,23 @@
     let observedPanelLang = false;
     let lastReportedLang = '';
     let lastReportedLangToken = '';
+    let langRetryAfter = 0;
     let lastWorldActiveForLang = 0;
+    resetReportedClientLang = () => {
+      lastReportedLang = '';
+      lastReportedLangToken = '';
+      langRetryAfter = 0;
+    };
     const syncClientLanguage = (lang, force = false) => {
       if (!lang || typeof fetch !== 'function') return;
       const token = readToken();
       if (!token) return;
+      const now = performance.now();
       if (!force && lang === lastReportedLang && token === lastReportedLangToken) return;
+      if (!force && langRetryAfter > now) return;
       lastReportedLang = lang;
       lastReportedLangToken = token;
+      langRetryAfter = 0;
       void fetch('/world/accounts/preferences', {
         method: 'POST',
         headers: {
@@ -3107,10 +3594,17 @@
         },
         body: JSON.stringify({ language: lang }),
         cache: 'no-store',
+      }).then((resp) => {
+        if (!resp?.ok && lastReportedLang === lang && lastReportedLangToken === token) {
+          lastReportedLang = '';
+          lastReportedLangToken = '';
+          langRetryAfter = performance.now() + 2000;
+        }
       }).catch(() => {
         if (lastReportedLang === lang && lastReportedLangToken === token) {
           lastReportedLang = '';
           lastReportedLangToken = '';
+          langRetryAfter = performance.now() + 2000;
         }
       });
     };
@@ -4053,11 +4547,17 @@
 
     const handleLabelObserved = (ctx, trimmed, box, fontSize, now) => {
       if (hideOtherByText.has(trimmed)) {
+        if (!Number.isFinite(ctx.globalAlpha) || ctx.globalAlpha > 0.05) {
+          canvasHooks.wakePanelHooks(now);
+        }
         lastHideOtherBox = { ...box, time: now };
         return;
       }
       const equipEntry = equipDropsByText.get(trimmed);
       if (equipEntry) {
+        if (!Number.isFinite(ctx.globalAlpha) || ctx.globalAlpha > 0.05) {
+          canvasHooks.wakePanelHooks(now);
+        }
         queueExtendedSettings(ctx, box, equipEntry, fontSize, now);
         return;
       }
@@ -4068,7 +4568,6 @@
           observedPanelLang = true;
         }
         syncAuthoritativeLanguage();
-        syncClientLanguage(activeLang);
         let redPanel = null;
         for (let i = recentPanels.length - 1; i >= 0; --i) {
           const p = recentPanels[i];
@@ -4079,6 +4578,7 @@
           }
         }
         if (redPanel) {
+          canvasHooks.wakePanelHooks(now);
           lastTalentsTitleAt = now;
           lastTalentsPanel = redPanel;
           let closeBtn = null;
@@ -4114,204 +4614,149 @@
           if (clipDepths.length === 0 && closeBtn) {
             flushUnclippedOverlays(ctx);
           }
+        } else if (!canvasHooks.getStats().panelMode &&
+                   (!Number.isFinite(ctx.globalAlpha) || ctx.globalAlpha > 0.05) &&
+                   fontSize >= 18 &&
+                   box.top >= 0 && box.bottom <= (ctx.canvas?.height || 1e9)) {
+          // Only wake panel hooks when Talents opened without a preceding UI click
+          // (never re-wake on a closed/hidden label when panelMode is already active).
+          canvasHooks.wakePanelHooks(now);
         }
       }
     };
 
-    const patchProto = (proto) => {
-      if (!proto) return;
-
-      const origSave = proto.save;
-      if (typeof origSave === 'function') {
-        proto.save = function () {
-          if (!reentrant && this.canvas?.id === 'canvas') ++saveDepth;
-          return origSave.call(this);
-        };
-      }
-      const origClip = proto.clip;
-      if (typeof origClip === 'function') {
-        proto.clip = function (...args) {
-          const res = origClip.apply(this, args);
-          if (!reentrant && this.canvas?.id === 'canvas') clipDepths.push(saveDepth);
-          return res;
-        };
-      }
-      const origRestore = proto.restore;
-      if (typeof origRestore === 'function') {
-        proto.restore = function () {
-          const res = origRestore.call(this);
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            saveDepth = Math.max(0, saveDepth - 1);
-            while (clipDepths.length > 0 && clipDepths[clipDepths.length - 1] > saveDepth) {
-              clipDepths.pop();
-            }
-            if (pendingSettingsSpec || pendingTalentsSpec) {
-              flushUnclippedOverlays(this);
-            }
-          }
-          return res;
-        };
-      }
-      const origFillRect = proto.fillRect;
-      if (typeof origFillRect === 'function') {
-        proto.fillRect = function (x, y, w, h) {
-          const res = origFillRect.call(this, x, y, w, h);
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            const tag = classifyExtStyle(this.fillStyle);
-            if (tag !== 0) {
-              const box = sharedCanvasPath.projectRect(this, x, y, w, h);
-              if (box) recordFilledBounds(this, box, tag);
-            }
-          }
-          return res;
-        };
-      }
-      const origStrokeRect = proto.strokeRect;
-      if (typeof origStrokeRect === 'function') {
-        proto.strokeRect = function (x, y, w, h) {
-          const res = origStrokeRect.call(this, x, y, w, h);
-          if (!reentrant && this.canvas?.id === 'canvas') {
-            const tag = classifyExtStyle(this.strokeStyle);
-            if (tag !== 0) {
-              const box = sharedCanvasPath.projectRect(this, x, y, w, h);
-              if (box) recordStrokedBounds(this, box, tag);
-            }
-          }
-          return res;
-        };
-      }
-      const origFill = proto.fill;
-      if (typeof origFill === 'function') {
-        proto.fill = function (...args) {
-          const res = origFill.apply(this, args);
-          if (!reentrant && (args.length === 0 || typeof args[0] === 'string') &&
-              this.canvas?.id === 'canvas' && sharedCanvasPath.hasPath(this.canvas)) {
-            const tag = classifyExtStyle(this.fillStyle);
-            if (tag !== 0) {
-              const box = sharedCanvasPath.projectCurrent(this);
-              if (box) recordFilledBounds(this, box, tag);
-            }
-          }
-          return res;
-        };
-      }
-      const origStroke = proto.stroke;
-      if (typeof origStroke === 'function') {
-        proto.stroke = function (...args) {
-          const res = origStroke.apply(this, args);
-          if (!reentrant && args.length === 0 && this.canvas?.id === 'canvas' &&
-              sharedCanvasPath.hasPath(this.canvas)) {
-            const tag = classifyExtStyle(this.strokeStyle);
-            if (tag !== 0) {
-              const box = sharedCanvasPath.projectCurrent(this);
-              if (box) recordStrokedBounds(this, box, tag);
-            }
-          }
-          return res;
-        };
-      }
-      const origFillText = proto.fillText;
-      if (typeof origFillText === 'function') {
-        proto.fillText = function (text, x, y, ...rest) {
-          const res = origFillText.call(this, text, x, y, ...rest);
-          if (reentrant || !this.canvas) return res;
-          const trimmed = String(text ?? '').trim();
-          if (!trimmed) return res;
-          const interesting = hideOtherByText.has(trimmed) || equipDropsByText.has(trimmed) ||
-            talentTitleToLang.has(trimmed);
-          if (!interesting) return res;
-          const fontSize = parseFontSize(this.font);
-          const box = measureBox(this, trimmed, x, y, fontSize);
-          if (this.canvas.id === 'canvas') {
-            handleLabelObserved(this, trimmed, box, fontSize * box.scaleY, performance.now());
-          } else {
-            let list = offscreenTags.get(this.canvas);
-            if (!list) {
-              list = [];
-              offscreenTags.set(this.canvas, list);
-            }
-            if (this.canvas.width <= 320 && this.canvas.height <= 80) list.length = 0;
-            list.push({ text: trimmed, left: box.left, top: box.top, right: box.right, bottom: box.bottom, cx: box.cx, cy: box.cy, fontSize: fontSize * box.scaleY });
-            if (list.length > 32) list.shift();
-          }
-          return res;
-        };
-      }
-      const origClearRect = proto.clearRect;
-      if (typeof origClearRect === 'function') {
-        proto.clearRect = function (x, y, w, h) {
-          const res = origClearRect.call(this, x, y, w, h);
-          if (reentrant || !this.canvas) return res;
-          if (this.canvas.id === 'canvas') {
-            if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
-              recentPanels.length = 0;
-              recentSmallSquares.length = 0;
-              pendingSettingsSpec = null;
-              pendingTalentsSpec = null;
-              saveDepth = 0;
-              clipDepths.length = 0;
-            }
-          } else if (w >= this.canvas.width * 0.9 && h >= this.canvas.height * 0.9) {
-            offscreenTags.delete(this.canvas);
-          }
-          return res;
-        };
-      }
+    const fastTrim = (raw) => {
+      if (typeof raw !== 'string') raw = String(raw ?? '');
+      const len = raw.length;
+      if (len === 0) return '';
+      return (raw.charCodeAt(0) <= 32 || raw.charCodeAt(len - 1) <= 32) ? raw.trim() : raw;
     };
 
-    patchProto(CanvasRenderingContext2D.prototype);
-    if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
-      patchProto(OffscreenCanvasRenderingContext2D.prototype);
-    }
-
-    const origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
-    if (typeof origDrawImage === 'function') {
-      CanvasRenderingContext2D.prototype.drawImage = function (...args) {
-        const res = origDrawImage.apply(this, args);
-        if (reentrant || this.canvas?.id !== 'canvas') return res;
-        const source = args[0];
-        const list = source ? offscreenTags.get(source) : undefined;
-        if (!list || list.length === 0) return res;
-        const srcW = Number(source.width) || 0;
-        const srcH = Number(source.height) || 0;
-        if (srcW <= 0 || srcH <= 0) return res;
-        let sx = 0, sy = 0, sw = srcW, sh = srcH, dx, dy, dw, dh;
-        if (args.length === 3) {
-          dx = args[1]; dy = args[2]; dw = srcW; dh = srcH;
-        } else if (args.length === 5) {
-          dx = args[1]; dy = args[2]; dw = args[3]; dh = args[4];
-        } else if (args.length >= 9) {
-          sx = args[1]; sy = args[2]; sw = args[3]; sh = args[4];
-          dx = args[5]; dy = args[6]; dw = args[7]; dh = args[8];
-        } else {
-          return res;
-        }
-        if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return res;
-        const m = getMatrix(this);
-        const rx = dw / sw;
-        const ry = dh / sh;
-        const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
-        const now = performance.now();
-        for (let i = 0; i < list.length; ++i) {
-          const item = list[i];
-          if (item.cx < sx - 4 || item.cx > sx + sw + 4 || item.cy < sy - 4 || item.cy > sy + sh + 4) continue;
-          const p0 = transformPt(m, dx + (item.left - sx) * rx, dy + (item.top - sy) * ry);
-          const p1 = transformPt(m, dx + (item.right - sx) * rx, dy + (item.bottom - sy) * ry);
-          const box = {
-            left: Math.min(p0.x, p1.x),
-            right: Math.max(p0.x, p1.x),
-            top: Math.min(p0.y, p1.y),
-            bottom: Math.max(p0.y, p1.y),
-          };
-          box.width = box.right - box.left;
-          box.height = box.bottom - box.top;
-          box.cx = (box.left + box.right) / 2;
-          box.cy = (box.top + box.bottom) / 2;
-          handleLabelObserved(this, item.text, box, item.fontSize * ry * scaleY, now);
-        }
-        return res;
-      };
-    }
+    canvasHooks.callbacks.extSave = () => {
+      if (!reentrant) ++saveDepth;
+    };
+    canvasHooks.callbacks.extClip = () => {
+      if (!reentrant) clipDepths.push(saveDepth);
+    };
+    canvasHooks.callbacks.extRestore = (ctx) => {
+      if (reentrant) return;
+      saveDepth = Math.max(0, saveDepth - 1);
+      while (clipDepths.length > 0 && clipDepths[clipDepths.length - 1] > saveDepth) {
+        clipDepths.pop();
+      }
+      if (pendingSettingsSpec || pendingTalentsSpec) {
+        flushUnclippedOverlays(ctx);
+      }
+    };
+    canvasHooks.callbacks.extFillRect = (ctx, x, y, w, h, style) => {
+      if (reentrant) return;
+      const tag = classifyExtStyle(style);
+      if (tag !== 0) {
+        const box = sharedCanvasPath.projectRect(ctx, x, y, w, h);
+        if (box) recordFilledBounds(ctx, box, tag);
+      }
+    };
+    canvasHooks.callbacks.extStrokeRect = (ctx, x, y, w, h, style) => {
+      if (reentrant) return;
+      const tag = classifyExtStyle(style);
+      if (tag !== 0) {
+        const box = sharedCanvasPath.projectRect(ctx, x, y, w, h);
+        if (box) recordStrokedBounds(ctx, box, tag);
+      }
+    };
+    canvasHooks.callbacks.extFill = (ctx, style) => {
+      if (reentrant) return;
+      const tag = classifyExtStyle(style);
+      if (tag !== 0) {
+        const box = sharedCanvasPath.projectCurrent(ctx);
+        if (box) recordFilledBounds(ctx, box, tag);
+      }
+    };
+    canvasHooks.callbacks.extStroke = (ctx, style) => {
+      if (reentrant) return;
+      const tag = classifyExtStyle(style);
+      if (tag !== 0) {
+        const box = sharedCanvasPath.projectCurrent(ctx);
+        if (box) recordStrokedBounds(ctx, box, tag);
+      }
+    };
+    canvasHooks.callbacks.extFillTextMain = (ctx, text, x, y) => {
+      if (reentrant) return;
+      if (Number.isFinite(ctx.globalAlpha) && ctx.globalAlpha <= 0.05) return;
+      const trimmed = fastTrim(text);
+      if (!trimmed) return;
+      if (!hideOtherByText.has(trimmed) && !equipDropsByText.has(trimmed) &&
+          !talentTitleToLang.has(trimmed)) {
+        return;
+      }
+      const fontSize = parseFontSize(ctx.font);
+      const box = measureBox(ctx, trimmed, x, y, fontSize);
+      handleLabelObserved(ctx, trimmed, box, fontSize * box.scaleY, performance.now());
+    };
+    canvasHooks.callbacks.extFillTextOff = (ctx, text, x, y) => {
+      if (reentrant) return;
+      const trimmed = fastTrim(text);
+      if (!trimmed) return;
+      if (!hideOtherByText.has(trimmed) && !equipDropsByText.has(trimmed) &&
+          !talentTitleToLang.has(trimmed)) {
+        return;
+      }
+      const fontSize = parseFontSize(ctx.font);
+      const box = measureBox(ctx, trimmed, x, y, fontSize);
+      let list = offscreenTags.get(ctx.canvas);
+      if (!list) {
+        list = [];
+        offscreenTags.set(ctx.canvas, list);
+      }
+      canvasHooks.markOffscreen(ctx.canvas);
+      if (ctx.canvas.width <= 320 && ctx.canvas.height <= 80) list.length = 0;
+      list.push({ text: trimmed, left: box.left, top: box.top, right: box.right, bottom: box.bottom, cx: box.cx, cy: box.cy, fontSize: fontSize * box.scaleY });
+      if (list.length > 32) list.shift();
+    };
+    canvasHooks.callbacks.clearMain.push(() => {
+      recentPanels.length = 0;
+      recentSmallSquares.length = 0;
+      pendingSettingsSpec = null;
+      pendingTalentsSpec = null;
+      saveDepth = 0;
+      clipDepths.length = 0;
+    });
+    canvasHooks.callbacks.resetPanelState.push(() => {
+      saveDepth = 0;
+      clipDepths.length = 0;
+    });
+    canvasHooks.callbacks.clearOff.push((ctx, x, y, w, h) => {
+      if (w >= ctx.canvas.width * 0.9 && h >= ctx.canvas.height * 0.9) {
+        offscreenTags.delete(ctx.canvas);
+      }
+    });
+    canvasHooks.callbacks.extDrawImageMain = (ctx, source, sx, sy, sw, sh, dx, dy, dw, dh) => {
+      if (reentrant) return;
+      const list = offscreenTags.get(source);
+      if (!list || list.length === 0) return;
+      const m = getMatrix(ctx);
+      const rx = dw / sw;
+      const ry = dh / sh;
+      const scaleY = Math.max(0.01, Math.hypot(m.c, m.d));
+      const now = performance.now();
+      for (let i = 0; i < list.length; ++i) {
+        const item = list[i];
+        if (item.cx < sx - 4 || item.cx > sx + sw + 4 || item.cy < sy - 4 || item.cy > sy + sh + 4) continue;
+        const p0 = transformPt(m, dx + (item.left - sx) * rx, dy + (item.top - sy) * ry);
+        const p1 = transformPt(m, dx + (item.right - sx) * rx, dy + (item.bottom - sy) * ry);
+        const box = {
+          left: Math.min(p0.x, p1.x),
+          right: Math.max(p0.x, p1.x),
+          top: Math.min(p0.y, p1.y),
+          bottom: Math.max(p0.y, p1.y),
+        };
+        box.width = box.right - box.left;
+        box.height = box.bottom - box.top;
+        box.cx = (box.left + box.right) / 2;
+        box.cy = (box.top + box.bottom) / 2;
+        handleLabelObserved(ctx, item.text, box, item.fontSize * ry * scaleY, now);
+      }
+    };
 
     // Fallback draw if Talents title was seen and its X close button wasn't caught by stroke().
     const origPre = runtime.preMainLoop;
@@ -4320,14 +4765,18 @@
       const worldEntered = worldActive && !lastWorldActiveForLang;
       lastWorldActiveForLang = worldActive;
       syncAuthoritativeLanguage(Boolean(worldEntered));
-      const now = performance.now();
-      const canvas = document.getElementById('canvas');
-      const ctx = canvas?.getContext?.('2d');
-      if (ctx && pendingTalentsSpec && now - pendingTalentsSpec.now <= 80) {
-        flushUnclippedOverlays(ctx, true);
-      } else if (ctx && lastTalentsPanel && now - lastTalentsTitleAt <= 80 && now - talentsButtonsDrawnFrameAt >= 12) {
-        const cb = matchesCachedCloseBtn(lastTalentsCloseBtn, lastTalentsPanel) ? lastTalentsCloseBtn : null;
-        drawTalentPresetButtons(ctx, lastTalentsPanel, cb, now);
+      if (pendingTalentsSpec || lastTalentsPanel) {
+        const now = performance.now();
+        if (pendingTalentsSpec && now - pendingTalentsSpec.now <= 80) {
+          const ctx = document.getElementById('canvas')?.getContext?.('2d');
+          if (ctx) flushUnclippedOverlays(ctx, true);
+        } else if (lastTalentsPanel && now - lastTalentsTitleAt <= 80 && now - talentsButtonsDrawnFrameAt >= 12) {
+          const ctx = document.getElementById('canvas')?.getContext?.('2d');
+          if (ctx) {
+            const cb = matchesCachedCloseBtn(lastTalentsCloseBtn, lastTalentsPanel) ? lastTalentsCloseBtn : null;
+            drawTalentPresetButtons(ctx, lastTalentsPanel, cb, now);
+          }
+        }
       }
       return origPre?.apply(this, args);
     };
@@ -5065,14 +5514,14 @@
 
   // Build 52618cae. Native f2242 only stores one flower handle per guild/squad member,
   // so a split teammate's minimap dot is cut in half (skin 9 left semicircle) with no
-  // sibling half(ves). Hook native f870's guild (#1fdbde) and squad (#ff94c9) dot fill
-  // and render the missing sibling split bodies inside the exact active minimap transform.
+  // sibling half(ves). Precompute missing sibling dots once per frame in preMainLoop
+  // (decoding only split players, never world mobs) and keep arc()/fill() completely
+  // unpatched at native Blink speed whenever no teammate has missing sibling dots.
   function installSplitTeammateMinimapSync() {
-    if (typeof CanvasRenderingContext2D === 'undefined') return;
-    const proto = CanvasRenderingContext2D.prototype;
-    const origArc = proto.arc;
-    const origFill = proto.fill;
-    if (typeof origArc !== 'function' || typeof origFill !== 'function') return;
+    if (typeof CanvasRenderingContext2D === 'undefined') return () => false;
+    const origArc = canvasHooks.orig.arc;
+    const origFill = canvasHooks.orig.fill;
+    if (typeof origArc !== 'function' || typeof origFill !== 'function') return () => false;
 
     const WORLD_ACTIVE_ADDR = 5440332;
     const ECS_BASE = 5440344;
@@ -5096,6 +5545,8 @@
     let lastArcY = 0;
     let lastArcR = 0;
     let reentrant = false;
+    let cacheBuilt = false;
+    let cachedDots = [];
 
     const readNativeString = (bytes, words, ptr) => {
       if (!ptr || ptr + 12 > bytes.length) return '';
@@ -5143,61 +5594,171 @@
       return entity;
     };
 
-    const findMatchingTeammate = (bytes, words, floats, doubles, isSquad, x, y) => {
-      if (isSquad) {
-        if (!words[SQUAD_COUNT_ADDR >>> 2]) return null;
-        const listPtr = words[SQUAD_DATA_ADDR >>> 2];
-        const squad = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
-        if (!squad || squad + 208 > bytes.length) return null;
-        const nativeEntities = new Set();
-        let matched = null;
-        for (let i = 0; i < 4; ++i) {
-          if ((bytes[squad + 204 + i] & 1) === 0) continue;
-          const handle = words[(squad + 12 + i * 4) >>> 2];
-          const entity = resolveHandle(bytes, words, handle);
-          if (!entity) continue;
-          nativeEntities.add(entity);
-          if (matched) continue;
-          const playerComp = words[(entity + 68) >>> 2];
-          if (!playerComp || playerComp + 20 > bytes.length) continue;
-          const skin = bytes[playerComp + 16];
-          if (skin < 9 || skin > 13) continue;
-          const pos = readEntityPos(bytes, words, floats, doubles, entity);
-          if (!pos) continue;
-          if (Math.abs(pos.x - x) <= 1.5 && Math.abs(pos.y - y) <= 1.5) {
-            matched = { entity, skin, fallbackName: '', nativeEntities };
+    const collectSelfEntities = (bytes, words) => {
+      const selfEntities = new Set();
+      if (words[VIEW_COUNT_ADDR >>> 2]) {
+        const viewList = words[VIEW_DATA_ADDR >>> 2];
+        const view = viewList && viewList + 4 <= bytes.length ? words[viewList >>> 2] : 0;
+        if (view && view + 92 <= bytes.length) {
+          const follow = words[(view + 12) >>> 2];
+          if (follow) selfEntities.add(follow);
+          const splitCount = words[(view + 80) >>> 2];
+          const splitData = words[(view + 88) >>> 2];
+          if (splitCount > 0 && splitCount <= 8 && splitData && splitData + splitCount * 12 <= bytes.length) {
+            for (let i = 0; i < splitCount; ++i) {
+              const e = words[(splitData + i * 12) >>> 2];
+              if (e) selfEntities.add(e);
+            }
           }
         }
-        return matched;
       }
-      if (!words[GUILD_COUNT_ADDR >>> 2]) return null;
-      const listPtr = words[GUILD_DATA_ADDR >>> 2];
-      const guild = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
-      if (!guild || guild + 4800 > bytes.length) return null;
-      const nativeEntities = new Set();
-      let matched = null;
-      for (let i = 0; i < 100; ++i) {
-        if ((bytes[guild + 2444 + i] & 1) === 0) continue;
-        const entity = words[(guild + 3568 + i * 12) >>> 2];
-        if (!entity || entity + 88 > bytes.length) continue;
-        nativeEntities.add(entity);
-        if (matched) continue;
-        const playerComp = words[(entity + 68) >>> 2];
-        if (!playerComp || playerComp + 20 > bytes.length) continue;
-        const skin = bytes[playerComp + 16];
-        if (skin < 9 || skin > 13) continue;
-        const pos = readEntityPos(bytes, words, floats, doubles, entity);
-        if (!pos) continue;
-        if (Math.abs(pos.x - x) <= 1.5 && Math.abs(pos.y - y) <= 1.5) {
-          matched = {
-            entity,
-            skin,
-            fallbackName: readNativeString(bytes, words, guild + 32 + i * 12),
-            nativeEntities,
-          };
+      return selfEntities;
+    };
+
+    const refreshCache = (worldActive) => {
+      cacheBuilt = true;
+      cachedDots = [];
+      if (!worldActive) return false;
+      const { HEAPU8: bytes, HEAPU32: words, HEAPF32: floats, HEAPF64: doubles } = runtime;
+      if (!bytes || !words || !floats || !doubles ||
+          bytes.length <= ENTITY_CHUNKS_ADDR + 256 || !bytes[WORLD_ACTIVE_ADDR]) {
+        return false;
+      }
+
+      const hasSquad = words[SQUAD_COUNT_ADDR >>> 2] !== 0;
+      const hasGuild = words[GUILD_COUNT_ADDR >>> 2] !== 0;
+      if (!hasSquad && !hasGuild) return false;
+
+      const candidates = [];
+      const squadNative = new Set();
+      const guildNative = new Set();
+
+      if (hasSquad) {
+        const listPtr = words[SQUAD_DATA_ADDR >>> 2];
+        const squad = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
+        if (squad && squad + 208 <= bytes.length) {
+          for (let i = 0; i < 4; ++i) {
+            if ((bytes[squad + 204 + i] & 1) === 0) continue;
+            const handle = words[(squad + 12 + i * 4) >>> 2];
+            const entity = resolveHandle(bytes, words, handle);
+            if (!entity) continue;
+            squadNative.add(entity);
+            const playerComp = words[(entity + 68) >>> 2];
+            if (!playerComp || playerComp + 20 > bytes.length) continue;
+            const skin = bytes[playerComp + 16];
+            if (skin >= 9 && skin <= 13) {
+              candidates.push({ entity, skin, color: SQUAD_COLOR, fallbackName: '', nativeEntities: squadNative });
+            }
+          }
         }
       }
-      return matched;
+
+      if (hasGuild) {
+        const listPtr = words[GUILD_DATA_ADDR >>> 2];
+        const guild = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
+        if (guild && guild + 4800 <= bytes.length) {
+          for (let i = 0; i < 100; ++i) {
+            if ((bytes[guild + 2444 + i] & 1) === 0) continue;
+            const entity = words[(guild + 3568 + i * 12) >>> 2];
+            if (!entity || entity + 88 > bytes.length) continue;
+            guildNative.add(entity);
+            const playerComp = words[(entity + 68) >>> 2];
+            if (!playerComp || playerComp + 20 > bytes.length) continue;
+            const skin = bytes[playerComp + 16];
+            if (skin >= 9 && skin <= 13) {
+              candidates.push({
+                entity,
+                skin,
+                color: GUILD_COLOR,
+                fallbackName: readNativeString(bytes, words, guild + 32 + i * 12),
+                nativeEntities: guildNative,
+              });
+            }
+          }
+        }
+      }
+
+      if (candidates.length === 0) return false;
+
+      const selfEntities = collectSelfEntities(bytes, words);
+      const playerCount = words[PLAYER_COUNT_ADDR >>> 2];
+      const playerData = words[PLAYER_DATA_ADDR >>> 2];
+      const nameCount = words[NAME_COUNT_ADDR >>> 2];
+      const nameData = words[NAME_DATA_ADDR >>> 2];
+      if (!playerCount || !playerData || !nameCount || !nameData) return false;
+
+      // Only collect & decode names for split player entities (skin 9..13), never world mobs.
+      const splitPlayers = [];
+      const wantedEntities = new Set();
+      for (let i = 0; i < candidates.length; ++i) {
+        if (!selfEntities.has(candidates[i].entity)) wantedEntities.add(candidates[i].entity);
+      }
+      if (wantedEntities.size === 0) return false;
+
+      for (let i = 0; i < playerCount; ++i) {
+        const playerComp = words[(playerData + i * 4) >>> 2];
+        if (!playerComp || playerComp + 20 > bytes.length) continue;
+        const ent = words[playerComp >>> 2];
+        if (!ent || selfEntities.has(ent)) continue;
+        const skin = bytes[playerComp + 16];
+        if (skin < 9 || skin > 13) continue;
+        wantedEntities.add(ent);
+        splitPlayers.push({ ent, skin });
+      }
+      if (splitPlayers.length <= 1) return false;
+
+      const entityNames = new Map();
+      for (let i = 0; i < nameCount; ++i) {
+        const comp = words[(nameData + i * 4) >>> 2];
+        if (!comp || comp + 24 > bytes.length) continue;
+        const ent = words[comp >>> 2];
+        if (!ent || !wantedEntities.has(ent)) continue;
+        entityNames.set(ent, readNativeString(bytes, words, comp + 12));
+      }
+
+      for (let c = 0; c < candidates.length; ++c) {
+        const cand = candidates[c];
+        if (selfEntities.has(cand.entity)) continue;
+        const matchedName = entityNames.get(cand.entity) || cand.fallbackName;
+        if (!matchedName) continue;
+        const pos = readEntityPos(bytes, words, floats, doubles, cand.entity);
+        if (!pos) continue;
+
+        const isTwoPart = cand.skin === 9 || cand.skin === 10;
+        const minSkin = isTwoPart ? 9 : 11;
+        const maxSkin = isTwoPart ? 10 : 13;
+        const drawnSkins = new Set([cand.skin]);
+        for (const nativeEnt of cand.nativeEntities) {
+          if (nativeEnt === cand.entity || selfEntities.has(nativeEnt)) continue;
+          if (entityNames.get(nativeEnt) !== matchedName) continue;
+          const pc = words[(nativeEnt + 68) >>> 2];
+          if (pc && pc + 20 <= bytes.length) drawnSkins.add(bytes[pc + 16]);
+        }
+
+        const bestBySkin = new Map();
+        for (let i = 0; i < splitPlayers.length; ++i) {
+          const sp = splitPlayers[i];
+          if (sp.ent === cand.entity || cand.nativeEntities.has(sp.ent)) continue;
+          if (sp.skin < minSkin || sp.skin > maxSkin || drawnSkins.has(sp.skin)) continue;
+          if (entityNames.get(sp.ent) !== matchedName) continue;
+          const spPos = readEntityPos(bytes, words, floats, doubles, sp.ent);
+          if (!spPos) continue;
+          const distSq = (spPos.x - pos.x) * (spPos.x - pos.x) + (spPos.y - pos.y) * (spPos.y - pos.y);
+          const prev = bestBySkin.get(sp.skin);
+          if (!prev || distSq < prev.distSq) {
+            bestBySkin.set(sp.skin, { x: spPos.x, y: spPos.y, skin: sp.skin, distSq });
+          }
+        }
+        if (bestBySkin.size > 0) {
+          cachedDots.push({
+            x: pos.x,
+            y: pos.y,
+            color: cand.color,
+            siblings: [...bestBySkin.values()],
+          });
+        }
+      }
+      return cachedDots.length > 0;
     };
 
     const drawMinimapDot = (ctx, x, y, r, skin, color) => {
@@ -5222,93 +5783,23 @@
       ctx.fillStyle = prevStyle;
     };
 
-    const drawSiblingsIfSplitTeammate = (ctx, color, x, y, r) => {
-      const { HEAPU8: bytes, HEAPU32: words, HEAPF32: floats, HEAPF64: doubles } = runtime;
-      if (!bytes || !words || !floats || !doubles ||
-          bytes.length <= ENTITY_CHUNKS_ADDR + 256 || !bytes[WORLD_ACTIVE_ADDR]) {
-        return;
-      }
-      const isSquad = color === SQUAD_COLOR;
-      const matched = findMatchingTeammate(bytes, words, floats, doubles, isSquad, x, y);
-      if (!matched) return;
+    const normalizeDotColor = (style) => {
+      if (typeof style !== 'string') return '';
+      if (style === GUILD_COLOR) return GUILD_COLOR;
+      if (style === SQUAD_COLOR) return SQUAD_COLOR;
+      const s = style.trim().toLowerCase();
+      if (s === GUILD_COLOR || s === 'rgb(31, 219, 222)' || s === 'rgb(31,219,222)') return GUILD_COLOR;
+      if (s === SQUAD_COLOR || s === 'rgb(255, 148, 201)' || s === 'rgb(255,148,201)') return SQUAD_COLOR;
+      return '';
+    };
 
-      // Exclude the viewer's own followed and split entities (drawn in yellow natively).
-      const selfEntities = new Set();
-      if (words[VIEW_COUNT_ADDR >>> 2]) {
-        const viewList = words[VIEW_DATA_ADDR >>> 2];
-        const view = viewList && viewList + 4 <= bytes.length ? words[viewList >>> 2] : 0;
-        if (view && view + 92 <= bytes.length) {
-          const follow = words[(view + 12) >>> 2];
-          if (follow) selfEntities.add(follow);
-          const splitCount = words[(view + 80) >>> 2];
-          const splitData = words[(view + 88) >>> 2];
-          if (splitCount > 0 && splitCount <= 8 && splitData && splitData + splitCount * 12 <= bytes.length) {
-            for (let i = 0; i < splitCount; ++i) {
-              const e = words[(splitData + i * 12) >>> 2];
-              if (e) selfEntities.add(e);
-            }
-          }
-        }
-      }
-      if (selfEntities.has(matched.entity)) return;
-
-      const nameCount = words[NAME_COUNT_ADDR >>> 2];
-      const nameData = words[NAME_DATA_ADDR >>> 2];
-      const playerCount = words[PLAYER_COUNT_ADDR >>> 2];
-      const playerData = words[PLAYER_DATA_ADDR >>> 2];
-      if (!nameCount || !nameData || !playerCount || !playerData) return;
-
-      const entityNames = new Map();
-      for (let i = 0; i < nameCount; ++i) {
-        const comp = words[(nameData + i * 4) >>> 2];
-        if (!comp || comp + 24 > bytes.length) continue;
-        const ent = words[comp >>> 2];
-        if (!ent) continue;
-        entityNames.set(ent, readNativeString(bytes, words, comp + 12));
-      }
-      const matchedName = entityNames.get(matched.entity) || matched.fallbackName;
-      if (!matchedName) return;
-
-      const isTwoPart = matched.skin === 9 || matched.skin === 10;
-      const minSkin = isTwoPart ? 9 : 11;
-      const maxSkin = isTwoPart ? 10 : 13;
-      // Skip sibling skins already represented natively in SQUAD[0..3] / GUILD[0..99]
-      // so parts projected directly into spare squad slots are never double-drawn.
-      const drawnSkins = new Set([matched.skin]);
-      for (const nativeEnt of matched.nativeEntities) {
-        if (nativeEnt === matched.entity || selfEntities.has(nativeEnt)) continue;
-        if (entityNames.get(nativeEnt) !== matchedName) continue;
-        const pc = words[(nativeEnt + 68) >>> 2];
-        if (pc && pc + 20 <= bytes.length) {
-          drawnSkins.add(bytes[pc + 16]);
-        }
-      }
-      const bestBySkin = new Map();
-
-      for (let i = 0; i < playerCount; ++i) {
-        const playerComp = words[(playerData + i * 4) >>> 2];
-        if (!playerComp || playerComp + 20 > bytes.length) continue;
-        const ent = words[playerComp >>> 2];
-        if (!ent || ent === matched.entity || selfEntities.has(ent) ||
-            matched.nativeEntities.has(ent)) continue;
-        const skin = bytes[playerComp + 16];
-        if (skin < minSkin || skin > maxSkin || drawnSkins.has(skin)) continue;
-        if (entityNames.get(ent) !== matchedName) continue;
-        const pos = readEntityPos(bytes, words, floats, doubles, ent);
-        if (!pos) continue;
-        const distSq = (pos.x - x) * (pos.x - x) + (pos.y - y) * (pos.y - y);
-        const prev = bestBySkin.get(skin);
-        if (!prev || distSq < prev.distSq) {
-          bestBySkin.set(skin, { x: pos.x, y: pos.y, skin, distSq });
-        }
-      }
-
-      if (bestBySkin.size === 0) return;
+    const renderMatchedSiblings = (ctx, siblings, r, color) => {
       reentrant = true;
       sharedCanvasPath.enterReentrant();
       try {
-        for (const sibling of bestBySkin.values()) {
-          drawMinimapDot(ctx, sibling.x, sibling.y, r, sibling.skin, color);
+        for (let i = 0; i < siblings.length; ++i) {
+          const s = siblings[i];
+          drawMinimapDot(ctx, s.x, s.y, r, s.skin, color);
         }
       } finally {
         reentrant = false;
@@ -5316,45 +5807,65 @@
       }
     };
 
-    proto.arc = function (x, y, radius, startAngle, endAngle, anticlockwise) {
-      if (!reentrant && this.canvas?.id === 'canvas') {
-        lastArcCtx = this;
-        lastArcX = x;
-        lastArcY = y;
-        lastArcR = radius;
+    canvasHooks.callbacks.minimapArc = (ctx, x, y, radius) => {
+      if (reentrant) return;
+      lastArcCtx = ctx;
+      lastArcX = x;
+      lastArcY = y;
+      lastArcR = radius;
+    };
+
+    canvasHooks.callbacks.minimapFill = (ctx) => {
+      if (reentrant || ctx !== lastArcCtx) return;
+      const x = lastArcX;
+      const y = lastArcY;
+      const r = lastArcR;
+      lastArcCtx = null;
+      if (!(r > 0) || !Number.isFinite(r)) return;
+
+      if (!cacheBuilt) {
+        // Synchronous unit-test fallback before first preMainLoop(): only read
+        // fillStyle on demand, then populate cache once from live WASM memory.
+        const color = normalizeDotColor(ctx.fillStyle);
+        if (!color) return;
+        const worldActive = runtime?.HEAPU8?.[WORLD_ACTIVE_ADDR] || 0;
+        if (!refreshCache(worldActive)) return;
+        cacheBuilt = false;
+        for (let i = 0; i < cachedDots.length; ++i) {
+          const entry = cachedDots[i];
+          if (entry.color === color &&
+              Math.abs(entry.x - x) <= 1.5 && Math.abs(entry.y - y) <= 1.5) {
+            renderMatchedSiblings(ctx, entry.siblings, r, color);
+            return;
+          }
+        }
+        return;
       }
-      return origArc.call(this, x, y, radius, startAngle, endAngle, anticlockwise);
-    };
 
-    const normalizeDotColor = (style) => {
-      if (typeof style !== 'string') return '';
-      const s = style.trim().toLowerCase();
-      if (s === GUILD_COLOR || s === 'rgb(31, 219, 222)' || s === 'rgb(31,219,222)') return GUILD_COLOR;
-      if (s === SQUAD_COLOR || s === 'rgb(255, 148, 201)' || s === 'rgb(255,148,201)') return SQUAD_COLOR;
-      return '';
-    };
-
-    proto.fill = function (...args) {
-      const result = origFill.apply(this, args);
-      if (!reentrant && args.length === 0 && this === lastArcCtx && this.canvas?.id === 'canvas') {
-        const color = normalizeDotColor(this.fillStyle);
-        if (color && Number.isFinite(lastArcR) && lastArcR > 0) {
-          const x = lastArcX;
-          const y = lastArcY;
-          const r = lastArcR;
-          lastArcCtx = null;
-          drawSiblingsIfSplitTeammate(this, color, x, y, r);
+      // Live gameplay fast path: check exact coordinates against 1-4 cached
+      // split teammates BEFORE reading ctx.fillStyle (zero DOM gets on world circles!).
+      for (let i = 0; i < cachedDots.length; ++i) {
+        const entry = cachedDots[i];
+        if (Math.abs(entry.x - x) <= 1.5 && Math.abs(entry.y - y) <= 1.5) {
+          if (normalizeDotColor(ctx.fillStyle) === entry.color) {
+            renderMatchedSiblings(ctx, entry.siblings, r, entry.color);
+          }
+          return;
         }
       }
-      return result;
     };
+
+    return refreshCache;
   }
-  installSplitTeammateMinimapSync();
+  const refreshSplitMinimapCache = installSplitTeammateMinimapSync();
 
   const preMainLoop = runtime.preMainLoop;
   runtime.preMainLoop = function (...args) {
     // f665/f3618 read this native Skip flag; f1535 clears it on account reset.
     runtime.HEAPU8[4663825] = 1;
+    const worldActive = runtime.HEAPU8 && runtime.HEAPU8.length > 5440332 ? runtime.HEAPU8[5440332] : 0;
+    const wantMinimap = refreshSplitMinimapCache(worldActive);
+    canvasHooks.syncFrame(worldActive, performance.now(), wantMinimap);
     syncPassiveMimics();
     syncShopPricing();
     syncSuperCraftChatEntries();
@@ -5422,6 +5933,7 @@
       pendingDiscovery = undefined;
       attempts = 0;
       discoveryStatus('');
+      resetReportedClientLang?.();
     }
     mapped.protocol = local.protocol === 'https:' ? 'wss:' : 'ws:';
     observe({ kind: 'socket', original: value, mapped: mapped.href });
