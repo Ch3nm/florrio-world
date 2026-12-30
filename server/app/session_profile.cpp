@@ -584,6 +584,7 @@ void Sessions::refresh_admin_ban(const std::string& identity) {
     state->ban_until = until;
     state->ban_profile_pending = true;
     state->ban_applied = false;
+    state->banned_request_strikes = 0;
   }
 }
 
@@ -723,6 +724,26 @@ Sessions::AdminActionOutcome Sessions::kick_admin_player(const std::string& iden
   return {true, {}, closed, state && state->world ? state->world->map().map_id() : std::string{}};
 }
 
+std::size_t Sessions::kick_banned_players() {
+  const auto now = unix_seconds();
+  const auto online_ids = online_identities();
+  std::size_t kicked = 0;
+  for (const auto& identity : online_ids) {
+    const auto until = guests_.ban_until(identity, now);
+    if (!until || *until <= now) continue;
+    if (const auto found = by_identity_.find(identity); found != by_identity_.end()) {
+      if (const auto state = found->second.lock()) {
+        if (!lifecycle_hooks_.kick_account) {
+          state->connections.clear();
+        }
+      }
+    }
+    const auto outcome = kick_admin_player(identity, "Banned account disconnected");
+    if (outcome.ok) ++kicked;
+  }
+  return kicked;
+}
+
 Sessions::AdminActionOutcome Sessions::kill_admin_player(const std::string& identity) {
   const auto state = online(identity);
   if (!state || !state->world || !state->playing) {
@@ -796,6 +817,7 @@ bool Session::update_ban() {
   if (*state_->ban_until <= sessions_.unix_seconds()) {
     state_->ban_until.reset();
     state_->ban_profile_pending = true;
+    state_->banned_request_strikes = 0;
     return false;
   }
   if (!state_->ban_applied) {

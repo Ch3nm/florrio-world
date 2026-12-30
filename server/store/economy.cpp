@@ -1244,8 +1244,11 @@ EconomyResult Guests::craft(const std::string& token, const std::string& key, st
   // Reuse failed attempts' survivors until fewer than five selected copies remain;
   // command 34 reports the aggregate output and loss (e.g. 36 -> 2 outputs, 35 loss).
   // Each attempt draws independently, after the replay and ownership checks.
-  // Square (type 4) crafts with a guaranteed 100% success rate across all rarities.
-  const auto chance = type == 4 ? 1.0 : craft_chances[static_cast<std::size_t>(rarity)];
+  // Square (type 4) crafts with a guaranteed 100% success rate across all rarities;
+  // Blood Sacrifice (type 108) Super -> Eternal (rarity 7) also crafts at 100%.
+  const auto chance = (type == 4 || (type == 108 && rarity == 7))
+                          ? 1.0
+                          : craft_chances[static_cast<std::size_t>(rarity)];
   while (selected - result.consumed >= 5) {
     const auto roll = next_roll();
     if (!std::isfinite(roll.value) || roll.value < 0 || roll.value >= 1 || roll.failure_loss < 1 ||
@@ -1367,7 +1370,9 @@ NpcResult Guests::oracle_craft(const std::string& token, const std::string& key,
   if (const auto replay = write.replay()) return *replay;
   if (!has_profile(db_, token)) return reject_npc("unknown-account");
   if (read_npc_status(db_, token, now).oracle_ready_at > now) return reject_npc("oracle-cooldown");
-  const auto cost = type == 4 ? 5u : core::oracle_costs[static_cast<std::size_t>(rarity)];
+  const auto cost = (type == 4 || (type == 108 && rarity == 7))
+                        ? 5u
+                        : core::oracle_costs[static_cast<std::size_t>(rarity)];
   if (free_materials(db_, token, type, rarity) < cost) return reject_npc("insufficient-materials");
   const auto output = owned(db_, token, type, rarity + 1);
   if (!inventory_can_add(db_, token, type, rarity + 1, 1)) return reject_npc("inventory-overflow");

@@ -552,6 +552,20 @@ void equipment_and_crafting(const std::filesystem::path& path) {
       require(sq.committed && sq.success && sq.produced == 1 && sq.consumed == 5,
               "Square crafting must succeed 100% of the time at every rarity");
     }
+    // Blood Sacrifice (petal type 108) Super -> Eternal (rarity 7) must craft at 100%,
+    // while lower rarities (e.g. Ultra -> Super, rarity 6) keep standard odds.
+    require(guests.pickup(token, "sac-seed-s", 108, 7, 5).committed &&
+                guests.pickup(token, "sac-seed-u", 108, 6, 5).committed,
+            "Cannot seed Blood Sacrifice craft materials");
+    const auto sac_super =
+        guests.craft(token, "sac-craft-s", 108, 7, 5, 5, fixed_craft_roll(0.999999, 4));
+    const auto sac_ultra_fail =
+        guests.craft(token, "sac-craft-u-fail", 108, 6, 5, 5, fixed_craft_roll(0.5, 1));
+    require(sac_super.committed && sac_super.success && sac_super.produced == 1 &&
+                sac_super.consumed == 5 && item_count(guests, token, 108, 8) == 1 &&
+                sac_ultra_fail.committed && !sac_ultra_fail.success &&
+                sac_ultra_fail.consumed == 1,
+            "Super Blood Sacrifice must craft to Eternal at 100% while Ultra keeps normal odds");
 
     Database control(path);
     control.execute("CREATE TRIGGER fail_economy BEFORE UPDATE OF version ON profiles "

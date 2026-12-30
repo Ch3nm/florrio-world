@@ -226,8 +226,13 @@ struct Client {
     std::uint32_t component{};
     while (const auto delta = reader.varuint() ^ tags::xor_mask) {
       component += delta;
-      require(component == entity_component::marker, "Unexpected sparse component");
-      entity.target_dummy = true;
+      require(component == entity_component::marker || component == entity_component::squad ||
+                  component == entity_component::guild ||
+                  component == entity_component::admin_channels,
+              "Unexpected sparse component");
+      if (component == entity_component::marker) {
+        entity.target_dummy = true;
+      }
     }
     std::uint32_t field{};
     for (;;) {
@@ -5758,13 +5763,15 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   step_both();
   step_both();
 
-  // Form a squad first so we verify equipping Soul Splitter leaves the squad.
+  // Form a squad first so we verify default allow_split_squads=true keeps split players in the squad
+  // and split_single_squad_slot=true counts split parts as 1 slot.
   player_a.send(requests({{seq_a++, client_command::squad_invite,
                            wire::Writer{}.cstring("SplitBeta").bytes}}));
   player_b.send(requests({{seq_b++, client_command::squad_accept, {}}}));
   step_both();
 
-  // 1. Equip Super Soul Splitter in slot 0 -> splits into 2 parts + projects field 48.
+  // 1. Equip Super Soul Splitter in slot 0 -> splits into 2 parts + projects field 48,
+  //    stays in squad by default, and projects BOTH split bodies to squadmate for minimap.
   player_a.send(requests({{seq_a++, client_command::equip_from_inventory,
                            wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
   step_both();
@@ -5782,23 +5789,135 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   require(player_a.entities.at(handle_part0).flower_skin == 9 &&
               player_a.entities.at(handle_part1).flower_skin == 10,
           "Super Soul Splitter must set native field 7 skins 9 and 10 for its two fractured halves");
+  require(sessions.reward_squad(acc_a).size() == 2,
+          "Split player must stay in squad when allow_split_squads=true (default)");
+  {
+    // Verify squadmate B sees both fractured skins (9 and 10) for minimap rendering.
+    bool saw_skin9 = false, saw_skin10 = false;
+    for (const auto& [h, ent] : player_b.entities) {
+      (void)h;
+      if (ent.flower_skin == 9) saw_skin9 = true;
+      if (ent.flower_skin == 10) saw_skin10 = true;
+    }
+    require(saw_skin9 && saw_skin10,
+            "Squadmate must receive both split sibling bodies (skins 9 & 10) for minimap sync");
+  }
 
-  // Squad invites in both directions must fail with native localized keys 538 & 539.
-  player_a.localized_notices.clear();
-  player_b.localized_notices.clear();
-  player_a.send(requests({{seq_a++, client_command::squad_invite,
-                           wire::Writer{}.cstring("SplitBeta").bytes}}));
-  player_b.send(requests({{seq_b++, client_command::squad_invite,
-                           wire::Writer{}.cstring("SplitAlpha").bytes}}));
-  step_both();
-  require(std::ranges::any_of(player_a.localized_notices, [](const auto& n) {
-            return n.first == wire::chat_key_id("Chat/Squad/Error/SplittedCannotSquad");
-          }),
-          "Split player inviting to squad must receive SplittedCannotSquad (538)");
-  require(std::ranges::any_of(player_b.localized_notices, [](const auto& n) {
-            return n.first == wire::chat_key_id("Chat/Squad/Error/CannotInviteSplitted");
-          }),
-          "Inviting a split player to squad must receive CannotInviteSplitted (539)");
+  // Verify single-slot accounting (4 players including split player A fit in 1 squad)
+  // AND live Admin tuning toggles (split_single_squad_slot=false, allow_split_squads=false).
+  {
+    Client player_c(sessions), player_d(sessions);
+    player_c.identify();
+    player_d.identify();
+    player_c.receipt(player_c.tick);
+    player_d.receipt(player_d.tick);
+    guests.record_mob_defeat(player_c.identity, "splitter-xp-c", 1, 0, 500000);
+    guests.record_mob_defeat(player_d.identity, "splitter-xp-d", 1, 0, 500000);
+    sessions.refresh_admin_profile(player_c.identity);
+    sessions.refresh_admin_profile(player_d.identity);
+    std::uint32_t seq_c = 1, seq_d = 1;
+    player_c.send(requests({
+        {seq_c++, client_command::nickname, wire::Writer{}.cstring("SplitGamma").bytes},
+        {seq_c++, client_command::ready, {1}},
+    }));
+    player_d.send(requests({
+        {seq_d++, client_command::nickname, wire::Writer{}.cstring("SplitDelta").bytes},
+        {seq_d++, client_command::ready, {1}},
+    }));
+    const auto step_all = [&] {
+      world.step(0.04);
+      player_a.publish();
+      player_b.publish();
+      player_c.publish();
+      player_d.publish();
+      player_a.receipt(player_a.tick);
+      player_b.receipt(player_b.tick);
+      player_c.receipt(player_c.tick);
+      player_d.receipt(player_d.tick);
+    };
+    step_all();
+    player_a.send(requests({{seq_a++, client_command::squad_invite,
+                             wire::Writer{}.cstring("SplitGamma").bytes}}));
+    player_c.send(requests({{seq_c++, client_command::squad_accept, {}}}));
+    step_all();
+    player_a.send(requests({{seq_a++, client_command::squad_invite,
+                             wire::Writer{}.cstring("SplitDelta").bytes}}));
+    player_d.send(requests({{seq_d++, client_command::squad_accept, {}}}));
+    step_all();
+    require(sessions.reward_squad(acc_a).size() == 4,
+            "With split_single_squad_slot=true, a split player occupies 1 slot so 4 players fit");
+
+    // Promote accounts temporarily in the test database to test live Admin tuning toggles.
+    {
+      sqlite3* fixture{};
+      require(sqlite3_open(database.string().c_str(), &fixture) == SQLITE_OK,
+              "Open database for admin promotion");
+      const auto rc =
+          sqlite3_exec(fixture, "UPDATE guests SET is_admin=1", nullptr, nullptr, nullptr);
+      sqlite3_close(fixture);
+      require(rc == SQLITE_OK, "Promote admin for tuning test");
+    }
+    auto apply_tuning = [&](const core::GameplayTuning& next_tuning, const char* label) {
+      const auto s = guests.world_settings(false);
+      require(guests
+                  .admin_update_settings(player_a.identity, s.version, s.allow_guests,
+                                         s.base_drop_multiplier, std::nullopt, std::nullopt,
+                                         std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                         std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                         std::nullopt, std::nullopt, next_tuning)
+                  .committed,
+              label);
+      sessions.reload_gameplay_tuning();
+    };
+    auto tuning = guests.world_settings(false).gameplay_tuning;
+    tuning.split_single_squad_slot = false;
+    apply_tuning(tuning, "Update split_single_squad_slot=false");
+    step_all();
+    // Squad had 4 players with A costing 2 slots (total 5 > 4), so reconcile_squads must trim A.
+    require(sessions.reward_squad(acc_a).empty() &&
+                sessions.reward_squad(player_b.session.account()).size() == 3,
+            "Disabling split_single_squad_slot live must trim overflowing split member from 4-player squad");
+    // Now B/C/D have 3 slots; inviting split player A (2 slots -> 3+2=5 > 4) must fail as full!
+    player_b.localized_notices.clear();
+    player_b.send(requests({{seq_b++, client_command::squad_invite,
+                             wire::Writer{}.cstring("SplitAlpha").bytes}}));
+    step_all();
+    require(std::ranges::any_of(player_b.localized_notices, [](const auto& n) {
+              return n.first == wire::chat_key_id("Chat/CommandError/SquadFull");
+            }),
+            "With split_single_squad_slot=false, inviting a 2-part split player into a 3-slot squad must fail as full");
+
+    // Disable allow_split_squads live -> invites in both directions must fail with native keys 538 & 539.
+    tuning = guests.world_settings(false).gameplay_tuning;
+    tuning.allow_split_squads = false;
+    tuning.split_single_squad_slot = true;
+    apply_tuning(tuning, "Update allow_split_squads=false");
+    player_a.localized_notices.clear();
+    player_b.localized_notices.clear();
+    player_a.send(requests({{seq_a++, client_command::squad_invite,
+                             wire::Writer{}.cstring("SplitBeta").bytes}}));
+    player_b.send(requests({{seq_b++, client_command::squad_invite,
+                             wire::Writer{}.cstring("SplitAlpha").bytes}}));
+    step_all();
+    require(std::ranges::any_of(player_a.localized_notices, [](const auto& n) {
+              return n.first == wire::chat_key_id("Chat/Squad/Error/SplittedCannotSquad");
+            }),
+            "When allow_split_squads=false, split player inviting to squad must receive SplittedCannotSquad (538)");
+    require(std::ranges::any_of(player_b.localized_notices, [](const auto& n) {
+              return n.first == wire::chat_key_id("Chat/Squad/Error/CannotInviteSplitted");
+            }),
+            "When allow_split_squads=false, inviting a split player to squad must receive CannotInviteSplitted (539)");
+
+    // Restore defaults (allow_split_squads=true, split_single_squad_slot=true) and leave squad on B/C/D.
+    tuning = guests.world_settings(false).gameplay_tuning;
+    tuning.allow_split_squads = true;
+    tuning.split_single_squad_slot = true;
+    apply_tuning(tuning, "Restore split squad defaults");
+    player_b.send(requests({{seq_b++, client_command::squad_leave, {}}}));
+    player_c.send(requests({{seq_c++, client_command::squad_leave, {}}}));
+    player_d.send(requests({{seq_d++, client_command::squad_leave, {}}}));
+    step_all();
+  }
 
   // 2. Equip Mimic in slot 1 (after Splitter in slot 0) -> Mimic must NOT copy Splitter.
   player_a.send(requests({{seq_a++, client_command::equip_from_inventory,

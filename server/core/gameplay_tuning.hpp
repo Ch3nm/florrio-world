@@ -95,6 +95,10 @@ struct GameplayTuning {
   bool custom_priced_petals_in_random_shop{false};
   // Natural spawn anti-face-spawn exclusion radius (units) around living players.
   double spawn_exclusion_radius{500.0};
+  // Allow players using Soul Splitter to form, join, merge, auto-join, and remain in squads.
+  bool allow_split_squads{true};
+  // Count a split player's multiple bodies (2 or 3 parts) as a single squad slot.
+  bool split_single_squad_slot{true};
   // Per-zone spawn overrides keyed by stable spawn area id (e.g. "ant_hell/4/72").
   std::map<std::string, SpawnZoneOverride> spawn_zone_overrides;
 
@@ -132,6 +136,8 @@ struct GameplayTuning {
     tuning.shop_petal_multipliers.clear();
     tuning.custom_priced_petals_in_random_shop = false;
     tuning.spawn_exclusion_radius = 500.0;
+    tuning.allow_split_squads = false;
+    tuning.split_single_squad_slot = true;
     return tuning;
   }
 
@@ -293,6 +299,8 @@ struct GameplayTuning {
            ",\"customPricedPetalsInRandomShop\":" +
            (custom_priced_petals_in_random_shop ? "true" : "false") +
            ",\"spawnExclusionRadius\":" + num(spawn_exclusion_radius) +
+           ",\"allowSplitSquads\":" + (allow_split_squads ? "true" : "false") +
+           ",\"splitSingleSquadSlot\":" + (split_single_squad_slot ? "true" : "false") +
            ",\"spawnZoneOverrides\":" + zones + "}";
   }
 
@@ -414,6 +422,12 @@ struct GameplayTuning {
       }
       if (const auto* v = object.find("spawnExclusionRadius")) {
         base.spawn_exclusion_radius = v->as_number();
+      }
+      if (const auto* v = object.find("allowSplitSquads")) {
+        base.allow_split_squads = v->as_bool();
+      }
+      if (const auto* v = object.find("splitSingleSquadSlot")) {
+        base.split_single_squad_slot = v->as_bool();
       }
       if (const auto* v = object.find("spawnZoneOverrides")) {
         if (!v->is_object()) return std::nullopt;

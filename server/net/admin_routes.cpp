@@ -17,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace florr::net {
 namespace {
@@ -158,15 +159,32 @@ std::string truncate_utf8(std::string_view text, std::size_t max_bytes) {
   return std::string(text.substr(0, end)) + "…";
 }
 
+std::string cached_public_account_id(const std::string& account) {
+  static std::mutex mutex;
+  static std::unordered_map<std::string, std::string> cache;
+  {
+    std::lock_guard lock(mutex);
+    if (const auto it = cache.find(account); it != cache.end()) {
+      return it->second;
+    }
+  }
+  auto hashed = store::public_account_id(account);
+  std::lock_guard lock(mutex);
+  if (cache.size() >= 200000) cache.clear();
+  cache.emplace(account, hashed);
+  return hashed;
+}
+
 std::string user_json(const store::AdminUser& user, const app::Sessions& sessions,
                       const core::Progression& progression) {
   const auto now = sessions.unix_seconds();
   const auto map = sessions.online_map(user.account);
+  const bool playing = map && sessions.online_playing(user.account);
   const auto spam = sessions.chat_spam_summary(user.account);
   const bool banned = user.ban_until > now;
   const bool permanent = user.ban_until == std::numeric_limits<std::int64_t>::max();
   const bool hel_confined = user.hel_until > now;
-  return "{\"id\":" + core::quote_json(store::public_account_id(user.account)) +
+  return "{\"id\":" + core::quote_json(cached_public_account_id(user.account)) +
          ",\"name\":" + core::quote_json(user.name) +
          ",\"createdAt\":" + core::quote_json(user.created_at) +
          ",\"isAdmin\":" + (user.administrator ? "true" : "false") +
@@ -182,6 +200,7 @@ std::string user_json(const store::AdminUser& user, const app::Sessions& session
          (hel_confined ? std::to_string(static_cast<std::int64_t>(std::ceil(user.hel_until)))
                        : "null") +
          ",\"online\":" + (map ? "true" : "false") +
+         ",\"playing\":" + (playing ? "true" : "false") +
          ",\"map\":" + core::quote_json(map ? *map : user.map_id) + ",\"guild\":" +
          (user.guild_id.empty() ? "null"
                                 : "{\"id\":" + core::quote_json(user.guild_id) +
@@ -713,6 +732,11 @@ AccountResponse public_shop_pricing(store::Guests& guests, const world::WorldCat
     if (i) out += ',';
     out += std::to_string(tuning.shop_rarity_base_prices[i]);
   }
+  out += "],\"craftChances\":[";
+  for (std::size_t i = 0; i < tuning.craft_chances.size(); ++i) {
+    if (i) out += ',';
+    out += format_shop_number(tuning.craft_chances[i]);
+  }
   out += "],\"petalMultipliers\":{";
   bool first = true;
   for (const auto& petal : catalog.petals()) {
@@ -899,14 +923,19 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
                   ",\"bugRewardPool\":" + inventory_json(settings.bug_reward_pool) + "}"};
     }
     if (route == "/world/admin/users") {
-      std::string result = "{\"users\":[";
-      for (const auto& user : guests.admin_users()) {
+      const auto users = guests.admin_users();
+      const auto progression = guests.progression();
+      std::string result;
+      result.reserve(users.size() * 340 + 32);
+      result += "{\"users\":[";
+      for (const auto& user : users) {
         if (result.back() != '[') {
           result += ',';
         }
-        result += user_json(user, sessions, guests.progression());
+        result += user_json(user, sessions, progression);
       }
-      return {200, result + "]}"};
+      result += "]}";
+      return {200, std::move(result)};
     }
     if (route == "/world/admin/audit") {
       std::size_t limit = 100;
@@ -984,6 +1013,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   const bool server_restart = route == "/world/admin/server/restart" && method == "POST";
   const bool server_shutdown = route == "/world/admin/server/shutdown" && method == "POST";
   const bool server_cancel = route == "/world/admin/server/cancel-restart" && method == "POST";
+  const bool server_kick_banned = route == "/world/admin/server/kick-banned" && method == "POST";
   constexpr std::string_view map_prefix = "/world/admin/maps/";
   constexpr std::string_view clear_mobs_suffix = "/clear-mobs";
   constexpr std::string_view clear_drops_suffix = "/clear-drops";
@@ -1046,9 +1076,9 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       route.size() > user_prefix.size() + reset_talents_suffix.size();
   if (method != "PATCH" && method != "PUT" && !notice && !spawn && !bulk_grant && !release_hel &&
       !broadcast_grant && !broadcast_level && !batch_ban && !audit_undo && !refresh_shop &&
-      !server_restart && !server_shutdown && !server_cancel && !map_clear_mobs &&
-      !map_clear_drops && !map_heal_all && !map_shift && !map_trim_spawn && !user_kick &&
-      !user_kill && !user_heal && !user_teleport && !user_reset_talents) {
+      !server_restart && !server_shutdown && !server_cancel && !server_kick_banned &&
+      !map_clear_mobs && !map_clear_drops && !map_heal_all && !map_shift && !map_trim_spawn &&
+      !user_kick && !user_kill && !user_heal && !user_teleport && !user_reset_talents) {
     return error(405, "method-not-allowed");
   }
   if (audit_undo) {
@@ -1270,6 +1300,19 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       const auto audit = guests.admin_record_audit(
           actor, "server_cancel", "取消计划中的服务器重启/关闭", "server", "服务器", false, "");
       return {200, "{\"cancelled\":true,\"auditId\":" + std::to_string(audit.audit_id) + "}"};
+    }
+    if (server_kick_banned) {
+      const auto kicked = sessions.kick_banned_players();
+      std::int64_t audit_id = 0;
+      if (kicked > 0) {
+        const auto audit = guests.admin_record_audit(
+            actor, "kick",
+            "一键踢出已封禁在线连接（共 " + std::to_string(kicked) + " 个账号）", "batch",
+            std::to_string(kicked) + " 个已封禁账号", false, "");
+        audit_id = audit.audit_id;
+      }
+      return {200, "{\"kicked\":" + std::to_string(kicked) +
+                       ",\"auditId\":" + std::to_string(audit_id) + "}"};
     }
     if (map_clear_mobs || map_clear_drops || map_heal_all || map_shift || map_spawn_areas_put ||
         map_trim_spawn) {
@@ -1597,8 +1640,12 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
           if (result.error == "empty-update") return error(409, result.error);
           return error(400, result.error);
         }
+        const bool is_ban_action = !duration_seconds || *duration_seconds > 0;
         for (const auto& token : result.affected_tokens) {
           sessions.refresh_admin_ban(token);
+          if (is_ban_action) {
+            sessions.kick_admin_player(token, "Banned by administrator");
+          }
         }
         return {200, "{\"saved\":true,\"affectedAccounts\":" +
                          std::to_string(result.affected_accounts) +

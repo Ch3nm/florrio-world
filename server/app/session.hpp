@@ -112,6 +112,7 @@ struct LogicalSession {
   std::uint64_t chat_messages{}, social_dropped{};
   std::uint64_t chat_spam_hits{};
   std::uint32_t social_sec_count{}, social_peak_per_sec{};
+  std::uint32_t banned_request_strikes{};
   std::chrono::steady_clock::time_point social_sec_start{};
   auth::Challenge passkey_challenge;
   std::uint32_t epoch{}, world_tick{}, last_confirmed_tick{}, request_ack{}, reliable_sequence{2};
@@ -445,6 +446,7 @@ class Sessions {
   [[nodiscard]] std::vector<core::AccountId> reward_squad(core::AccountId account) const;
   [[nodiscard]] std::uint32_t drop_multiplier(core::AccountId account) const;
   [[nodiscard]] std::optional<std::string> online_map(const std::string& identity) const;
+  [[nodiscard]] bool online_playing(const std::string& identity) const;
   [[nodiscard]] std::vector<std::string> online_identities() const;
   struct ChatSpamSummary {
     std::uint64_t chat_messages{};
@@ -473,6 +475,7 @@ class Sessions {
     std::string map_id;
   };
   AdminActionOutcome kick_admin_player(const std::string& identity, std::string_view reason);
+  std::size_t kick_banned_players();
   AdminActionOutcome kill_admin_player(const std::string& identity);
   AdminActionOutcome heal_admin_player(const std::string& identity);
   AdminActionOutcome teleport_admin_player(const std::string& identity, const std::string& map_id,
@@ -652,6 +655,10 @@ class Sessions {
   std::size_t broadcast_chat(const Bytes& command, std::uint32_t copies = 1);
   world::WorldInstance* social_world(const LogicalSession& state) const;
   world::WorldInstance* squad_scope(world::WorldInstance* instance) const;
+  bool allow_split_squads() const;
+  bool split_single_squad_slot() const;
+  std::size_t squad_member_slots(const std::string& identity) const;
+  std::size_t squad_total_slots(const Squad& squad) const;
   bool squad_eligible(const LogicalSession& state) const;
   std::vector<std::string> squad_roster(const LogicalSession& state) const;
   std::vector<core::AccountId> squad_map_members(const LogicalSession& state) const;

@@ -30,6 +30,7 @@ void Sessions::reload_gameplay_tuning() {
       if (instance != world_) instance->share_spawn_settings(*world_);
     }
   }
+  reconcile_squads();
 }
 
 namespace {

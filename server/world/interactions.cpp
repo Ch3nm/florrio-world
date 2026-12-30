@@ -37,11 +37,13 @@ bool InteractionRules::squadmates(core::AccountId first, core::AccountId second)
   if (!world_.squad_handler_) {
     return false;
   }
-  auto [entry, inserted] = squads_.try_emplace(first);
+  const auto first_owner = world_.owner_account(first);
+  const auto second_owner = world_.owner_account(second);
+  auto [entry, inserted] = squads_.try_emplace(first_owner);
   if (inserted) {
-    entry->second = world_.squad_for(first);
+    entry->second = world_.squad_for(first_owner);
   }
-  return std::ranges::find(entry->second, second) != entry->second.end();
+  return std::ranges::find(entry->second, second_owner) != entry->second.end();
 }
 
 bool InteractionRules::corrupted(core::LifeId life) const {

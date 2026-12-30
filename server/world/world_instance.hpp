@@ -1007,10 +1007,11 @@ class WorldInstance {
   SquadHandler loot_squad_reader_;
   bool squad_snapshot_{};
   std::vector<core::AccountId> squad_for(core::AccountId account) const {
+    const auto owner = owner_account(account);
     if (squad_snapshot_) {
-      return squad_handler_(account);
+      return squad_handler_(owner);
     }
-    return external_call([&] { return squad_handler_(account); });
+    return external_call([&] { return squad_handler_(owner); });
   }
   DropMultiplierHandler drop_multiplier_handler_;
   BaseDropMultiplierHandler base_drop_multiplier_handler_;
