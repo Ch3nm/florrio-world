@@ -27,7 +27,10 @@ double rarity_center(double difficulty) {
     return upper->second;
   }
   if (upper == std::end(centers)) {
-    return centers[std::size(centers) - 1].second;
+    // Continue the 0.05-per-difficulty slope above 75 so Clover luck and positive
+    // zone difficulty offsets reduce Mythic share in Ultra zones, while capping
+    // at 6.45 (~99% Ultra / ~1% Mythic; Super remains bounded by scale_super).
+    return std::min(6.45, centers[std::size(centers) - 1].second + (difficulty - 75.0) * 0.05);
   }
   const auto lower = upper - 1;
   return std::lerp(lower->second, upper->second,
@@ -351,7 +354,7 @@ void WorldInstance::update_spawn_areas() {
         }
         auto weights = slot.rarity_weights;
         if (special) {
-          weights = rarity_weights(difficulty);
+          weights = rarity_weights(std::min(difficulty, 75.0));
         } else if (nearby_luck > 0 && !area.force_rarity) {
           weights = rarity_weights(difficulty + std::log1p(nearby_luck) / std::log(1.3));
           if (super_scale_ > 0) scale_super(weights, super_scale_);
