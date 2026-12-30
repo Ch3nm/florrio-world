@@ -6,6 +6,8 @@ const state = {
   users: [],
   usersPage: 0,
   usersPageSize: 10,
+  selectedUserIds: new Set(),
+  lastFilteredUsers: [],
   maxLevel: 200,
   selfId: '',
   catalog: [],
@@ -17,6 +19,8 @@ const state = {
   shopLive: null,
   shopOffersDraft: [],
   shopPricingDraft: null,
+  shopPriceFilter: 'unpriced',
+  shopSelectedPetalType: 4,
   audit: [],
   opsStatus: null,
   lastBroadcast: null,
@@ -191,6 +195,41 @@ function formatRemainingDuration(untilSeconds) {
 }
 
 /* ==================== USERS ROSTER ==================== */
+function isSpammer(user) {
+  return (user?.chatSpamHits || 0) > 0 || (user?.peakSocialRate || 0) >= 6;
+}
+
+function isUnplayedUser(user) {
+  return user?.hasGameplay === false;
+}
+
+function spamScore(user) {
+  return (user?.peakSocialRate || 0) * 1000 + (user?.chatSpamHits || 0) * 10 + (user?.chatMessages || 0);
+}
+
+function canBatchSelectUser(user) {
+  return Boolean(user && !user.isAdmin && user.id !== state.selfId);
+}
+
+function updateUsersBatchBar() {
+  const bar = $('users-batch-bar');
+  const countEl = $('users-batch-count');
+  const pageCheck = $('users-select-page');
+  const selected = state.selectedUserIds.size;
+  if (bar) bar.hidden = selected === 0;
+  if (countEl) countEl.textContent = `已选 ${selected} 人`;
+  if (pageCheck) {
+    const start = state.usersPage * state.usersPageSize;
+    const pageUsers = state.lastFilteredUsers
+      .slice(start, start + state.usersPageSize)
+      .filter(canBatchSelectUser);
+    const checkedOnPage = pageUsers.filter((u) => state.selectedUserIds.has(u.id)).length;
+    pageCheck.disabled = pageUsers.length === 0;
+    pageCheck.checked = pageUsers.length > 0 && checkedOnPage === pageUsers.length;
+    pageCheck.indeterminate = checkedOnPage > 0 && checkedOnPage < pageUsers.length;
+  }
+}
+
 function syncQuickFilterCards() {
   const onlineOnly = $('online-only').checked;
   const roleFilter = $('users-role-filter')?.value || 'all';
@@ -204,12 +243,19 @@ function syncQuickFilterCards() {
 }
 
 function renderUsers() {
+  const validIds = new Set(state.users.filter(canBatchSelectUser).map((u) => u.id));
+  for (const id of [...state.selectedUserIds]) {
+    if (!validIds.has(id)) state.selectedUserIds.delete(id);
+  }
+
   const query = $('search').value.trim().toLowerCase();
   const onlineOnly = $('online-only').checked;
   const roleFilter = $('users-role-filter')?.value || 'all';
   const sortMode = $('users-sort')?.value || 'default';
   const filtered = state.users.filter((user) => {
     if (onlineOnly && !user.online) return false;
+    if (roleFilter === 'spam' && !isSpammer(user)) return false;
+    if (roleFilter === 'unplayed' && !isUnplayedUser(user)) return false;
     if (roleFilter === 'banned' && !activeBan(user)) return false;
     if (roleFilter === 'hel' && !activeHel(user)) return false;
     if (roleFilter === 'admin' && !user.isAdmin) return false;
@@ -219,7 +265,10 @@ function renderUsers() {
   });
 
   filtered.sort((a, b) => {
-    if (sortMode === 'level-desc') {
+    if (sortMode === 'spam-desc') {
+      const diff = spamScore(b) - spamScore(a);
+      if (diff !== 0) return diff;
+    } else if (sortMode === 'level-desc') {
       if (a.level !== b.level) return b.level - a.level;
     } else if (sortMode === 'level-asc') {
       if (a.level !== b.level) return a.level - b.level;
@@ -233,6 +282,7 @@ function renderUsers() {
     return String(a.name || '').localeCompare(String(b.name || '')) || a.id.localeCompare(b.id);
   });
 
+  state.lastFilteredUsers = filtered;
   const pages = Math.max(1, Math.ceil(filtered.length / state.usersPageSize));
   state.usersPage = Math.min(state.usersPage, pages - 1);
   const start = state.usersPage * state.usersPageSize;
@@ -241,12 +291,23 @@ function renderUsers() {
   const bannedTotal = state.users.filter((user) => activeBan(user)).length;
   const helTotal = state.users.filter((user) => activeHel(user)).length;
   const adminTotal = state.users.filter((user) => user.isAdmin).length;
+  const spamTotal = state.users.filter(isSpammer).length;
+  const unplayedTotal = state.users.filter((user) => isUnplayedUser(user) && !user.isAdmin).length;
   $('total-count').textContent = state.users.length;
   $('online-count').textContent = onlineTotal;
   if ($('banned-count')) $('banned-count').textContent = bannedTotal;
   if ($('admin-count')) $('admin-count').textContent = adminTotal;
+  if ($('users-filter-spam')) {
+    $('users-filter-spam').textContent = spamTotal > 0 ? `仅高频刷屏 / 异常发言 (${spamTotal})` : '仅高频刷屏 / 异常发言';
+  }
+  if ($('users-filter-unplayed')) {
+    $('users-filter-unplayed').textContent = unplayedTotal > 0 ? `仅 0 击杀新号 (${unplayedTotal})` : '仅 0 击杀新号';
+  }
   if ($('users-filter-hel')) {
     $('users-filter-hel').textContent = helTotal > 0 ? `仅地狱禁足 (${helTotal})` : '仅地狱禁足';
+  }
+  if ($('bb-spam-count')) {
+    $('bb-spam-count').textContent = spamTotal > 0 ? `(${spamTotal})` : '';
   }
   const badge = $('tab-online-badge');
   if (badge) {
@@ -262,9 +323,27 @@ function renderUsers() {
     row.dataset.id = user.id;
     row.classList.toggle('selected', state.user?.id === user.id);
     row.addEventListener('click', (event) => {
-      if (event.target.closest('button') || state.saving) return;
+      if (event.target.closest('button, input, label') || state.saving) return;
       selectUser(user.id);
     });
+
+    const selectCell = cell(row, '', 'user-select-col');
+    const check = document.createElement('input');
+    check.type = 'checkbox';
+    check.className = 'user-row-check';
+    const selectable = canBatchSelectUser(user);
+    check.disabled = !selectable;
+    check.checked = selectable && state.selectedUserIds.has(user.id);
+    check.title = selectable ? `勾选 ${user.name || user.id.slice(0, 12)}` : '管理员不可批量封禁';
+    check.setAttribute('aria-label', check.title);
+    check.addEventListener('click', (event) => event.stopPropagation());
+    check.addEventListener('change', () => {
+      if (check.checked) state.selectedUserIds.add(user.id);
+      else state.selectedUserIds.delete(user.id);
+      updateUsersBatchBar();
+    });
+    selectCell.append(check);
+
     const name = cell(row, '');
     const title = document.createElement('span');
     title.className = 'user-name';
@@ -286,6 +365,25 @@ function renderUsers() {
       mark.className = 'hel-mark';
       mark.textContent = '地狱禁足';
       mark.title = `剩余 ${formatRemainingDuration(user.helUntil)}`;
+      title.append(mark);
+    }
+    if (isSpammer(user)) {
+      const mark = document.createElement('span');
+      mark.className = 'spam-mark';
+      const peak = user.peakSocialRate || 0;
+      const hits = user.chatSpamHits || 0;
+      mark.textContent = peak >= 2 && hits > 0
+        ? `刷屏 ${peak}/s · 拦截${hits}`
+        : peak >= 2
+          ? `高频 ${peak}/s`
+          : `限流 ×${hits}`;
+      mark.title = `峰值 ${peak} 条/秒 · 触发限流 ${hits} 次 · 累计聊天 ${user.chatMessages || 0} 条`;
+      title.append(mark);
+    } else if (isUnplayedUser(user) && !user.isAdmin) {
+      const mark = document.createElement('span');
+      mark.className = 'unplayed-mark';
+      mark.textContent = '0 击杀';
+      mark.title = '尚无打怪或经验成长记录';
       title.append(mark);
     }
     const id = document.createElement('span');
@@ -315,11 +413,385 @@ function renderUsers() {
   $('users-page-info').textContent = `第 ${state.usersPage + 1} / ${pages} 页`;
   $('users-previous-page').disabled = state.usersPage === 0;
   $('users-next-page').disabled = state.usersPage === pages - 1;
+  updateUsersBatchBar();
   if (state.user) {
     renderBan();
     renderHel();
   }
 }
+
+async function executeBatchBan(userIds, durationRaw, note, statusId) {
+  const uniqueIds = [...new Set((userIds || []).map((s) => String(s).trim()).filter(Boolean))];
+  if (!uniqueIds.length) {
+    message(statusId, '请先选择或填写至少一位目标玩家。', true);
+    return null;
+  }
+  const isUnban = durationRaw === '0' || durationRaw === 0;
+  const isPermanent = durationRaw === 'permanent' || durationRaw === null;
+  const durationSeconds = isUnban ? 0 : isPermanent ? null : Math.floor(Number(durationRaw));
+  if (!isUnban && !isPermanent && (!Number.isInteger(durationSeconds) || durationSeconds < 1)) {
+    message(statusId, errors['invalid-ban-duration'], true);
+    return null;
+  }
+  const actionLabel = isUnban
+    ? '批量解除封禁'
+    : isPermanent
+      ? '永久封禁'
+      : `限时封禁（${formatRemainingDuration(Date.now() / 1000 + durationSeconds)}）`;
+  const ok = window.confirm(
+    `确定对选中的 ${uniqueIds.length} 个账号执行「${actionLabel}」吗？\n\n管理员账号会自动跳过；被封禁在线账号将立即踢下线，完成后可在「操作记录」中一键撤销。`,
+  );
+  if (!ok) return null;
+  message(statusId, '');
+  try {
+    const body = { userIds: uniqueIds, durationSeconds };
+    if (note) body.note = note;
+    const result = await api('batch-ban', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    const skippedParts = [];
+    if (result.skippedAdmins) skippedParts.push(`跳过管理员 ${result.skippedAdmins} 个`);
+    if (result.missingCount) skippedParts.push(`未匹配 ${result.missingCount} 项`);
+    const skippedNote = skippedParts.length ? `（${skippedParts.join('，')}）` : '';
+    const auditNote = result.auditId ? ` · 记录 #${result.auditId}（可一键撤销）` : '';
+    const text = `${isUnban ? '批量解封' : '批量封禁'}完成：生效 ${result.affectedAccounts} 人${skippedNote}${auditNote}。`;
+    message(statusId, text);
+    toast(text);
+    state.selectedUserIds.clear();
+    updateUsersBatchBar();
+    if (state.user) loadUser(state.user.id);
+    if (state.view === 'audit') loadAudit();
+    await refreshUsers();
+    return result;
+  } catch (error) {
+    message(statusId, error.message, true);
+    toast(error.message, true);
+    return null;
+  }
+}
+
+$('users-select-page')?.addEventListener('change', () => {
+  const checked = Boolean($('users-select-page').checked);
+  const start = state.usersPage * state.usersPageSize;
+  const pageUsers = state.lastFilteredUsers
+    .slice(start, start + state.usersPageSize)
+    .filter(canBatchSelectUser);
+  for (const user of pageUsers) {
+    if (checked) state.selectedUserIds.add(user.id);
+    else state.selectedUserIds.delete(user.id);
+  }
+  renderUsers();
+});
+
+$('users-select-all-filtered')?.addEventListener('click', () => {
+  let added = 0;
+  for (const user of state.lastFilteredUsers) {
+    if (!canBatchSelectUser(user)) continue;
+    if (state.selectedUserIds.size >= 1000) break;
+    if (!state.selectedUserIds.has(user.id)) {
+      state.selectedUserIds.add(user.id);
+      ++added;
+    }
+  }
+  if (state.lastFilteredUsers.filter(canBatchSelectUser).length > 1000) {
+    toast('单次批量操作最多支持 1000 人，已选取前 1000 位筛选结果。');
+  } else if (added > 0) {
+    toast(`已全选当前筛选结果（共 ${state.selectedUserIds.size} 人）。`);
+  }
+  renderUsers();
+});
+
+$('users-select-clear')?.addEventListener('click', () => {
+  state.selectedUserIds.clear();
+  renderUsers();
+});
+
+$('users-batch-ban-btn')?.addEventListener('click', async () => {
+  const btn = $('users-batch-ban-btn');
+  btn.disabled = true;
+  try {
+    await executeBatchBan(
+      [...state.selectedUserIds],
+      $('users-batch-duration')?.value || 'permanent',
+      ($('users-batch-note')?.value || '').trim(),
+      'users-batch-status',
+    );
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('users-batch-unban-btn')?.addEventListener('click', async () => {
+  const btn = $('users-batch-unban-btn');
+  btn.disabled = true;
+  try {
+    await executeBatchBan(
+      [...state.selectedUserIds],
+      '0',
+      ($('users-batch-note')?.value || '').trim(),
+      'users-batch-status',
+    );
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+/* ==================== BATCH BAN DIALOG ==================== */
+const batchBanDialog = $('batch-ban-dialog');
+const bbCheckedIds = new Set();
+let bbOnlySpam = false;
+let bbCurrentMatches = [];
+
+function parseBatchBanRawNames() {
+  const raw = ($('bb-raw-names')?.value || '').trim();
+  if (!raw) return [];
+  return [...new Set(raw.split(/[\r\n,，;；\s]+/).map((s) => s.trim()).filter(Boolean))];
+}
+
+function updateBatchBanSubmitState() {
+  const btn = $('bb-submit');
+  if (!btn) return;
+  const rawCount = parseBatchBanRawNames().length;
+  const total = new Set([...bbCheckedIds, ...parseBatchBanRawNames()]).size;
+  const isUnban = ($('bb-duration')?.value || 'permanent') === '0';
+  btn.disabled = total === 0;
+  btn.classList.toggle('danger', !isUnban);
+  btn.classList.toggle('primary', isUnban);
+  btn.textContent = isUnban
+    ? `确认批量解封${total > 0 ? ` (${total})` : ''}`
+    : `确认批量封禁${total > 0 ? ` (${total})` : ''}`;
+  if (rawCount > 0 && $('bb-match-summary')) {
+    const base = $('bb-match-summary').dataset.base || '';
+    $('bb-match-summary').textContent = `${base} · 手动粘贴 ${rawCount} 项`;
+  }
+}
+
+function renderBatchBanMatches(autoCheck = false) {
+  const listEl = $('bb-match-list');
+  const summaryEl = $('bb-match-summary');
+  if (!listEl || !summaryEl) return;
+
+  const query = ($('bb-query')?.value || '').trim();
+  const onlyUnplayed = Boolean($('bb-only-unplayed')?.checked);
+  const onlyOnline = Boolean($('bb-only-online')?.checked);
+  const onlyUnbanned = Boolean($('bb-only-unbanned')?.checked);
+  const useRegex = Boolean($('bb-use-regex')?.checked);
+
+  let regex = null;
+  if (useRegex && query) {
+    try {
+      regex = new RegExp(query, 'i');
+      message('bb-status', '');
+    } catch {
+      message('bb-status', '正则表达式格式无效，请检查后重试。', true);
+      listEl.replaceChildren();
+      bbCurrentMatches = [];
+      summaryEl.dataset.base = '匹配 0 人';
+      summaryEl.textContent = '匹配 0 人';
+      updateBatchBanSubmitState();
+      return;
+    }
+  } else {
+    message('bb-status', '');
+  }
+
+  const lowerQuery = query.toLowerCase();
+  bbCurrentMatches = state.users
+    .filter((user) => {
+      if (!canBatchSelectUser(user)) return false;
+      if (bbOnlySpam && !isSpammer(user)) return false;
+      if (onlyUnplayed && !isUnplayedUser(user)) return false;
+      if (onlyOnline && !user.online) return false;
+      if (onlyUnbanned && activeBan(user)) return false;
+      if (!query) return true;
+      if (regex) return regex.test(user.name || '') || regex.test(user.id || '');
+      return (user.name || '').toLowerCase().includes(lowerQuery) ||
+        (user.id || '').toLowerCase().includes(lowerQuery);
+    })
+    .sort((a, b) => spamScore(b) - spamScore(a) || (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
+
+  if (autoCheck) {
+    bbCheckedIds.clear();
+    for (const user of bbCurrentMatches.slice(0, 1000)) {
+      bbCheckedIds.add(user.id);
+    }
+  }
+
+  const checkedInMatches = bbCurrentMatches.filter((u) => bbCheckedIds.has(u.id)).length;
+  const presetTag = bbOnlySpam ? '（仅高频刷屏号）' : '';
+  const baseText = `匹配 ${bbCurrentMatches.length} 人${presetTag} · 已勾选 ${bbCheckedIds.size} 人${checkedInMatches !== bbCheckedIds.size ? `（含当前列表外 ${bbCheckedIds.size - checkedInMatches} 人）` : ''}`;
+  summaryEl.dataset.base = baseText;
+  summaryEl.textContent = baseText;
+
+  listEl.replaceChildren();
+  if (bbCurrentMatches.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.style.gridColumn = '1 / -1';
+    empty.style.margin = '8px';
+    empty.textContent = bbOnlySpam
+      ? '当前没有检测到触发刷屏/高频限流记录的账号。'
+      : '没有匹配的非管理员账号，可调整筛选条件或下方手动粘贴名单。';
+    listEl.append(empty);
+    updateBatchBanSubmitState();
+    return;
+  }
+
+  const renderLimit = 300;
+  for (const user of bbCurrentMatches.slice(0, renderLimit)) {
+    const label = document.createElement('label');
+    label.className = 'bb-match-item';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = bbCheckedIds.has(user.id);
+    input.addEventListener('change', () => {
+      if (input.checked) bbCheckedIds.add(user.id);
+      else bbCheckedIds.delete(user.id);
+      renderBatchBanMatches(false);
+    });
+    const text = document.createElement('span');
+    const tags = [];
+    if (user.online) tags.push('在线');
+    if (isSpammer(user)) tags.push(`${user.peakSocialRate || 0}/s·拦${user.chatSpamHits || 0}`);
+    else if (isUnplayedUser(user)) tags.push('0击杀');
+    if (activeBan(user)) tags.push('已封');
+    text.textContent = `${user.name || user.id.slice(0, 10)}${tags.length ? ' [' + tags.join('/') + ']' : ''}`;
+    text.title = `${user.name || '未命名'} (${user.id}) · Lv.${user.level} · 峰值 ${user.peakSocialRate || 0}/s · 拦截 ${user.chatSpamHits || 0}`;
+    label.append(input, text);
+    listEl.append(label);
+  }
+  if (bbCurrentMatches.length > renderLimit) {
+    const note = document.createElement('p');
+    note.className = 'muted';
+    note.style.gridColumn = '1 / -1';
+    note.style.margin = '4px 6px';
+    note.textContent = `仅展示前 ${renderLimit} 位，点「全选匹配」可一键勾选全部匹配账号（单次上限 1000 人）。`;
+    listEl.append(note);
+  }
+  updateBatchBanSubmitState();
+}
+
+function openBatchBanDialog(initialPreset = '') {
+  if (!batchBanDialog) return;
+  bbOnlySpam = false;
+  bbCheckedIds.clear();
+  for (const id of state.selectedUserIds) bbCheckedIds.add(id);
+  if ($('bb-query')) $('bb-query').value = '';
+  if ($('bb-only-unplayed')) $('bb-only-unplayed').checked = false;
+  if ($('bb-only-online')) $('bb-only-online').checked = false;
+  if ($('bb-only-unbanned')) $('bb-only-unbanned').checked = true;
+  if ($('bb-use-regex')) $('bb-use-regex').checked = false;
+  if ($('bb-raw-names')) $('bb-raw-names').value = '';
+  if ($('bb-duration')) $('bb-duration').value = 'permanent';
+  if ($('bb-note')) $('bb-note').value = '';
+  message('bb-status', '');
+  if (initialPreset) {
+    applyBatchBanPreset(initialPreset);
+  } else if (state.selectedUserIds.size === 0 && state.users.some((u) => canBatchSelectUser(u) && isSpammer(u) && !activeBan(u))) {
+    applyBatchBanPreset('spam');
+  } else {
+    renderBatchBanMatches(false);
+  }
+  batchBanDialog.showModal();
+}
+
+function applyBatchBanPreset(preset) {
+  bbOnlySpam = false;
+  if (preset === 'spam') {
+    bbOnlySpam = true;
+    if ($('bb-query')) $('bb-query').value = '';
+    if ($('bb-only-unplayed')) $('bb-only-unplayed').checked = false;
+    if ($('bb-only-online')) $('bb-only-online').checked = false;
+    if ($('bb-only-unbanned')) $('bb-only-unbanned').checked = true;
+    if ($('bb-use-regex')) $('bb-use-regex').checked = false;
+    if ($('bb-note') && !$('bb-note').value) $('bb-note').value = '清理高频刷屏账号';
+    renderBatchBanMatches(true);
+  } else if (preset === 'unplayed-online') {
+    if ($('bb-query')) $('bb-query').value = '';
+    if ($('bb-only-unplayed')) $('bb-only-unplayed').checked = true;
+    if ($('bb-only-online')) $('bb-only-online').checked = true;
+    if ($('bb-only-unbanned')) $('bb-only-unbanned').checked = true;
+    if ($('bb-use-regex')) $('bb-use-regex').checked = false;
+    if ($('bb-note') && !$('bb-note').value) $('bb-note').value = '清理在线 0 击杀刷屏小号';
+    renderBatchBanMatches(true);
+  } else if (preset === 'hex-bots') {
+    if ($('bb-query')) $('bb-query').value = '^f[0-9a-f]{10}$';
+    if ($('bb-only-unplayed')) $('bb-only-unplayed').checked = false;
+    if ($('bb-only-online')) $('bb-only-online').checked = false;
+    if ($('bb-only-unbanned')) $('bb-only-unbanned').checked = true;
+    if ($('bb-use-regex')) $('bb-use-regex').checked = true;
+    if ($('bb-note') && !$('bb-note').value) $('bb-note').value = '清理十六进制脚本账号';
+    renderBatchBanMatches(true);
+  } else if (preset === 'selected') {
+    bbCheckedIds.clear();
+    for (const id of state.selectedUserIds) bbCheckedIds.add(id);
+    if ($('bb-query')) $('bb-query').value = '';
+    if ($('bb-only-unplayed')) $('bb-only-unplayed').checked = false;
+    if ($('bb-only-online')) $('bb-only-online').checked = false;
+    if ($('bb-only-unbanned')) $('bb-only-unbanned').checked = false;
+    if ($('bb-use-regex')) $('bb-use-regex').checked = false;
+    renderBatchBanMatches(false);
+  }
+  for (const btn of document.querySelectorAll('[data-bb-preset]')) {
+    btn.classList.toggle('active', btn.dataset.bbPreset === preset);
+  }
+}
+
+$('open-batch-ban')?.addEventListener('click', () => openBatchBanDialog());
+$('batch-ban-close')?.addEventListener('click', () => batchBanDialog?.close());
+$('bb-cancel')?.addEventListener('click', () => batchBanDialog?.close());
+batchBanDialog?.addEventListener('click', (event) => {
+  if (event.target === batchBanDialog) batchBanDialog.close();
+});
+for (const btn of document.querySelectorAll('[data-bb-preset]')) {
+  btn.addEventListener('click', () => applyBatchBanPreset(btn.dataset.bbPreset));
+}
+for (const [id, ev] of [
+  ['bb-query', 'input'],
+  ['bb-only-unplayed', 'change'],
+  ['bb-only-online', 'change'],
+  ['bb-only-unbanned', 'change'],
+  ['bb-use-regex', 'change'],
+]) {
+  $(id)?.addEventListener(ev, () => {
+    if (id === 'bb-query' && $('bb-query').value.trim()) bbOnlySpam = false;
+    renderBatchBanMatches(false);
+  });
+}
+$('bb-raw-names')?.addEventListener('input', updateBatchBanSubmitState);
+$('bb-duration')?.addEventListener('change', updateBatchBanSubmitState);
+$('bb-check-all')?.addEventListener('click', () => {
+  for (const user of bbCurrentMatches) {
+    if (bbCheckedIds.size >= 1000) break;
+    bbCheckedIds.add(user.id);
+  }
+  renderBatchBanMatches(false);
+});
+$('bb-uncheck-all')?.addEventListener('click', () => {
+  bbCheckedIds.clear();
+  renderBatchBanMatches(false);
+});
+$('bb-submit')?.addEventListener('click', async () => {
+  const btn = $('bb-submit');
+  const targets = [...new Set([...bbCheckedIds, ...parseBatchBanRawNames()])];
+  if (targets.length > 1000) {
+    message('bb-status', '单次最多处理 1000 个账号，请分批执行。', true);
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const result = await executeBatchBan(
+      targets,
+      $('bb-duration')?.value || 'permanent',
+      ($('bb-note')?.value || '').trim(),
+      'bb-status',
+    );
+    if (result) batchBanDialog?.close();
+  } finally {
+    updateBatchBanSubmitState();
+  }
+});
 
 for (const card of document.querySelectorAll('[data-quick-filter]')) {
   card.addEventListener('click', () => {
@@ -1691,12 +2163,25 @@ function baseTalentPoints(level) {
 
 function updateProgressionPreview() {
   const el = $('progression-preview');
-  if (!el) return;
   const cap = Math.max(1, Math.min(320, Math.floor(Number($('level-cap')?.value) || 200)));
   const mult = Math.max(1, Math.min(1000, Math.floor(Number($('tp-multiplier')?.value) || 1)));
-  const tp100 = baseTalentPoints(Math.min(100, cap)) * mult;
-  const tpCap = baseTalentPoints(cap) * mult;
-  el.textContent = `天赋点预览：100 级 = ${tp100.toLocaleString('zh-CN')} TP · 上限 ${cap} 级 = ${tpCap.toLocaleString('zh-CN')} TP（原版 200 级 ×1 为 399 TP）`;
+  if (el) {
+    const tp100 = baseTalentPoints(Math.min(100, cap)) * mult;
+    const tpCap = baseTalentPoints(cap) * mult;
+    el.textContent = `天赋点预览：100 级 = ${tp100.toLocaleString('zh-CN')} TP · 上限 ${cap} 级 = ${tpCap.toLocaleString('zh-CN')} TP（原版 200 级 ×1 为 399 TP）`;
+  }
+  const badge = $('blvl-current-progression');
+  if (badge) {
+    badge.textContent = `当前上限 Lv.${cap} · 天赋 ×${mult}`;
+  }
+}
+
+function pulseHighlight(el) {
+  if (!el) return;
+  el.classList.remove('pulse-highlight');
+  void el.offsetWidth;
+  el.classList.add('pulse-highlight');
+  setTimeout(() => el.classList.remove('pulse-highlight'), 1600);
 }
 
 function applyMaxLevelBounds(cap) {
@@ -2182,7 +2667,9 @@ $('refresh-shop-now').addEventListener('click', async () => {
 });
 
 $('open-shop-live')?.addEventListener('click', () => {
-  $('shop-live-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const card = $('shop-live-card');
+  card?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  pulseHighlight(card);
 });
 
 /* ==================== LIVE SHOP OFFERS & FREE PETAL PRICING ==================== */
@@ -2210,7 +2697,7 @@ function effectivePetalPricesForDraft(petal, pricingDraft) {
   const hasCustom = Object.prototype.hasOwnProperty.call(mults, key);
   const mult = hasCustom
     ? Math.fround(Number(mults[key]))
-    : Math.fround(petal.defaultMultiplier == null ? 1 : Number(petal.defaultMultiplier));
+    : Math.fround(petal.defaultMultiplier == null ? 0 : Number(petal.defaultMultiplier));
   const prices = [0, 0, 0, 0];
   if (mult > 0) {
     for (let s = 0; s < 4; ++s) {
@@ -2343,6 +2830,24 @@ function renderShopLiveOffers() {
   });
 }
 
+function shopPetalPreviewRarity(petal) {
+  for (let i = 3; i >= 0; --i) {
+    if (petal?.existingRarities?.[i]) return 4 + i;
+  }
+  const def = state.catalog.find((c) => c.type === petal?.type);
+  return def?.rarities?.[def.rarities.length - 1] ?? 4;
+}
+
+function makeShopPetalIcon(petal) {
+  const def = state.catalog.find((c) => c.type === petal.type) || { type: petal.type, name: petal.name };
+  return gameIcon(
+    'petals',
+    { type: petal.type, rarity: shopPetalPreviewRarity(petal), count: 1 },
+    def,
+    { interactive: false },
+  );
+}
+
 function updateShopPricingDirty() {
   const el = $('shop-pricing-dirty');
   if (!el || !state.shopLive || !state.shopPricingDraft) return;
@@ -2355,83 +2860,249 @@ function updateShopPricingDirty() {
   el.textContent = changed ? '有未保存的定价修改' : '';
 }
 
-function renderShopPricePetalOptions(preserveType) {
-  const sel = $('shop-price-petal');
-  if (!sel || !state.shopLive) return;
+function renderShopPetalGrid(preserveType) {
+  const grid = $('shop-petal-grid');
+  if (!grid || !state.shopLive || !state.shopPricingDraft) return;
   const query = ($('shop-price-search')?.value || '').trim().toLowerCase();
-  const prev = preserveType ?? Number(sel.value);
-  const petals = (state.shopLive.petals || []).filter((p) => p.existingRarities.some(Boolean));
+  const mults = state.shopPricingDraft.petalMultipliers || {};
+  const allPetals = (state.shopLive.petals || []).filter((p) => p.existingRarities.some(Boolean));
+  const unpricedPetals = allPetals.filter((p) => p.defaultMultiplier === null);
+  const customPetals = allPetals.filter((p) => Object.prototype.hasOwnProperty.call(mults, String(p.type)));
+
+  if ($('shop-filter-count-unpriced')) $('shop-filter-count-unpriced').textContent = `(${unpricedPetals.length})`;
+  if ($('shop-filter-count-custom')) $('shop-filter-count-custom').textContent = `(${customPetals.length})`;
+  if ($('shop-filter-count-all')) $('shop-filter-count-all').textContent = `(${allPetals.length})`;
+
+  for (const tab of document.querySelectorAll('[data-shop-filter]')) {
+    tab.classList.toggle('active', tab.dataset.shopFilter === state.shopPriceFilter);
+  }
+
+  let pool = allPetals;
+  if (!query) {
+    if (state.shopPriceFilter === 'unpriced') pool = unpricedPetals;
+    else if (state.shopPriceFilter === 'custom') pool = customPetals;
+  }
   const filtered = query
-    ? petals.filter((p) => p.name.toLowerCase().includes(query) || String(p.type) === query || ('#' + p.type) === query)
-    : petals;
-  sel.replaceChildren();
-  const mults = state.shopPricingDraft?.petalMultipliers || {};
+    ? allPetals.filter(
+        (p) => p.name.toLowerCase().includes(query) || String(p.type) === query || '#' + p.type === query,
+      )
+    : pool;
+
+  const targetType = preserveType ?? state.shopSelectedPetalType;
+  if (filtered.length > 0 && !filtered.some((p) => p.type === targetType)) {
+    state.shopSelectedPetalType = filtered[0].type;
+  } else if (filtered.some((p) => p.type === targetType)) {
+    state.shopSelectedPetalType = targetType;
+  }
+
+  grid.replaceChildren();
+  if (filtered.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'muted';
+    empty.style.gridColumn = '1 / -1';
+    empty.style.margin = '12px 4px';
+    empty.textContent = state.shopPriceFilter === 'custom' && !query
+      ? '暂无已自定义定价的花瓣，可切换到「原版未定价」或「全部」挑选。'
+      : '没有匹配的可定价花瓣。';
+    grid.append(empty);
+    syncShopPriceEditorFromSelection();
+    return;
+  }
+
   for (const p of filtered) {
-    const opt = document.createElement('option');
-    opt.value = String(p.type);
     const key = String(p.type);
     const hasCustom = Object.prototype.hasOwnProperty.call(mults, key);
-    const tags = [];
-    if (p.defaultMultiplier === null) tags.push('原版未定价');
-    if (hasCustom) tags.push(Number(mults[key]) === 0 ? '已禁售' : `自定义 ×${mults[key]}`);
-    else if (p.defaultMultiplier !== null) tags.push(`默认 ×${p.defaultMultiplier}`);
-    opt.textContent = `#${p.type} ${p.name}${tags.length ? '（' + tags.join(' / ') + '）' : ''}`;
-    if (p.type === prev) opt.selected = true;
-    sel.append(opt);
+    const effMult = hasCustom ? Number(mults[key]) : (p.defaultMultiplier == null ? 0 : Number(p.defaultMultiplier));
+
+    const tile = document.createElement('button');
+    tile.type = 'button';
+    tile.className = 'shop-petal-tile' + (p.type === state.shopSelectedPetalType ? ' selected' : '');
+    tile.setAttribute('role', 'option');
+    tile.setAttribute('aria-selected', String(p.type === state.shopSelectedPetalType));
+
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'shop-petal-tile-icon';
+    iconWrap.append(makeShopPetalIcon(p));
+
+    const info = document.createElement('span');
+    info.className = 'shop-petal-tile-info';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'shop-petal-tile-name';
+    nameEl.textContent = p.name;
+    nameEl.title = `#${p.type} ${p.name}`;
+
+    const badge = document.createElement('span');
+    badge.className = 'shop-petal-tile-badge';
+    if (hasCustom) {
+      if (effMult <= 0) {
+        badge.classList.add('disabled');
+        badge.textContent = '禁售 (0)';
+      } else {
+        badge.classList.add('custom');
+        badge.textContent = `自定义 ×${effMult}`;
+      }
+    } else if (p.defaultMultiplier === null) {
+      badge.classList.add('disabled');
+      badge.textContent = '不可购';
+    } else {
+      badge.textContent = `默认 ×${p.defaultMultiplier}`;
+    }
+
+    info.append(nameEl, badge);
+    tile.append(iconWrap, info);
+    tile.addEventListener('click', () => {
+      state.shopSelectedPetalType = p.type;
+      for (const el of grid.querySelectorAll('.shop-petal-tile')) {
+        el.classList.remove('selected');
+        el.setAttribute('aria-selected', 'false');
+      }
+      tile.classList.add('selected');
+      tile.setAttribute('aria-selected', 'true');
+      syncShopPriceEditorFromSelection();
+    });
+    grid.append(tile);
   }
-  syncShopPriceBuilderFromSelection();
+  syncShopPriceEditorFromSelection();
 }
 
 function updateShopPricePreview() {
   const preview = $('shop-price-preview');
-  const sel = $('shop-price-petal');
-  if (!preview || !sel || !state.shopLive || !state.shopPricingDraft) return;
-  const type = Number(sel.value);
-  const petal = shopPetalByType(type);
+  const tierCards = $('shop-price-tier-cards');
+  if (!state.shopLive || !state.shopPricingDraft) return;
+  const petal = shopPetalByType(state.shopSelectedPetalType);
   if (!petal) {
-    preview.textContent = '没有匹配的可定价花瓣。';
+    if (preview) preview.textContent = '请选择左侧花瓣进行定价。';
+    if (tierCards) tierCards.replaceChildren();
     return;
   }
   const rawMult = $('shop-price-mult')?.value ?? '';
   const mult = rawMult === '' ? null : Number(rawMult);
-  if (mult === null || !Number.isFinite(mult) || mult < 0 || mult > 100000) {
+
+  for (const chip of document.querySelectorAll('[data-shop-mult]')) {
+    const chipVal = Number(chip.dataset.shopMult);
+    chip.classList.toggle('active', mult !== null && Number.isFinite(mult) && Math.abs(mult - chipVal) < 1e-6);
+  }
+
+  const bases = state.shopPricingDraft.rarityBasePrices;
+  const validMult = mult !== null && Number.isFinite(mult) && mult >= 0 && mult <= 100000;
+  const f32 = validMult ? Math.fround(mult) : null;
+
+  if (tierCards) {
+    tierCards.replaceChildren();
+    shopTierLabels.forEach((label, idx) => {
+      const card = document.createElement('div');
+      card.className = 'shop-tier-card';
+      const exists = Boolean(petal.existingRarities[idx]);
+      const price = exists && f32 !== null && f32 > 0 ? Math.floor(Number(bases[idx]) * f32) : 0;
+      const blocked = !exists || price <= 0;
+      if (blocked) card.classList.add('blocked');
+      const lbl = document.createElement('span');
+      lbl.className = 'shop-tier-card-label';
+      lbl.textContent = label;
+      lbl.style.color = rarityColors[4 + idx];
+      const val = document.createElement('span');
+      val.className = 'shop-tier-card-price';
+      if (!exists) val.textContent = '无此稀有度';
+      else if (f32 === null) val.textContent = '—';
+      else if (f32 === 0 || price <= 0) val.textContent = '不可购买';
+      else val.textContent = `${price.toLocaleString('zh-CN')} ★`;
+      card.append(lbl, val);
+      tierCards.append(card);
+    });
+  }
+
+  if (!preview) return;
+  if (!validMult) {
     preview.textContent = `${petal.name} (#${petal.type})：请输入 0 ~ 100000 之间的价格倍率。`;
     return;
   }
-  const f32 = Math.fround(mult);
   if (f32 === 0) {
-    preview.textContent = `${petal.name} (#${petal.type})：倍率 0 → 商店禁售（不会进入随机商店，也不可上架）。`;
+    preview.textContent = `${petal.name} (#${petal.type})：倍率 0 → 不可购买 / 商店禁售（不会进入随机商店，也不可上架）。`;
     return;
   }
-  const bases = state.shopPricingDraft.rarityBasePrices;
-  const parts = [];
-  shopTierLabels.forEach((label, idx) => {
-    if (!petal.existingRarities[idx]) return;
-    const price = Math.floor(Number(bases[idx]) * f32);
-    parts.push(`${label[0]}: ${price.toLocaleString('zh-CN')}★`);
-  });
-  preview.textContent = `${petal.name} (#${petal.type}) 实际倍率 ×${f32} → ${parts.join(' · ') || '无可用 L~S 稀有度'}`;
+  const hasCustom = Object.prototype.hasOwnProperty.call(state.shopPricingDraft.petalMultipliers, String(petal.type));
+  const randomNote = petal.defaultMultiplier === null && !state.shopPricingDraft.customPricedPetalsInRandomShop
+    ? '（保存后可手动上架到实时商店；若要进入随机轮换请勾选上方随机轮换开关）'
+    : '（点击下方「保存此花瓣定价」后即时生效）';
+  preview.textContent = `${petal.name} (#${petal.type}) 倍率 ×${f32}${hasCustom ? '' : ' · 待保存'} ${randomNote}`;
 }
 
-function syncShopPriceBuilderFromSelection() {
-  const sel = $('shop-price-petal');
-  if (!sel || !state.shopLive || !state.shopPricingDraft) return;
-  const type = Number(sel.value);
-  const petal = shopPetalByType(type);
+function syncShopPriceEditorFromSelection() {
+  if (!state.shopLive || !state.shopPricingDraft) return;
+  const petal = shopPetalByType(state.shopSelectedPetalType);
+  const iconEl = $('shop-editor-icon');
+  const titleEl = $('shop-editor-title');
+  const badgesEl = $('shop-editor-badges');
   if (!petal) {
+    if (iconEl) iconEl.replaceChildren();
+    if (titleEl) titleEl.textContent = '请选择左侧花瓣';
+    if (badgesEl) badgesEl.replaceChildren();
     updateShopPricePreview();
     return;
   }
+  if (iconEl) iconEl.replaceChildren(makeShopPetalIcon(petal));
+  if (titleEl) titleEl.textContent = `${petal.name} (#${petal.type})`;
   const mults = state.shopPricingDraft.petalMultipliers;
-  const key = String(type);
-  const value = Object.prototype.hasOwnProperty.call(mults, key)
+  const key = String(petal.type);
+  const hasCustom = Object.prototype.hasOwnProperty.call(mults, key);
+  const value = hasCustom
     ? mults[key]
     : petal.defaultMultiplier == null
-      ? 1
+      ? 0
       : petal.defaultMultiplier;
+  if (badgesEl) {
+    badgesEl.replaceChildren();
+    const addBadge = (text, cls = 'shop-tag') => {
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = text;
+      badgesEl.append(span);
+    };
+    if (petal.defaultMultiplier === null) addBadge('原版未定价（默认不可购）', 'shop-tag');
+    else addBadge(`原版默认 ×${petal.defaultMultiplier}`, 'shop-tag');
+    if (hasCustom) {
+      addBadge(Number(mults[key]) === 0 ? '当前自定义：禁售' : `当前自定义：×${mults[key]}`, Number(mults[key]) === 0 ? 'shop-tag disabled' : 'shop-tag');
+    }
+  }
   if ($('shop-price-mult')) $('shop-price-mult').value = String(value);
   if ($('shop-price-target-stars')) $('shop-price-target-stars').value = '';
+  if ($('remove-shop-price-petal')) $('remove-shop-price-petal').disabled = !hasCustom;
   updateShopPricePreview();
+}
+
+async function saveShopPricingPayload(successText) {
+  if (!state.shopPricingDraft) return false;
+  const bases = ['shop-base-l', 'shop-base-m', 'shop-base-u', 'shop-base-s'].map((id) =>
+    Math.floor(Number($(id)?.value)),
+  );
+  if (bases.some((v) => !Number.isInteger(v) || v < 1 || v > 100000000)) {
+    message('shop-pricing-status', errors['invalid-shop-pricing'], true);
+    return false;
+  }
+  state.shopPricingDraft.rarityBasePrices = bases;
+  const buttons = ['save-shop-pricing', 'add-shop-price-override', 'disable-shop-price-petal', 'remove-shop-price-petal']
+    .map((id) => $(id))
+    .filter(Boolean);
+  buttons.forEach((b) => { b.disabled = true; });
+  message('shop-pricing-status', '');
+  try {
+    const result = await api('shop/pricing', {
+      method: 'PUT',
+      body: JSON.stringify(state.shopPricingDraft),
+    });
+    applyShopLiveState(result);
+    const text = successText || '花瓣自由定价已保存并即时生效（客户端商店已自动同步价格）。';
+    message('shop-pricing-status', text);
+    toast(text);
+    return true;
+  } catch (error) {
+    message('shop-pricing-status', error.message, true);
+    toast(error.message, true);
+    return false;
+  } finally {
+    buttons.forEach((b) => { b.disabled = false; });
+    syncShopPriceEditorFromSelection();
+  }
 }
 
 function renderShopPriceOverridesList() {
@@ -2447,7 +3118,7 @@ function renderShopPriceOverridesList() {
   if (entries.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'muted';
-    empty.textContent = '暂无自定义花瓣定价（当前使用原版默认倍率，未定价花瓣按 ×1 兜底）。';
+    empty.textContent = '暂无自定义花瓣定价（原版未定价花瓣默认不可购买）。';
     container.append(empty);
     updateShopPricingDirty();
     return;
@@ -2457,9 +3128,19 @@ function renderShopPriceOverridesList() {
     const row = document.createElement('div');
     row.className = 'shop-override-row';
 
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'shop-override-icon';
+    if (petal) iconWrap.append(makeShopPetalIcon(petal));
+
     const nameEl = document.createElement('span');
     nameEl.className = 'shop-override-name';
     nameEl.textContent = `#${type} ${petal ? petal.name : ''}`;
+    nameEl.style.cursor = 'pointer';
+    nameEl.title = '点击在上方编辑此花瓣';
+    nameEl.addEventListener('click', () => {
+      state.shopSelectedPetalType = type;
+      renderShopPetalGrid(type);
+    });
     if (petal && petal.defaultMultiplier === null) {
       const tag = document.createElement('span');
       tag.className = 'shop-tag';
@@ -2508,11 +3189,25 @@ function renderShopPriceOverridesList() {
         state.shopPricingDraft.petalMultipliers[String(type)] = Math.fround(parsed);
         paintRowPrices();
         updateShopPricingDirty();
-        if (Number($('shop-price-petal')?.value) === type && $('shop-price-mult')) {
+        if (state.shopSelectedPetalType === type && $('shop-price-mult')) {
           $('shop-price-mult').value = String(Math.fround(parsed));
           updateShopPricePreview();
         }
       }
+    });
+
+    const saveRowBtn = document.createElement('button');
+    saveRowBtn.type = 'button';
+    saveRowBtn.className = 'chip-btn accent';
+    saveRowBtn.textContent = '保存';
+    saveRowBtn.addEventListener('click', () => {
+      const parsed = Number(multInput.value);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100000) {
+        message('shop-pricing-status', errors['invalid-shop-pricing'], true);
+        return;
+      }
+      state.shopPricingDraft.petalMultipliers[String(type)] = Math.fround(parsed);
+      saveShopPricingPayload(`已保存 ${petal ? petal.name : '#' + type} 定价（×${Math.fround(parsed)}）。`);
     });
 
     const removeBtn = document.createElement('button');
@@ -2521,11 +3216,10 @@ function renderShopPriceOverridesList() {
     removeBtn.textContent = '恢复默认';
     removeBtn.addEventListener('click', () => {
       delete state.shopPricingDraft.petalMultipliers[String(type)];
-      renderShopPriceOverridesList();
-      renderShopPricePetalOptions();
+      saveShopPricingPayload(`已将 ${petal ? petal.name : '#' + type} 恢复为原版默认定价。`);
     });
 
-    row.append(nameEl, multInput, pricesEl, removeBtn);
+    row.append(iconWrap, nameEl, multInput, pricesEl, saveRowBtn, removeBtn);
     container.append(row);
   }
   updateShopPricingDirty();
@@ -2554,7 +3248,7 @@ function applyShopLiveState(data) {
     $('shop-custom-in-random').checked = state.shopPricingDraft.customPricedPetalsInRandomShop;
   }
   renderShopLiveOffers();
-  renderShopPricePetalOptions();
+  renderShopPetalGrid(state.shopSelectedPetalType);
   renderShopPriceOverridesList();
 }
 
@@ -2621,12 +3315,28 @@ $('reset-shop-base-prices')?.addEventListener('click', () => {
 $('shop-custom-in-random')?.addEventListener('change', () => {
   if (!state.shopPricingDraft) return;
   state.shopPricingDraft.customPricedPetalsInRandomShop = Boolean($('shop-custom-in-random').checked);
+  updateShopPricePreview();
   updateShopPricingDirty();
 });
 
-$('shop-price-search')?.addEventListener('input', () => renderShopPricePetalOptions());
-$('shop-price-petal')?.addEventListener('change', syncShopPriceBuilderFromSelection);
+for (const tab of document.querySelectorAll('[data-shop-filter]')) {
+  tab.addEventListener('click', () => {
+    state.shopPriceFilter = tab.dataset.shopFilter || 'unpriced';
+    if ($('shop-price-search')) $('shop-price-search').value = '';
+    renderShopPetalGrid();
+  });
+}
+
+$('shop-price-search')?.addEventListener('input', () => renderShopPetalGrid());
 $('shop-price-mult')?.addEventListener('input', updateShopPricePreview);
+
+for (const chip of document.querySelectorAll('[data-shop-mult]')) {
+  chip.addEventListener('click', () => {
+    if ($('shop-price-mult')) $('shop-price-mult').value = chip.dataset.shopMult;
+    if ($('shop-price-target-stars')) $('shop-price-target-stars').value = '';
+    updateShopPricePreview();
+  });
+}
 
 function applyTargetStarsToMult() {
   if (!state.shopPricingDraft) return;
@@ -2643,73 +3353,53 @@ function applyTargetStarsToMult() {
 $('shop-price-target-stars')?.addEventListener('input', applyTargetStarsToMult);
 $('shop-price-target-rarity')?.addEventListener('change', applyTargetStarsToMult);
 
-$('add-shop-price-override')?.addEventListener('click', () => {
+$('add-shop-price-override')?.addEventListener('click', async () => {
   if (!state.shopPricingDraft) return;
-  const type = Number($('shop-price-petal')?.value);
+  const type = Number(state.shopSelectedPetalType);
   const mult = Number($('shop-price-mult')?.value);
   if (!Number.isInteger(type) || type < 1 || type > 118 || !Number.isFinite(mult) || mult < 0 || mult > 100000) {
     message('shop-pricing-status', errors['invalid-shop-pricing'], true);
     return;
   }
-  state.shopPricingDraft.petalMultipliers[String(type)] = Math.fround(mult);
-  message('shop-pricing-status', '');
-  renderShopPriceOverridesList();
-  renderShopPricePetalOptions(type);
+  const petal = shopPetalByType(type);
+  const f32 = Math.fround(mult);
+  state.shopPricingDraft.petalMultipliers[String(type)] = f32;
+  await saveShopPricingPayload(
+    f32 === 0
+      ? `已将 ${petal ? petal.name : '#' + type} 设为禁售并保存生效。`
+      : `已保存 ${petal ? petal.name : '#' + type} 定价（×${f32}）并同步客户端商店。`,
+  );
 });
 
-$('disable-shop-price-petal')?.addEventListener('click', () => {
+$('disable-shop-price-petal')?.addEventListener('click', async () => {
   if (!state.shopPricingDraft) return;
-  const type = Number($('shop-price-petal')?.value);
+  const type = Number(state.shopSelectedPetalType);
   if (!Number.isInteger(type) || type < 1 || type > 118) return;
+  const petal = shopPetalByType(type);
   state.shopPricingDraft.petalMultipliers[String(type)] = 0;
   if ($('shop-price-mult')) $('shop-price-mult').value = '0';
-  renderShopPriceOverridesList();
-  renderShopPricePetalOptions(type);
+  await saveShopPricingPayload(`已将 ${petal ? petal.name : '#' + type} 设为禁售并保存生效。`);
 });
 
-$('remove-shop-price-petal')?.addEventListener('click', () => {
+$('remove-shop-price-petal')?.addEventListener('click', async () => {
   if (!state.shopPricingDraft) return;
-  const type = Number($('shop-price-petal')?.value);
+  const type = Number(state.shopSelectedPetalType);
   if (!Number.isInteger(type) || type < 1 || type > 118) return;
+  const petal = shopPetalByType(type);
   delete state.shopPricingDraft.petalMultipliers[String(type)];
-  renderShopPriceOverridesList();
-  renderShopPricePetalOptions(type);
+  await saveShopPricingPayload(`已将 ${petal ? petal.name : '#' + type} 恢复为原版默认定价。`);
 });
 
-$('clear-shop-price-overrides')?.addEventListener('click', () => {
+$('clear-shop-price-overrides')?.addEventListener('click', async () => {
   if (!state.shopPricingDraft) return;
+  if (Object.keys(state.shopPricingDraft.petalMultipliers).length === 0) return;
+  if (!window.confirm('确定清空全部自定义花瓣定价并立即保存生效吗？')) return;
   state.shopPricingDraft.petalMultipliers = {};
-  renderShopPriceOverridesList();
-  renderShopPricePetalOptions();
+  await saveShopPricingPayload('已清空全部自定义花瓣定价并恢复默认。');
 });
 
 $('save-shop-pricing')?.addEventListener('click', async () => {
-  if (!state.shopPricingDraft) return;
-  const btn = $('save-shop-pricing');
-  btn.disabled = true;
-  message('shop-pricing-status', '');
-  try {
-    const bases = ['shop-base-l', 'shop-base-m', 'shop-base-u', 'shop-base-s'].map((id) =>
-      Math.floor(Number($(id)?.value)),
-    );
-    if (bases.some((v) => !Number.isInteger(v) || v < 1 || v > 100000000)) {
-      message('shop-pricing-status', errors['invalid-shop-pricing'], true);
-      return;
-    }
-    state.shopPricingDraft.rarityBasePrices = bases;
-    const result = await api('shop/pricing', {
-      method: 'PUT',
-      body: JSON.stringify(state.shopPricingDraft),
-    });
-    applyShopLiveState(result);
-    const text = '花瓣自由定价已保存并即时生效（客户端商店已自动同步价格）。';
-    message('shop-pricing-status', text);
-    toast(text);
-  } catch (error) {
-    message('shop-pricing-status', error.message, true);
-  } finally {
-    btn.disabled = false;
-  }
+  await saveShopPricingPayload();
 });
 
 shopCountIds.forEach((id) => $(id).addEventListener('input', () => {
@@ -2756,8 +3446,12 @@ for (const btn of document.querySelectorAll('[data-tp-mult]')) {
   });
 }
 $('open-batch-level')?.addEventListener('click', () => {
-  setView('broadcast');
-  setTimeout(() => $('broadcast-level-form')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+  switchTab('broadcast');
+  setTimeout(() => {
+    const form = $('broadcast-level-form');
+    form?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    pulseHighlight(form);
+  }, 60);
 });
 
 /* ==================== NOTICES ==================== */
@@ -3020,6 +3714,254 @@ function parseTargetUserQueries() {
   return [...new Set(raw.split(/[\r\n,，;；\s]+/).map((s) => s.trim()).filter(Boolean))];
 }
 
+function setTargetUserQueries(list) {
+  const el = $('blvl-users');
+  if (!el) return;
+  const deduped = [...new Set(list.map((s) => String(s).trim()).filter(Boolean))];
+  el.value = deduped.join('\n');
+  renderBatchLevelSelectedChips();
+  renderBatchLevelCandidates();
+  updateBatchLevelSummary();
+}
+
+function findUserForBatchQuery(query) {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  const lower = q.toLowerCase();
+  return state.users.find((u) => u.id === q || (u.name || '').toLowerCase() === lower) || null;
+}
+
+function renderBatchLevelSelectedChips() {
+  const container = $('blvl-selected-chips');
+  const clearBtn = $('blvl-users-clear');
+  if (!container) return;
+  const queries = parseTargetUserQueries();
+  if (clearBtn) {
+    clearBtn.hidden = queries.length === 0;
+    clearBtn.textContent = queries.length > 0 ? `清空已选 (${queries.length})` : '清空已选';
+  }
+  container.hidden = queries.length === 0;
+  container.replaceChildren();
+  const limit = 40;
+  for (const q of queries.slice(0, limit)) {
+    const matched = findUserForBatchQuery(q);
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'winner-chip';
+    chip.style.cursor = 'pointer';
+    chip.textContent = matched
+      ? `${matched.name || matched.id.slice(0, 8)} (Lv.${matched.level}) ×`
+      : `${q} ×`;
+    chip.title = matched ? `点击移除 ${matched.name} (${matched.id})` : `点击移除 ${q}`;
+    chip.addEventListener('click', () => {
+      setTargetUserQueries(queries.filter((item) => item !== q));
+    });
+    container.append(chip);
+  }
+  if (queries.length > limit) {
+    const more = document.createElement('span');
+    more.className = 'count-pill';
+    more.textContent = `… 还有 ${queries.length - limit} 人（共 ${queries.length} 人）`;
+    container.append(more);
+  }
+}
+
+function parseUserCreatedMs(raw) {
+  if (!raw) return NaN;
+  const iso = raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z';
+  return Date.parse(iso);
+}
+
+function getBatchLevelConditionMatches() {
+  const rawMin = ($('blvl-filter-min-lv')?.value || '').trim();
+  const rawMax = ($('blvl-filter-max-lv')?.value || '').trim();
+  const minLv = rawMin === '' ? null : Number(rawMin);
+  const maxLv = rawMax === '' ? null : Number(rawMax);
+  const rawAfter = ($('blvl-filter-after')?.value || '').trim();
+  const afterMs = rawAfter ? Date.parse(rawAfter) : NaN;
+  const onlyOnline = Boolean($('blvl-filter-online')?.checked);
+  const onlyUnplayed = Boolean($('blvl-filter-unplayed')?.checked);
+  const excludeBanned = Boolean($('blvl-exclude-banned')?.checked);
+  const hasAnyFilter =
+    minLv !== null || maxLv !== null || Number.isFinite(afterMs) || onlyOnline || onlyUnplayed;
+  if (!hasAnyFilter) return { hasAnyFilter: false, users: [] };
+  const users = state.users.filter((u) => {
+    if (excludeBanned && activeBan(u)) return false;
+    if (onlyOnline && !u.online) return false;
+    if (onlyUnplayed && !isUnplayedUser(u)) return false;
+    const lv = Number(u.level) || 1;
+    if (minLv !== null && Number.isFinite(minLv) && lv < minLv) return false;
+    if (maxLv !== null && Number.isFinite(maxLv) && lv > maxLv) return false;
+    if (Number.isFinite(afterMs)) {
+      const createdMs = parseUserCreatedMs(u.createdAt);
+      if (!Number.isFinite(createdMs) || createdMs < afterMs) return false;
+    }
+    return true;
+  });
+  return { hasAnyFilter: true, users };
+}
+
+function updateBatchLevelConditionPreview() {
+  const countEl = $('blvl-filter-count');
+  const replaceBtn = $('blvl-filter-replace');
+  const appendBtn = $('blvl-filter-append');
+  if (!countEl || !replaceBtn || !appendBtn) return;
+  const { hasAnyFilter, users } = getBatchLevelConditionMatches();
+  countEl.textContent = hasAnyFilter
+    ? `符合条件：${users.length} 人`
+    : '请设置等级区间、时间或点击上方快捷条件';
+  replaceBtn.disabled = !hasAnyFilter || users.length === 0;
+  appendBtn.disabled = !hasAnyFilter || users.length === 0;
+  replaceBtn.textContent = `一键选入 (${users.length})`;
+}
+
+function renderBatchLevelCandidates() {
+  const box = $('blvl-user-candidates');
+  if (!box) return;
+  const scope = $('blvl-scope')?.value || 'all';
+  if (scope !== 'users') {
+    box.hidden = true;
+    return;
+  }
+  const query = ($('blvl-user-search')?.value || '').trim().toLowerCase();
+  const selected = new Set(parseTargetUserQueries());
+  const candidates = state.users
+    .filter((u) => {
+      if (selected.has(u.id) || (u.name && selected.has(u.name))) return false;
+      if (!query) return u.online;
+      return (u.name || '').toLowerCase().includes(query) || u.id.toLowerCase().includes(query);
+    })
+    .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || b.level - a.level)
+    .slice(0, 12);
+
+  box.replaceChildren();
+  if (candidates.length === 0) {
+    box.hidden = !query;
+    if (query) {
+      const empty = document.createElement('span');
+      empty.className = 'muted';
+      empty.textContent = '没有找到匹配的未选玩家。';
+      box.append(empty);
+    }
+    return;
+  }
+  box.hidden = false;
+  for (const user of candidates) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'blvl-candidate-btn';
+    const dot = document.createElement('i');
+    dot.className = 'dot' + (user.online ? ' online' : '');
+    const text = document.createElement('span');
+    text.textContent = `${user.name || user.id.slice(0, 8)} · Lv.${user.level}`;
+    btn.title = `点击添加 ${user.name || '未命名'} (${user.id})`;
+    btn.append(dot, text);
+    btn.addEventListener('click', () => {
+      const current = parseTargetUserQueries();
+      current.push(user.id);
+      setTargetUserQueries(current);
+    });
+    box.append(btn);
+  }
+}
+
+const batchLevelValueConfigs = {
+  cap: {
+    label: '封顶目标等级',
+    chips: [
+      { label: '50 级', val: '50' },
+      { label: '100 级', val: '100' },
+      { label: '120 级', val: '120' },
+      { label: '150 级', val: '150' },
+      { label: '200 级', val: '200' },
+    ],
+  },
+  set: {
+    label: '统一设为等级',
+    chips: [
+      { label: '1 级', val: '1' },
+      { label: '50 级', val: '50' },
+      { label: '100 级', val: '100' },
+      { label: '120 级', val: '120' },
+      { label: '200 级', val: '200' },
+    ],
+  },
+  delta: {
+    label: '等级增减量（负数=降级）',
+    chips: [
+      { label: '-100 级', val: '-100' },
+      { label: '-50 级', val: '-50' },
+      { label: '-20 级', val: '-20' },
+      { label: '+10 级', val: '10' },
+      { label: '+50 级', val: '50' },
+    ],
+  },
+  scale: {
+    label: '等级缩放倍率（如 0.5 减半）',
+    chips: [
+      { label: '×0.25', val: '0.25' },
+      { label: '×0.5（减半）', val: '0.5' },
+      { label: '×0.75', val: '0.75' },
+      { label: '×1.5', val: '1.5' },
+      { label: '×2', val: '2' },
+    ],
+  },
+};
+
+function renderBatchLevelValueChips() {
+  const mode = $('blvl-mode')?.value || 'cap';
+  const cfg = batchLevelValueConfigs[mode] || batchLevelValueConfigs.cap;
+  if ($('blvl-value-label')) $('blvl-value-label').textContent = cfg.label;
+  const container = $('blvl-value-chips');
+  if (!container) return;
+  const currentVal = String($('blvl-value')?.value || '').trim();
+  container.replaceChildren();
+  const lbl = document.createElement('span');
+  lbl.className = 'muted';
+  lbl.textContent = '快捷数值：';
+  container.append(lbl);
+  for (const item of cfg.chips) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chip-btn' + (currentVal === item.val ? ' active' : '');
+    btn.textContent = item.label;
+    btn.addEventListener('click', () => {
+      if ($('blvl-value')) $('blvl-value').value = item.val;
+      updateBatchLevelSummary();
+    });
+    container.append(btn);
+  }
+}
+
+function estimateBatchLevelAffected(scope, mode, rawVal, excludeBanned) {
+  let pool = state.users;
+  if (scope === 'online') {
+    pool = pool.filter((u) => u.online);
+  } else if (scope === 'users') {
+    const queries = parseTargetUserQueries();
+    const matched = new Map();
+    for (const q of queries) {
+      const lower = q.toLowerCase();
+      for (const u of state.users) {
+        if (u.id === q || (u.name || '').toLowerCase() === lower) matched.set(u.id, u);
+      }
+    }
+    pool = [...matched.values()];
+  }
+  if (excludeBanned) pool = pool.filter((u) => !activeBan(u));
+  let affected = 0;
+  for (const u of pool) {
+    const cur = u.level || 1;
+    let next = cur;
+    if (mode === 'set') next = Math.max(1, Math.min(state.maxLevel, rawVal));
+    else if (mode === 'cap') next = cur > rawVal ? Math.max(1, Math.min(state.maxLevel, rawVal)) : cur;
+    else if (mode === 'delta') next = Math.max(1, Math.min(state.maxLevel, cur + rawVal));
+    else if (mode === 'scale') next = Math.max(1, Math.min(state.maxLevel, Math.round(cur * rawVal)));
+    if (next !== cur) ++affected;
+  }
+  return { poolCount: pool.length, affected };
+}
+
 function updateBatchLevelSummary() {
   if (!$('blvl-summary')) return;
   const scope = $('blvl-scope')?.value || 'all';
@@ -3028,6 +3970,16 @@ function updateBatchLevelSummary() {
   const excludeBanned = Boolean($('blvl-exclude-banned')?.checked);
   const resetTalents = Boolean($('blvl-reset-talents')?.checked);
   if ($('blvl-users-wrap')) $('blvl-users-wrap').hidden = scope !== 'users';
+
+  renderBatchLevelValueChips();
+  renderBatchLevelSelectedChips();
+  renderBatchLevelCandidates();
+  updateBatchLevelConditionPreview();
+
+  const curPreset = `${scope}:${mode}:${($('blvl-value')?.value || '').trim()}`;
+  for (const btn of document.querySelectorAll('[data-level-preset]')) {
+    btn.classList.toggle('active', btn.dataset.levelPreset === curPreset);
+  }
 
   let validVal = Number.isFinite(rawVal);
   let desc = '';
@@ -3047,16 +3999,15 @@ function updateBatchLevelSummary() {
 
   let scopeText = '全部玩家';
   let ready = validVal;
+  const stats = validVal ? estimateBatchLevelAffected(scope, mode, rawVal, excludeBanned) : { poolCount: 0, affected: 0 };
   if (scope === 'online') {
-    const onlineCnt = state.users.filter((u) => u.online && (!excludeBanned || !activeBan(u))).length;
-    scopeText = `当前在线玩家（约 ${onlineCnt} 人）`;
+    scopeText = `当前在线玩家（共 ${stats.poolCount} 人）`;
   } else if (scope === 'users') {
     const queries = parseTargetUserQueries();
-    scopeText = `指定玩家（已填 ${queries.length} 项）`;
+    scopeText = `指定玩家（已选 ${queries.length} 项 · 匹配 ${stats.poolCount} 人）`;
     if (queries.length === 0) ready = false;
   } else {
-    const totalCnt = state.users.filter((u) => !excludeBanned || !activeBan(u)).length;
-    scopeText = `全部玩家（约 ${totalCnt} 人）`;
+    scopeText = `全部玩家（共 ${stats.poolCount} 人）`;
   }
 
   if (!validVal) {
@@ -3066,15 +4017,89 @@ function updateBatchLevelSummary() {
         ? '请填写非零整数等级差（例如 -100 表示降低 100 级）。'
         : `请填写有效目标等级（1 ~ ${state.maxLevel}）。`;
   } else if (scope === 'users' && !parseTargetUserQueries().length) {
-    $('blvl-summary').textContent = '请在上方填写至少一位目标玩家的昵称或公开 ID。';
+    $('blvl-summary').textContent = '请在上方搜索点选或粘贴至少一位目标玩家的昵称或公开 ID。';
   } else {
+    const impactNote = `预计实际变级 ${stats.affected} 人`;
     $('blvl-summary').textContent =
-      `将对「${scopeText}${excludeBanned ? ' · 不含封禁' : ''}」执行：${desc}${resetTalents ? '，并强制重置天赋' : '（不超预算则保留原天赋）'}。`;
+      `将对「${scopeText}${excludeBanned ? ' · 不含封禁' : ''}」执行：${desc}（${impactNote}，${resetTalents ? '并强制重置天赋' : '不超预算则保留原天赋'}）。`;
   }
   if ($('blvl-submit')) $('blvl-submit').disabled = Boolean(state.blvlSending) || !ready;
 }
 
-for (const id of ['blvl-scope', 'blvl-mode', 'blvl-exclude-banned', 'blvl-reset-talents']) {
+$('blvl-open-settings')?.addEventListener('click', () => {
+  switchTab('settings');
+  setTimeout(() => {
+    const target = $('level-cap')?.closest('.settings-card') || $('level-cap');
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    pulseHighlight(target);
+  }, 60);
+});
+$('blvl-user-search')?.addEventListener('input', renderBatchLevelCandidates);
+$('blvl-users-clear')?.addEventListener('click', () => setTargetUserQueries([]));
+
+function applyBatchLevelCondition(mode) {
+  const { users } = getBatchLevelConditionMatches();
+  if (users.length === 0) {
+    toast('当前筛选条件没有匹配到任何玩家。', true);
+    return;
+  }
+  const ids = users.map((u) => u.id);
+  if (mode === 'append') {
+    setTargetUserQueries([...parseTargetUserQueries(), ...ids]);
+    toast(`已追加 ${ids.length} 位符合条件的玩家（当前共选 ${parseTargetUserQueries().length} 人）。`);
+  } else {
+    setTargetUserQueries(ids);
+    toast(`已选入 ${ids.length} 位符合条件的玩家。`);
+  }
+}
+
+for (const [id, ev] of [
+  ['blvl-filter-min-lv', 'input'],
+  ['blvl-filter-max-lv', 'input'],
+  ['blvl-filter-after', 'input'],
+  ['blvl-filter-online', 'change'],
+  ['blvl-filter-unplayed', 'change'],
+]) {
+  $(id)?.addEventListener(ev, updateBatchLevelConditionPreview);
+}
+
+for (const btn of document.querySelectorAll('[data-blvl-cond]')) {
+  btn.addEventListener('click', () => {
+    const cond = btn.dataset.blvlCond;
+    if ($('blvl-filter-online')) $('blvl-filter-online').checked = false;
+    if ($('blvl-filter-unplayed')) $('blvl-filter-unplayed').checked = cond === 'unplayed';
+    if (cond === 'eq200') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = '200';
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '200';
+    } else if (cond === 'ge200') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = '200';
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '';
+    } else if (cond === 'max') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = String(state.maxLevel);
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '';
+    } else if (cond === 'unplayed') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = '';
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '';
+    }
+    updateBatchLevelConditionPreview();
+    applyBatchLevelCondition('replace');
+  });
+}
+
+$('blvl-filter-replace')?.addEventListener('click', () => applyBatchLevelCondition('replace'));
+$('blvl-filter-append')?.addEventListener('click', () => applyBatchLevelCondition('append'));
+
+$('blvl-mode')?.addEventListener('change', () => {
+  const mode = $('blvl-mode').value;
+  const valInput = $('blvl-value');
+  if (valInput) {
+    if (mode === 'scale' && (Number(valInput.value) > 10 || Number(valInput.value) <= 0)) valInput.value = '0.5';
+    else if (mode === 'delta' && Number(valInput.value) > 50) valInput.value = '-50';
+    else if ((mode === 'cap' || mode === 'set') && Number(valInput.value) < 1) valInput.value = '100';
+  }
+  updateBatchLevelSummary();
+});
+for (const id of ['blvl-scope', 'blvl-exclude-banned', 'blvl-reset-talents']) {
   $(id)?.addEventListener('change', updateBatchLevelSummary);
 }
 for (const id of ['blvl-value', 'blvl-users']) {
@@ -3082,12 +4107,22 @@ for (const id of ['blvl-value', 'blvl-users']) {
 }
 for (const btn of document.querySelectorAll('[data-level-preset]')) {
   btn.addEventListener('click', () => {
-    const [scope, mode, val] = (btn.dataset.levelPreset || '').split(':');
+    const [scope, mode, val, filterLv] = (btn.dataset.levelPreset || '').split(':');
     if (scope && $('blvl-scope')) $('blvl-scope').value = scope;
     if (mode && $('blvl-mode')) $('blvl-mode').value = mode;
     if (val && $('blvl-value')) $('blvl-value').value = val;
+    if (filterLv) {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = filterLv;
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = filterLv;
+      if ($('blvl-filter-online')) $('blvl-filter-online').checked = false;
+      if ($('blvl-filter-unplayed')) $('blvl-filter-unplayed').checked = false;
+      if ($('blvl-note') && !$('blvl-note').value) $('blvl-note').value = `将误注册的 ${filterLv} 级账号回调至 ${val} 级`;
+      updateBatchLevelSummary();
+      applyBatchLevelCondition('replace');
+      return;
+    }
     updateBatchLevelSummary();
-    if (scope === 'users') $('blvl-users')?.focus();
+    if (scope === 'users') $('blvl-user-search')?.focus();
   });
 }
 
@@ -3102,25 +4137,37 @@ $('broadcast-level-form')?.addEventListener('submit', async (event) => {
   const note = ($('blvl-note')?.value || '').trim();
   const userIds = scope === 'users' ? parseTargetUserQueries() : undefined;
   const summaryText = $('blvl-summary').textContent;
-  if (!window.confirm(`${summaryText}\n\n确认立即执行吗？（完成后可一键撤销）`)) return;
+  const chunks = scope === 'users' && userIds.length > 800
+    ? Array.from({ length: Math.ceil(userIds.length / 800) }, (_, i) => userIds.slice(i * 800, (i + 1) * 800))
+    : [userIds];
+  const batchTip = chunks.length > 1 ? `\n\n（目标超过 800 人，将自动分 ${chunks.length} 批提交执行）` : '';
+  if (!window.confirm(`${summaryText}${batchTip}\n\n确认立即执行吗？（完成后可一键撤销）`)) return;
   state.blvlSending = true;
   $('broadcast-level-fields').disabled = true;
   updateBatchLevelSummary();
   message('blvl-status', '');
   try {
-    const body = { scope, mode, value, excludeBanned, resetTalents };
-    if (userIds) body.userIds = userIds;
-    if (note) body.note = note;
-    const result = await api('broadcast-level', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-    const text = `批量调级完成：共调整 ${result.affectedAccounts} 位玩家${result.talentsReset ? `（自动重置超预算天赋 ${result.talentsReset} 人）` : ''}，在线玩家已即时同步。`;
+    let totalAffected = 0;
+    let totalTalentsReset = 0;
+    let lastResult = null;
+    for (let i = 0; i < chunks.length; ++i) {
+      const body = { scope, mode, value, excludeBanned, resetTalents };
+      if (chunks[i]) body.userIds = chunks[i];
+      if (note) body.note = chunks.length > 1 ? `${note} (${i + 1}/${chunks.length})` : note;
+      const result = await api('broadcast-level', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      totalAffected += Number(result.affectedAccounts) || 0;
+      totalTalentsReset += Number(result.talentsReset) || 0;
+      lastResult = result;
+    }
+    const text = `批量调级完成：共调整 ${totalAffected} 位玩家${totalTalentsReset ? `（自动重置超预算天赋 ${totalTalentsReset} 人）` : ''}，在线玩家已即时同步。`;
     message('blvl-status', text);
     toast(text);
     state.lastBatchLevel = {
-      auditId: Number(result.auditId) || 0,
-      text: `${result.summary || summaryText} · 实际影响 ${result.affectedAccounts} 人`,
+      auditId: Number(lastResult?.auditId) || 0,
+      text: `${lastResult?.summary || summaryText} · 实际影响 ${totalAffected} 人`,
     };
     if ($('blvl-last-card') && state.lastBatchLevel.auditId) {
       $('blvl-last-id').textContent = `#${state.lastBatchLevel.auditId}`;
@@ -3159,6 +4206,8 @@ const auditActionLabels = {
   user_edit: '存档修改',
   ban: '账号封禁',
   unban: '解除封禁',
+  batch_ban: '批量封禁',
+  batch_unban: '批量解封',
   hel_release: '解除地狱禁足',
   starter_grant: '初始花瓣',
   notice: '系统通知',
@@ -3637,6 +4686,8 @@ function switchTab(view) {
   if (view === 'broadcast') {
     paintInventory('broadcast');
     updateBroadcastSummary();
+    updateBatchLevelSummary();
+    if (!state.settings) loadSettings();
   }
   if (view === 'settings' && !state.starter) loadStarter();
   if (view === 'settings' && !state.settings) loadSettings();
@@ -3702,7 +4753,12 @@ $('super-spawn-cooldown').addEventListener('input', () => dirty('settings'));
 $('area-per-mob').addEventListener('input', () => dirty('settings'));
 $('open-spawn-zones')?.addEventListener('click', () => {
   switchTab('spawn');
-  setTimeout(() => $('spawn-zones-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
+  spawnEditor.setSidebarMode?.('zone');
+  setTimeout(() => {
+    const card = $('zone-inspector-card') || $('spawn-view');
+    card?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    pulseHighlight(card);
+  }, 120);
 });
 $('initial-level').addEventListener('input', () => dirty('settings'));
 $('daily-login-stars').addEventListener('input', () => dirty('settings'));

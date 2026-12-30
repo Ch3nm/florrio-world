@@ -88,7 +88,7 @@ export async function loadTerrain(map) {
   };
 }
 
-export function createWorldMap(canvas, { drawOverlay, onSelect }) {
+export function createWorldMap(canvas, { drawOverlay, onSelect, onHover }) {
   const $ = (id) => document.getElementById(id);
   const context = canvas.getContext('2d');
   const view = { x: 0, y: 0, scale: 1, fit: 1, width: 1, height: 1 };
@@ -185,7 +185,14 @@ export function createWorldMap(canvas, { drawOverlay, onSelect }) {
     drag = { start: position, moved: pointers.size > 1 };
   });
   canvas.addEventListener('pointermove', (event) => {
-    if (!pointers.has(event.pointerId)) return;
+    if (!pointers.has(event.pointerId)) {
+      if (map && onHover && pointers.size === 0) {
+        const position = local(event);
+        const candidate = worldAt(position.x, position.y);
+        onHover(inside(candidate) ? candidate : null, position);
+      }
+      return;
+    }
     const previous = pointers.get(event.pointerId);
     const position = local(event);
     if (pointers.size === 2) {
@@ -203,14 +210,18 @@ export function createWorldMap(canvas, { drawOverlay, onSelect }) {
     }
     pointers.set(event.pointerId, position);
     canvas.classList.toggle('dragging', drag.moved);
+    if (drag.moved) onHover?.(null, null);
     redraw();
+  });
+  canvas.addEventListener('pointerleave', () => {
+    onHover?.(null, null);
   });
   function release(event) {
     if (!pointers.has(event.pointerId)) return;
     if (event.type === 'pointerup' && !drag.moved) {
       const position = local(event);
       const candidate = worldAt(position.x, position.y);
-      if (inside(candidate)) onSelect?.(candidate);
+      if (inside(candidate)) onSelect?.(candidate, event);
     }
     pointers.delete(event.pointerId);
     if (!pointers.size) drag = null;
