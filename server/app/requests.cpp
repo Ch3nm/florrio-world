@@ -991,7 +991,13 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
       if (outcome.committed) {
         const auto slots = sessions_.guests_.equipment_slots(state_->identity);
         if (const auto splitter = find_primary_splitter(state_->equipment, slots)) {
-          begin_split(splitter->second);
+          // Never begin a split while the player is dead or in Bandage fake-death;
+          // otherwise equipping Soul Splitter after dying would create phantom or
+          // newly living split clones (infinite self-revive).
+          if (!state_->playing ||
+              (state_->world && state_->world->player_can_split(state_->account))) {
+            begin_split(splitter->second);
+          }
         }
       }
     }
@@ -1003,6 +1009,9 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
 }
 
 void Session::begin_split(std::uint8_t splitter_rarity) {
+  if (state_->playing && (!state_->world || !state_->world->player_can_split(state_->account))) {
+    return;
+  }
   const auto count = split_part_count(splitter_rarity);
   if (!sessions_.allow_split_squads()) {
     sessions_.leave_squad(state_->identity);

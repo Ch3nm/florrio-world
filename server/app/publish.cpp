@@ -109,8 +109,8 @@ void Session::prepare_world_input() {
   if (state_->is_split()) {
     const auto& primary = state_->split_parts[0];
     auto slots = core::talent_effects(primary.talents).slots;
-    if (const auto locked = world->locked_bandage_slot(state_->account)) {
-      slots = std::max(slots, *locked + 1);
+    for (const auto locked : world->locked_equipment_slots(state_->account)) {
+      slots = std::max(slots, locked + 1);
     }
     const auto equipped_end = primary.equipment.begin() +
                               std::min(slots, primary.equipment.size());
@@ -122,8 +122,7 @@ void Session::prepare_world_input() {
     }
   }
   const auto* base_record = world->players().find_account(state_->account);
-  if (!state_->is_split() && state_->playing && base_record &&
-      base_record->phase == sim::PlayerPhase::alive && base_record->body.valid()) {
+  if (!state_->is_split() && state_->playing && world->player_can_split(state_->account)) {
     const auto slots = world->talent_stats(state_->account).slots;
     const auto splitter_type = world::client_petal(world::Petal::splitter);
     std::optional<std::uint8_t> best_rarity;

@@ -867,8 +867,8 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
   auto& group = split_groups_[owner];
   bool topology_changed = group.parts.size() != part_count;
   if (group.parts.empty()) {
-    // Never start a fresh split while the base body is already dead.
-    if (base->phase != sim::PlayerPhase::alive) {
+    // Never start a fresh split while the base body is dead or in Bandage fake-death.
+    if (!player_can_split(owner)) {
       split_groups_.erase(owner);
       return false;
     }
@@ -889,17 +889,20 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
       anchor = active_body->position;
     }
     if (active_player->phase == sim::PlayerPhase::alive) {
-      anchor_alive = true;
       if (const auto* active_prof = profile(active_player->body);
-          active_prof && active_prof->max_health > 0) {
+          active_prof && active_prof->max_health > 0 && active_prof->health > 0 &&
+          !active_prof->status.undead(elapsed_)) {
+        anchor_alive = true;
         anchor_health_ratio = std::clamp(active_prof->health / active_prof->max_health, 0.01, 1.0);
       }
     }
   } else if (const auto* base_body = store_.find(base->body)) {
     anchor = base_body->position;
     if (base->phase == sim::PlayerPhase::alive) {
-      anchor_alive = true;
-      if (const auto* base_prof = profile(base->body); base_prof && base_prof->max_health > 0) {
+      if (const auto* base_prof = profile(base->body);
+          base_prof && base_prof->max_health > 0 && base_prof->health > 0 &&
+          !base_prof->status.undead(elapsed_)) {
+        anchor_alive = true;
         anchor_health_ratio = std::clamp(base_prof->health / base_prof->max_health, 0.01, 1.0);
       }
     }
@@ -1017,7 +1020,9 @@ void WorldInstance::clear_split_group(core::AccountId owner, bool preserve_activ
         if (players_.relocate(base->life, target_pos)) {
           refresh_entity_query(base->body);
         }
-        if (auto* base_prof = profile(base->body); base_prof && base_prof->max_health > 0) {
+        if (auto* base_prof = profile(base->body);
+            base_prof && base_prof->max_health > 0 && base_prof->health > 0 &&
+            !base_prof->status.undead(elapsed_)) {
           // Keep the lower health ratio across base and active clone so unsplit never heals.
           const double base_ratio = std::clamp(base_prof->health / base_prof->max_health, 0.01, 1.0);
           const double merged_ratio = std::min(base_ratio, active_ratio);
