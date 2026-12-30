@@ -307,7 +307,8 @@ Result Session::identify(const Bytes& frame) {
     state_->client_ip = client_ip_;
   }
   if (state_->ban_until && *state_->ban_until > sessions_.unix_seconds() &&
-      sessions_.chat_spam_summary(state_->identity).chat_spam_hits > 0) {
+      (sessions_.chat_spam_summary(state_->identity).chat_spam_hits >= 3 ||
+       state_->banned_request_strikes >= 3)) {
     const auto reject_token = state_->connection_token;
     if (state_->connections.empty()) {
       sessions_.sessions_.erase(reject_token);

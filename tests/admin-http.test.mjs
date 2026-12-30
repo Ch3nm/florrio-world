@@ -222,6 +222,8 @@ test(
           shopPetalMultipliers: {},
           customPricedPetalsInRandomShop: false,
           spawnExclusionRadius: 500,
+          allowSplitSquads: true,
+          splitSingleSquadSlot: true,
           spawnZoneOverrides: {},
         },
         bugRewardPool: [],
@@ -351,9 +353,44 @@ test(
       assert.equal(defaultPricingRes.status, 200);
       const defaultPricing = await defaultPricingRes.json();
       assert.deepEqual(defaultPricing.rarityBasePrices, [20, 400, 12000, 600000]);
+      assert.deepEqual(defaultPricing.craftChances, [0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001]);
       assert.equal(defaultPricing.petalMultipliers['4'], 0);
       assert.equal(defaultPricing.petalMultipliers['74'], 0);
       assert.equal(defaultPricing.petalMultipliers['108'], 0);
+      const settingsBeforeSplit = await (await request('settings')).json();
+      assert.equal(settingsBeforeSplit.gameplayTuning.allowSplitSquads, true);
+      assert.equal(settingsBeforeSplit.gameplayTuning.splitSingleSquadSlot, true);
+      const splitSettingsSave = await request('settings', {
+        method: 'PUT',
+        body: {
+          ...settingsBeforeSplit,
+          gameplayTuning: {
+            ...settingsBeforeSplit.gameplayTuning,
+            allowSplitSquads: false,
+            splitSingleSquadSlot: false,
+          },
+        },
+      });
+      assert.equal(splitSettingsSave.status, 200);
+      const settingsAfterSplit = await (await request('settings')).json();
+      assert.equal(settingsAfterSplit.gameplayTuning.allowSplitSquads, false);
+      assert.equal(settingsAfterSplit.gameplayTuning.splitSingleSquadSlot, false);
+      assert.equal(
+        (
+          await request('settings', {
+            method: 'PUT',
+            body: {
+              ...settingsAfterSplit,
+              gameplayTuning: {
+                ...settingsAfterSplit.gameplayTuning,
+                allowSplitSquads: true,
+                splitSingleSquadSlot: true,
+              },
+            },
+          })
+        ).status,
+        200,
+      );
       const adminShopRes = await request('shop');
       assert.equal(adminShopRes.status, 200);
       const adminShop = await adminShopRes.json();

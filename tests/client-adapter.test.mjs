@@ -666,6 +666,7 @@ test('shop pricing sync patches native WASM rarity base prices and per-petal mul
   let currentPricing = {
     version: '10',
     rarityBasePrices: [25, 500, 15000, 750000],
+    craftChances: [0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.002],
     petalMultipliers: { 2: 8.5, 4: 50, 74: 10 },
   };
   const runtime = { HEAPU8, HEAPU32, HEAPF32, HEAPF64 };
@@ -687,6 +688,25 @@ test('shop pricing sync patches native WASM rarity base prices and per-petal mul
   runtime.preMainLoop();
   assert.equal(HEAPF32[(5716272 + 4 * 40) >>> 2], 0.0);
 
+  // Craft chances table (444544) reflects server craftChances and overrides S->Et to 100% (1.0)
+  // only when Super Blood Sacrifice (type=108, rarity=7) is selected in the Craft panel.
+  assert.equal(HEAPF64[(444544 + 7 * 8) >>> 3], 0.002);
+  HEAPU8[5634568] = 108;
+  HEAPU8[5634569] = 7;
+  runtime.preMainLoop();
+  assert.equal(HEAPF64[(444544 + 7 * 8) >>> 3], 1.0);
+  // Switching selected craft petal to another Super petal restores server S->Et chance.
+  HEAPU8[5634568] = 5;
+  HEAPU8[5634569] = 7;
+  runtime.preMainLoop();
+  assert.equal(HEAPF64[(444544 + 7 * 8) >>> 3], 0.002);
+  // Ultra Blood Sacrifice (rarity=6) keeps normal Ultra->Super chance.
+  HEAPU8[5634568] = 108;
+  HEAPU8[5634569] = 6;
+  runtime.preMainLoop();
+  assert.equal(HEAPF64[(444544 + 6 * 8) >>> 3], 0.01);
+  assert.equal(HEAPF64[(444544 + 7 * 8) >>> 3], 0.002);
+
   // Once f429 finishes, preMainLoop snapshots originals and applies server pricing.
   HEAPU8[5721016] = 1;
   runtime.preMainLoop();
@@ -703,6 +723,7 @@ test('shop pricing sync patches native WASM rarity base prices and per-petal mul
   currentPricing = {
     version: '11',
     rarityBasePrices: [20, 400, 12000, 600000],
+    craftChances: [0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001],
     petalMultipliers: { 4: 1 },
   };
   HEAPU8[5800000 + 20] = 4;
@@ -713,4 +734,273 @@ test('shop pricing sync patches native WASM rarity base prices and per-petal mul
   assert.equal(HEAPF32[(5716272 + 2 * 40) >>> 2], 4.0);
   assert.equal(HEAPF32[(5716272 + 4 * 40) >>> 2], 1.0);
   assert.equal(HEAPF32[(5716272 + 74 * 40) >>> 2], 0.0);
+  assert.equal(HEAPF64[(444544 + 7 * 8) >>> 3], 0.001);
+});
+
+test('mobile fake-landscape touch taps hit rotated overlays, checkboxes animate smoothly, and split teammate minimap dots draw both halves', async () => {
+  const listeners = new Map();
+  const drawnArcs = [];
+  const drawnFillRects = [];
+  class FakeCanvasRenderingContext2D {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.font = '14px Game';
+      this.fillStyle = '#ffffff';
+      this.strokeStyle = '#000000';
+      this.lineWidth = 2;
+      this.globalAlpha = 1;
+      this._m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      this._stack = [];
+    }
+    save() { this._stack.push({ m: { ...this._m }, fillStyle: this.fillStyle, alpha: this.globalAlpha }); }
+    restore() {
+      const s = this._stack.pop();
+      if (s) { this._m = s.m; this.fillStyle = s.fillStyle; this.globalAlpha = s.alpha; }
+    }
+    clip() {}
+    setTransform(a, b, c, d, e, f) { this._m = { a, b, c, d, e, f }; }
+    getTransform() { return { ...this._m }; }
+    beginPath() {}
+    closePath() {}
+    moveTo() {}
+    lineTo() {}
+    quadraticCurveTo() {}
+    rect() {}
+    roundRect() {}
+    arc(x, y, r, s, e, ccw) { this._lastArc = { x, y, r, s, e, ccw }; }
+    fill() {
+      if (this._lastArc) {
+        drawnArcs.push({ ...this._lastArc, fillStyle: this.fillStyle });
+      }
+    }
+    stroke() {}
+    fillRect(x, y, w, h) { drawnFillRects.push({ x, y, w, h, fillStyle: this.fillStyle }); }
+    strokeRect() {}
+    measureText(text) { return { width: String(text).length * 9 }; }
+    fillText() {}
+    strokeText() {}
+    drawImage() {}
+  }
+
+  // Portrait phone fake-landscape: viewport rect is 400w x 800h, canvas backing store is 1600w x 800h (DPR=2).
+  // CSS rotates canvas 90° clockwise: canvas (x, y) maps to client (rect.right - y * rect.width / canvas.height, rect.top + x * rect.height / canvas.width).
+  const rect = { left: 0, top: 0, right: 400, bottom: 800, width: 400, height: 800 };
+  const mainCanvas = {
+    id: 'canvas',
+    width: 1600,
+    height: 800,
+    dataset: { fakeLandscape: 'true' },
+    style: { cursor: '' },
+    getBoundingClientRect: () => rect,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent() {},
+  };
+  const canvasToFakeLandscapeClient = (x, y) => ({
+    clientX: rect.right - (y * rect.width) / mainCanvas.height,
+    clientY: rect.top + (x * rect.height) / mainCanvas.width,
+  });
+
+  const heap = new ArrayBuffer(6 * 1024 * 1024);
+  const HEAPU8 = new Uint8Array(heap);
+  const HEAPU32 = new Uint32Array(heap);
+  const HEAPF32 = new Float32Array(heap);
+  const HEAPF64 = new Float64Array(heap);
+  const writeSso = (ptr, str) => {
+    const enc = Buffer.from(str);
+    HEAPU8.set(enc, ptr);
+    HEAPU8[ptr + 11] = enc.length;
+  };
+
+  // Seed WASM ECS with active world, a split guildmate (Part 0 skin=9 at (100,200), Part 1 skin=10 at (350,420)).
+  HEAPU8[5440332] = 1;
+  const ECS = 5440344;
+  const ent0 = 5600000, ent1 = 5600500;
+  const pc0 = 5601000, pc1 = 5601500;
+  const tr0 = 5602000, tr1 = 5602500;
+  const nc0 = 5603000, nc1 = 5603500;
+  const guild = 5610000, guildList = 5616000;
+  const playerList = 5616100, nameList = 5616200;
+
+  HEAPU32[(ent0 + 68) >>> 2] = pc0; HEAPU32[(ent0 + 84) >>> 2] = tr0;
+  HEAPU32[(ent1 + 68) >>> 2] = pc1; HEAPU32[(ent1 + 84) >>> 2] = tr1;
+  HEAPU32[pc0 >>> 2] = ent0; HEAPU8[pc0 + 16] = 9;
+  HEAPU32[pc1 >>> 2] = ent1; HEAPU8[pc1 + 16] = 10;
+  HEAPU8[tr0 + 352] = 1; HEAPF64[(tr0 + 360) >>> 3] = 100; HEAPF64[(tr0 + 368) >>> 3] = 200;
+  HEAPU8[tr1 + 352] = 0; HEAPF32[(tr1 + 12) >>> 2] = 350; HEAPF32[(tr1 + 16) >>> 2] = 420;
+  HEAPU32[nc0 >>> 2] = ent0; writeSso(nc0 + 12, 'SplitMate');
+  HEAPU32[nc1 >>> 2] = ent1; writeSso(nc1 + 12, 'SplitMate');
+
+  HEAPU32[(ECS + 84) >>> 2] = 2; HEAPU32[(ECS + 92) >>> 2] = playerList;
+  HEAPU32[playerList >>> 2] = pc0; HEAPU32[(playerList + 4) >>> 2] = pc1;
+  HEAPU32[(ECS + 636) >>> 2] = 2; HEAPU32[(ECS + 644) >>> 2] = nameList;
+  HEAPU32[nameList >>> 2] = nc0; HEAPU32[(nameList + 4) >>> 2] = nc1;
+  HEAPU32[(ECS + 1028) >>> 2] = 1; HEAPU32[(ECS + 1036) >>> 2] = guildList;
+  HEAPU32[guildList >>> 2] = guild;
+  HEAPU8[guild + 2444] = 1;
+  HEAPU32[(guild + 3568) >>> 2] = ent0;
+  writeSso(guild + 32, 'SplitMate');
+
+  const token = 'b'.repeat(64);
+  const prefs = { autoSwitchTalents: false, hideLowRarityDrops: false };
+  const presets = { activeSlot: -1, slots: Array.from({ length: 5 }, (_, slot) => ({ slot, saved: false, count: 0 })) };
+  const prefPosts = [];
+  const presetPosts = [];
+  const runtime = { HEAPU8, HEAPU32, HEAPF32, HEAPF64 };
+  const window = {
+    devicePixelRatio: 2,
+    location: { href: 'http://localhost:8490/' },
+    localStorage: { getItem: (k) => (k === 'cp6_player_id' ? token : null), setItem: () => {} },
+    Module: runtime,
+    setTimeout,
+    clearTimeout,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async fetch(url, init) {
+      if (url === '/world/accounts/preferences') {
+        if (init?.method === 'POST') {
+          const patch = JSON.parse(init.body);
+          Object.assign(prefs, patch);
+          if (patch.autoSwitchTalents !== undefined || patch.hideLowRarityDrops !== undefined) {
+            prefPosts.push(patch);
+          }
+        }
+        return { ok: true, status: 200, json: async () => ({ ...prefs }) };
+      }
+      if (url === '/world/accounts/talent-presets') {
+        if (init?.method === 'POST') {
+          const body = JSON.parse(init.body);
+          presetPosts.push(body);
+          if (body.action === 'save') {
+            presets.slots[body.slot] = { slot: body.slot, saved: true, count: 4 };
+            presets.activeSlot = body.slot;
+          }
+        }
+        return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(presets)) };
+      }
+      if (url === '/world/accounts/chat-preferences') {
+        return { ok: true, status: 200, json: async () => ({ superCraftChat: true }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+  const document = { getElementById: (id) => (id === 'canvas' ? mainCanvas : null) };
+  vm.runInNewContext(localSource, {
+    window,
+    document,
+    URL,
+    performance,
+    fetch: window.fetch,
+    CanvasRenderingContext2D: FakeCanvasRenderingContext2D,
+    TextDecoder,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  const ctx = new FakeCanvasRenderingContext2D(mainCanvas);
+  const drawSettingsFrame = () => {
+    drawnFillRects.length = 0;
+    ctx.save();
+    ctx.fillStyle = '#aaaaaa';
+    ctx.fillRect(100, 100, 560, 420);
+    ctx.fillStyle = '#666666';
+    ctx.fillRect(140, 320, 44, 44); // DPR=2 checkbox (>56px on DPR=3, 44px on DPR=2)
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '700 28px Game';
+    ctx.fillText('Hide other petals', 200, 290);
+    ctx.fillText('Equip drops', 200, 342);
+    ctx.restore();
+  };
+  drawSettingsFrame();
+
+  // Tap "Auto-switch talents" via rotated fake-landscape portrait touch coordinates!
+  const rowTapCanvas = { x: 240, y: 394 };
+  const rowTapClient = canvasToFakeLandscapeClient(rowTapCanvas.x, rowTapCanvas.y);
+  for (const fn of listeners.get('touchstart') || []) {
+    fn({
+      type: 'touchstart',
+      touches: [rowTapClient],
+      changedTouches: [rowTapClient],
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {},
+    });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(prefPosts.length, 1);
+  assert.equal(prefPosts[0].autoSwitchTalents, true);
+
+  // Immediately on the next frame (10ms later), the checkbox inner square must animate smoothly
+  // (strictly between 0 and full 20*s), NOT snap instantly to full width!
+  await new Promise((resolve) => setTimeout(resolve, 12));
+  drawSettingsFrame();
+  const innerCheckRects = drawnFillRects.filter((r) => r.fillStyle === '#dddddd');
+  assert.equal(innerCheckRects.length, 1);
+  const fullInnerW = (44 + 4) * (20 / 29);
+  assert.ok(innerCheckRects[0].w > 0.25 && innerCheckRects[0].w < fullInnerW * 0.95,
+    `Expected smooth animated checkbox width between 0 and full, got ${innerCheckRects[0].w}`);
+
+  // Draw Talents panel at high DPR (close button 64x64 > old 44/56px caps!) and tap preset 1 in fake-landscape.
+  ctx.save();
+  ctx.fillStyle = '#bb5555';
+  ctx.fillRect(100, 80, 1160, 620);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 32px Game';
+  ctx.fillText('Talents', 680, 115);
+  ctx.fillStyle = '#cc5555';
+  ctx.fillRect(1176, 100, 64, 64); // 64x64 close button on DPR=2.5+
+  ctx.restore();
+  // Button 1 sits directly below the close X (~cx=1208, y around 185..245).
+  const talentTapClient = canvasToFakeLandscapeClient(1208, 215);
+  for (const fn of listeners.get('pointerdown') || []) {
+    fn({
+      type: 'pointerdown',
+      pointerType: 'touch',
+      button: 0,
+      ...talentTapClient,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {},
+    });
+  }
+  for (const fn of listeners.get('pointerup') || []) {
+    fn({
+      type: 'pointerup',
+      pointerType: 'touch',
+      button: 0,
+      ...talentTapClient,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      stopImmediatePropagation: () => {},
+    });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(presetPosts.length, 1);
+  assert.deepEqual(presetPosts[0], { action: 'save', slot: 0 });
+
+  // Minimap dot sync: simulate native f870 drawing SplitMate's guild dot (Part 0 skin=9 at (100,200), cyan #1fdbde).
+  // Hook must automatically draw Part 1's right semicircle (skin=10, -pi/2..pi/2) at (350,420) in black + #1fdbde!
+  drawnArcs.length = 0;
+  ctx.beginPath();
+  ctx.arc(100, 200, 3.6, Math.PI * 0.5, Math.PI * 1.5, false);
+  ctx.fillStyle = '#000000';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(100, 200, 3.0, Math.PI * 0.5, Math.PI * 1.5, false);
+  ctx.fillStyle = '#1fdbde';
+  ctx.fill();
+
+  const siblingFill = drawnArcs.find(
+    (a) => a.fillStyle === '#1fdbde' && Math.abs(a.x - 350) < 0.1 && Math.abs(a.y - 420) < 0.1,
+  );
+  const siblingOutline = drawnArcs.find(
+    (a) => a.fillStyle === '#000000' && Math.abs(a.x - 350) < 0.1 && Math.abs(a.y - 420) < 0.1,
+  );
+  assert.ok(siblingOutline && Math.abs(siblingOutline.r - 3.6) < 0.01, 'Missing sibling black outline on minimap');
+  assert.ok(siblingFill && Math.abs(siblingFill.r - 3.0) < 0.01, 'Missing sibling cyan fill on minimap');
+  assert.ok(Math.abs(siblingFill.s + Math.PI * 0.5) < 0.01 && Math.abs(siblingFill.e - Math.PI * 0.5) < 0.01,
+    'Sibling Part 1 must render as right semicircle (-pi/2 .. +pi/2)');
 });

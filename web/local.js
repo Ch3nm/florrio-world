@@ -180,6 +180,33 @@
     };
   })();
 
+  // Convert pointer/touch/mouse client coordinates into canvas backing-store pixels,
+  // inverting the 90° clockwise CSS rotation applied in mobile portrait fake-landscape mode
+  // (#canvas[data-fake-landscape="true"] { transform: translate(100dvw, 0) rotate(90deg); }).
+  function sharedEventToCanvasPoint(canvas, event) {
+    if (!canvas || !event) return null;
+    const touch = event.changedTouches?.[0] ?? event.touches?.[0];
+    const clientX = event.clientX ?? touch?.clientX;
+    const clientY = event.clientY ?? touch?.clientY;
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
+    const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
+    if (!rect || !rect.width || !rect.height) return null;
+    const fakeLandscape = canvas.dataset?.fakeLandscape === 'true' ||
+      (typeof canvas.getAttribute === 'function' && canvas.getAttribute('data-fake-landscape') === 'true');
+    if (fakeLandscape) {
+      return {
+        canvas,
+        x: (clientY - rect.top) * canvas.width / rect.height,
+        y: (rect.right - clientX) * canvas.height / rect.width,
+      };
+    }
+    return {
+      canvas,
+      x: (clientX - rect.left) * canvas.width / rect.width,
+      y: (clientY - rect.top) * canvas.height / rect.height,
+    };
+  }
+
   // The frozen client draws its account and social controls on the canvas. Keep
   // the original renderer, but remove the Apple/Discord targets from its output
   // and input path before the client can expose them to the player.
@@ -300,15 +327,9 @@
       return strokeText.call(this, text, x, y, ...rest);
     };
     const block = (event) => {
-      const canvas = event.currentTarget;
-      const touch = event.changedTouches?.[0] ?? event.touches?.[0];
-      const clientX = event.clientX ?? touch?.clientX;
-      const clientY = event.clientY ?? touch?.clientY;
-      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
-      const rect = canvas.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const x = (clientX - rect.left) * canvas.width / rect.width;
-      const y = (clientY - rect.top) * canvas.height / rect.height;
+      const pt = sharedEventToCanvasPoint(event.currentTarget, event);
+      if (!pt) return;
+      const { x, y } = pt;
       if (!hidden.some((region) => x >= region.x && x <= region.x + region.width &&
           y >= region.y && y <= region.y + region.height)) return;
       event.preventDefault();
@@ -1380,21 +1401,9 @@
       };
     }
 
-    const eventToCanvasPoint = (event) => {
-      const canvas = document.getElementById('canvas');
-      if (!canvas) return null;
-      const touch = event.changedTouches?.[0] ?? event.touches?.[0];
-      const clientX = event.clientX ?? touch?.clientX;
-      const clientY = event.clientY ?? touch?.clientY;
-      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
-      const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
-      if (!rect || !rect.width || !rect.height) return null;
-      return {
-        canvas,
-        x: (clientX - rect.left) * canvas.width / rect.width,
-        y: (clientY - rect.top) * canvas.height / rect.height,
-      };
-    };
+    const eventToCanvasPoint = (event) => (
+      sharedEventToCanvasPoint(document.getElementById('canvas'), event)
+    );
 
     const handleMove = (event) => {
       const pt = eventToCanvasPoint(event);
@@ -2836,21 +2845,9 @@
       };
     }
 
-    const eventToPoint = (event) => {
-      const canvas = document.getElementById('canvas');
-      if (!canvas) return null;
-      const touch = event.changedTouches?.[0] ?? event.touches?.[0];
-      const clientX = event.clientX ?? touch?.clientX;
-      const clientY = event.clientY ?? touch?.clientY;
-      if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
-      const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
-      if (!rect || !rect.width || !rect.height) return null;
-      return {
-        canvas,
-        x: (clientX - rect.left) * canvas.width / rect.width,
-        y: (clientY - rect.top) * canvas.height / rect.height,
-      };
-    };
+    const eventToPoint = (event) => (
+      sharedEventToCanvasPoint(document.getElementById('canvas'), event)
+    );
 
     const hitBtn = (rect, x, y, touch) => {
       if (!rect || performance.now() - rect.time > 500) return false;
@@ -3204,13 +3201,9 @@
       const myVersion = ++prefsVersion;
       if (typeof patch.autoSwitchTalents === 'boolean') {
         prefsState.autoSwitchTalents = patch.autoSwitchTalents;
-        autoSwitchProgress = patch.autoSwitchTalents ? 1 : 0;
-        cbAnimInit = true;
       }
       if (typeof patch.hideLowRarityDrops === 'boolean') {
         prefsState.hideLowRarityDrops = patch.hideLowRarityDrops;
-        hideDropsProgress = patch.hideLowRarityDrops ? 1 : 0;
-        cbAnimInit = true;
       }
       try {
         const resp = await fetch('/world/accounts/preferences', {
@@ -3651,15 +3644,16 @@
       if (sq.time < rp.time - 0.5) return false;
       const u = Math.max(0.55, rp.width / 580);
       const minSize = Math.max(12, 13 * u);
-      const maxSize = Math.min(44, Math.max(26, 38 * u));
+      const maxSize = Math.max(44, 48 * u);
       const maxInset = Math.max(44, 48 * u);
+      const maxDiff = Math.max(5, 6 * u);
       return (
         sq.width >= minSize && sq.width <= maxSize &&
         sq.height >= minSize && sq.height <= maxSize &&
-        Math.abs(sq.width - sq.height) <= 5 &&
-        sq.right <= rp.right + 4 &&
+        Math.abs(sq.width - sq.height) <= maxDiff &&
+        sq.right <= rp.right + Math.max(4, 4 * u) &&
         rp.right - sq.right <= maxInset &&
-        sq.top >= rp.top - 4 &&
+        sq.top >= rp.top - Math.max(4, 4 * u) &&
         sq.top - rp.top <= maxInset
       );
     };
@@ -3683,12 +3677,13 @@
       // placing buttons 1..5 directly vertically underneath X. Stay anchored to the
       // panel/X geometry (never clamp back into the viewport when X is off-screen).
       const u = Math.max(0.55, panel.width / 580);
-      const validClose = closeBtn && closeBtn.width >= 12 && closeBtn.width <= 44;
+      const maxCloseSize = Math.max(44, 48 * u);
+      const validClose = closeBtn && closeBtn.width >= 12 && closeBtn.width <= maxCloseSize;
       const borderW = validClose && closeBtn.lineWidth > 0
-        ? Math.max(2.5, Math.min(5.5, closeBtn.lineWidth))
+        ? Math.max(2.5, Math.min(Math.max(5.5, 8 * u), closeBtn.lineWidth))
         : Math.max(3.6, 4.4 * u);
       const btnSize = validClose
-        ? Math.max(14, Math.min(34, (closeBtn.width + closeBtn.height) / 2))
+        ? Math.max(14, Math.min(Math.max(34, 42 * u), (closeBtn.width + closeBtn.height) / 2))
         : Math.round(21.5 * u);
       const closeInset = Math.round(13 * u);
       const rawLeft = validClose
@@ -3862,8 +3857,17 @@
       const stroke = typeof ctx.strokeStyle === 'string' ? ctx.strokeStyle : '';
       const lw = (Number(ctx.lineWidth) || 0) * scaleY;
 
+      const dprScale = Math.max(
+        1,
+        scaleY || 1,
+        (typeof window !== 'undefined' && Number(window.devicePixelRatio)) || 1,
+      );
+      const maxSqSize = 56 * dprScale;
+      const maxSqDiff = 6 * dprScale;
+
       if ((fillTag & 12) !== 0 &&
-          width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
+          width >= 12 && width <= maxSqSize && height >= 12 && height <= maxSqSize &&
+          Math.abs(width - height) <= maxSqDiff) {
         const sq = {
           left, top, right, bottom, width, height,
           cx: (left + right) / 2, cy: (top + bottom) / 2,
@@ -3933,8 +3937,17 @@
           }
         }
       }
+      const dprScale = Math.max(
+        1,
+        scaleY || 1,
+        (typeof window !== 'undefined' && Number(window.devicePixelRatio)) || 1,
+      );
+      const maxSqSize = 56 * dprScale;
+      const maxSqDiff = 6 * dprScale;
+
       if ((strokeTag & 12) !== 0 &&
-          width >= 12 && width <= 56 && height >= 12 && height <= 56 && Math.abs(width - height) <= 6) {
+          width >= 12 && width <= maxSqSize && height >= 12 && height <= maxSqSize &&
+          Math.abs(width - height) <= maxSqDiff) {
         let matchedFill = null;
         for (let i = recentSmallSquares.length - 1; i >= 0; --i) {
           const prev = recentSmallSquares[i];
@@ -4300,21 +4313,9 @@
       return origPre?.apply(this, args);
     };
 
-    const eventPoint = (event) => {
-      const canvas = document.getElementById('canvas');
-      if (!canvas) return null;
-      const touch = event.changedTouches?.[0] ?? event.touches?.[0];
-      const cx = event.clientX ?? touch?.clientX;
-      const cy = event.clientY ?? touch?.clientY;
-      if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
-      const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
-      if (!rect || !rect.width || !rect.height) return null;
-      return {
-        canvas,
-        x: (cx - rect.left) * canvas.width / rect.width,
-        y: (cy - rect.top) * canvas.height / rect.height,
-      };
-    };
+    const eventPoint = (event) => (
+      sharedEventToCanvasPoint(document.getElementById('canvas'), event)
+    );
 
     const hitRect = (rect, x, y, pad = 0) => {
       if (!rect || performance.now() - rect.time > 450) return false;
@@ -4322,20 +4323,23 @@
         y >= rect.top - pad && y <= rect.bottom + pad;
     };
 
-    const hitSettingsRow = (x, y) => {
+    const hitSettingsRow = (x, y, touch = false) => {
       const now = performance.now();
       for (const row of settingsRows) {
         if (now - row.time > 450) continue;
-        if (x >= row.left && x <= row.right && y >= row.top && y <= row.bottom) return row;
+        const padX = touch ? Math.max(8, (row.bottom - row.top) * 0.25) : 0;
+        const padY = touch ? Math.max(6, (row.bottom - row.top) * 0.2) : 0;
+        if (x >= row.left - padX && x <= row.right + padX &&
+            y >= row.top - padY && y <= row.bottom + padY) return row;
       }
       return null;
     };
 
     const hitTalentBtn = (x, y, touch) => {
       const now = performance.now();
-      const pad = touch ? 6 : 3;
       for (const btn of talentButtons) {
         if (now - btn.time > 450) continue;
+        const pad = touch ? Math.max(8, (btn.right - btn.left) * 0.25) : 3;
         if (x >= btn.left - pad && x <= btn.right + pad && y >= btn.top - pad && y <= btn.bottom + pad) {
           return btn;
         }
@@ -4344,7 +4348,7 @@
     };
 
     const inAnyOverlay = (x, y, touch = false) => {
-      const pad = touch ? 6 : 2;
+      const pad = touch ? 12 : 2;
       return hitRect(talentColumnRect, x, y, pad) || hitRect(settingsExtRect, x, y, pad);
     };
 
@@ -4398,7 +4402,7 @@
         }
       }
       const inOverlay = inAnyOverlay(pt.x, pt.y, touch);
-      const overInteractive = Boolean(hitSettingsRow(pt.x, pt.y) || hitTalentBtn(pt.x, pt.y, touch));
+      const overInteractive = Boolean(hitSettingsRow(pt.x, pt.y, touch) || hitTalentBtn(pt.x, pt.y, touch));
       if (pt.canvas.style) {
         if (overInteractive) {
           pt.canvas.style.cursor = 'pointer';
@@ -4419,15 +4423,26 @@
       }
     };
 
+    let lastTouchDownAt = 0;
+    let lastPointerDownAt = 0;
+    let lastPointerDownType = '';
+    let lastDownX = -1e9;
+    let lastDownY = -1e9;
+
     const onPress = (event) => {
       if (dispatchingSynthetic) return;
       const pt = eventPoint(event);
       if (!pt) return;
+      const now = performance.now();
       const touch = event.type === 'touchstart' || event.type === 'touchend' ||
         event.type === 'touchcancel' || event.pointerType === 'touch';
-      const row = hitSettingsRow(pt.x, pt.y);
-      const btn = !row ? hitTalentBtn(pt.x, pt.y, touch) : null;
-      const inOverlay = Boolean(row || btn || inAnyOverlay(pt.x, pt.y, touch));
+      const recentTouch = now - lastTouchDownAt <= 500 ||
+        (lastPointerDownType === 'touch' && now - lastPointerDownAt <= 500);
+      const useTouchHitbox = touch ||
+        (recentTouch && (event.type === 'mousedown' || event.type === 'mouseup' || event.type === 'click'));
+      const row = hitSettingsRow(pt.x, pt.y, useTouchHitbox);
+      const btn = !row ? hitTalentBtn(pt.x, pt.y, useTouchHitbox) : null;
+      const inOverlay = Boolean(row || btn || inAnyOverlay(pt.x, pt.y, useTouchHitbox));
       const isUp = event.type === 'pointerup' || event.type === 'mouseup' ||
         event.type === 'touchend' || event.type === 'touchcancel' ||
         event.type === 'pointercancel' || event.type === 'click';
@@ -4446,7 +4461,6 @@
         return;
       }
 
-      const now = performance.now();
       const isDown = event.type === 'pointerdown' || event.type === 'touchstart' || event.type === 'mousedown';
       if (isDown) {
         pressedInOverlay = true;
@@ -4455,8 +4469,36 @@
         pressedInOverlay = false;
       }
 
+      const nearLastDown = Math.hypot(pt.x - lastDownX, pt.y - lastDownY) <= 48;
+      const acceptDown = () => {
+        if (event.type === 'pointerdown') {
+          const dup = touch && nearLastDown && now - lastTouchDownAt <= 80;
+          lastPointerDownAt = now;
+          lastPointerDownType = event.pointerType || 'mouse';
+          lastDownX = pt.x;
+          lastDownY = pt.y;
+          return !dup;
+        }
+        if (event.type === 'touchstart') {
+          const dup = lastPointerDownType === 'touch' && nearLastDown && now - lastPointerDownAt <= 80;
+          lastTouchDownAt = now;
+          lastDownX = pt.x;
+          lastDownY = pt.y;
+          return !dup;
+        }
+        if (event.type === 'mousedown') {
+          if (now - lastPointerDownAt <= 500 || now - lastTouchDownAt <= 500) return false;
+          lastPointerDownAt = now;
+          lastPointerDownType = 'mouse';
+          lastDownX = pt.x;
+          lastDownY = pt.y;
+          return true;
+        }
+        return false;
+      };
+
       if (row) {
-        if (isDown && now - lastClickAt > 120) {
+        if (isDown && acceptDown()) {
           lastClickAt = now;
           if (row.key === 'autoSwitchTalents') {
             void updatePreferences({ autoSwitchTalents: !prefsState.autoSwitchTalents });
@@ -4471,7 +4513,7 @@
       if (btn) {
         const isRightClick = event.button === 2;
         if (isDown) {
-          if (now - lastClickAt <= 120) {
+          if (!acceptDown()) {
             stopAll(event);
             return;
           }
@@ -4779,12 +4821,18 @@
     }
   }
   // Build 52618cae. Synchronize server-configured shop rarity base prices
-  // (f64[10] at 444272, indices 4..7) and per-petal price multipliers
-  // (f32 at 5716272 + type * 40, initialized once when u8[5721016] becomes 1)
-  // directly into native WASM memory so the original Shop UI displays and
-  // validates custom prices and unpriced petals (e.g. Square, Coin) natively.
+  // (f64[10] at 444272, indices 4..7), per-petal price multipliers
+  // (f32 at 5716272 + type * 40, initialized once when u8[5721016] becomes 1),
+  // and crafting success probabilities (f64[8] at 444544, read by f7033)
+  // directly into native WASM memory so the original Shop & Craft UIs display
+  // custom prices, craft probabilities, and 100% Super Blood Sacrifice natively.
   const syncShopPricing = (() => {
     const RARITY_BASE_ADDR = 444272;
+    const CRAFT_CHANCES_ADDR = 444544;
+    const CRAFT_STATE_PTR_ADDR = 5634180;
+    const CRAFT_SELECTED_FALLBACK_ADDR = 5634568;
+    const SACRIFICE_PETAL_TYPE = 108;
+    const SUPER_RARITY_INDEX = 7;
     const PETAL_PRICE_BASE_ADDR = 5716272;
     const PETAL_PRICE_STRIDE = 40;
     const PETAL_PRICE_INIT_FLAG = 5721016;
@@ -4795,9 +4843,11 @@
     const SINGLETON_OFFERS_LEN = 30;
     const REFRESH_INTERVAL_MS = 120000;
     const FOCUS_MIN_GAP_MS = 15000;
+    const DEFAULT_CRAFT_CHANCES = [0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001];
 
     let originalBasePrices = null;
     let originalPetalMultipliers = null;
+    let originalCraftChances = null;
     let latestData = null;
     let appliedVersion = '';
     let appliedBuffer = null;
@@ -4823,6 +4873,49 @@
             floats[(PETAL_PRICE_BASE_ADDR + type * PETAL_PRICE_STRIDE) >>> 2];
         }
       }
+      if (!originalCraftChances) {
+        originalCraftChances = [];
+        for (let i = 0; i < 8; ++i) {
+          const val = doubles[(CRAFT_CHANCES_ADDR + i * 8) >>> 3];
+          originalCraftChances.push(Number.isFinite(val) && val > 0 ? val : DEFAULT_CRAFT_CHANCES[i]);
+        }
+      }
+    };
+
+    const syncCraftChanceTable = () => {
+      const { HEAPU8: bytes, HEAPU32: words, HEAPF64: doubles } = runtime;
+      if (!bytes || !words || !doubles || bytes.length <= CRAFT_SELECTED_FALLBACK_ADDR + 2) return;
+      if (!originalCraftChances) {
+        originalCraftChances = [];
+        for (let i = 0; i < 8; ++i) {
+          const val = doubles[(CRAFT_CHANCES_ADDR + i * 8) >>> 3];
+          originalCraftChances.push(Number.isFinite(val) && val > 0 ? val : DEFAULT_CRAFT_CHANCES[i]);
+        }
+      }
+      const chances =
+        Array.isArray(latestData?.craftChances) && latestData.craftChances.length === 8
+          ? latestData.craftChances
+          : originalCraftChances;
+      for (let i = 0; i < 7; ++i) {
+        const val = Number(chances[i]);
+        if (Number.isFinite(val) && val >= 0 && val <= 1) {
+          doubles[(CRAFT_CHANCES_ADDR + i * 8) >>> 3] = val;
+        }
+      }
+      const craftPtr = words[CRAFT_STATE_PTR_ADDR >>> 2];
+      const selAddr =
+        craftPtr > 0 && craftPtr + 26 <= bytes.length
+          ? craftPtr + 24
+          : CRAFT_SELECTED_FALLBACK_ADDR;
+      const selType = bytes[selAddr];
+      const selRarity = bytes[selAddr + 1];
+      const baseSuperChance = Number(chances[SUPER_RARITY_INDEX]);
+      const normalSuper =
+        Number.isFinite(baseSuperChance) && baseSuperChance >= 0 && baseSuperChance <= 1
+          ? baseSuperChance
+          : DEFAULT_CRAFT_CHANCES[SUPER_RARITY_INDEX];
+      doubles[(CRAFT_CHANCES_ADDR + SUPER_RARITY_INDEX * 8) >>> 3] =
+        selType === SACRIFICE_PETAL_TYPE && selRarity === SUPER_RARITY_INDEX ? 1.0 : normalSuper;
     };
 
     const applyIfReady = () => {
@@ -4887,13 +4980,16 @@
           if (!payload || typeof payload !== 'object') return;
           const version = String(payload.version ?? '') + '|' +
             JSON.stringify(payload.rarityBasePrices ?? []) + '|' +
+            JSON.stringify(payload.craftChances ?? []) + '|' +
             JSON.stringify(payload.petalMultipliers ?? {});
           latestData = {
             version,
             rarityBasePrices: payload.rarityBasePrices,
+            craftChances: payload.craftChances,
             petalMultipliers: payload.petalMultipliers,
           };
           applyIfReady();
+          syncCraftChanceTable();
         })
         .catch(() => {})
         .finally(() => {
@@ -4937,6 +5033,7 @@
     fetchPricing(true);
 
     return function tick() {
+      syncCraftChanceTable();
       if (disabled) return;
       applyIfReady();
       if (pollOffersChanged()) {
@@ -4946,6 +5043,276 @@
       }
     };
   })();
+
+  // Build 52618cae. Native f2242 only stores one flower handle per guild/squad member,
+  // so a split teammate's minimap dot is cut in half (skin 9 left semicircle) with no
+  // sibling half(ves). Hook native f870's guild (#1fdbde) and squad (#ff94c9) dot fill
+  // and render the missing sibling split bodies inside the exact active minimap transform.
+  function installSplitTeammateMinimapSync() {
+    if (typeof CanvasRenderingContext2D === 'undefined') return;
+    const proto = CanvasRenderingContext2D.prototype;
+    const origArc = proto.arc;
+    const origFill = proto.fill;
+    if (typeof origArc !== 'function' || typeof origFill !== 'function') return;
+
+    const WORLD_ACTIVE_ADDR = 5440332;
+    const ECS_BASE = 5440344;
+    const PLAYER_COUNT_ADDR = ECS_BASE + 84;
+    const PLAYER_DATA_ADDR = ECS_BASE + 92;
+    const VIEW_COUNT_ADDR = ECS_BASE + 576;
+    const VIEW_DATA_ADDR = ECS_BASE + 584;
+    const NAME_COUNT_ADDR = ECS_BASE + 636;
+    const NAME_DATA_ADDR = ECS_BASE + 644;
+    const GUILD_COUNT_ADDR = ECS_BASE + 1028;
+    const GUILD_DATA_ADDR = ECS_BASE + 1036;
+    const SQUAD_COUNT_ADDR = ECS_BASE + 1096;
+    const SQUAD_DATA_ADDR = ECS_BASE + 1104;
+    const ENTITY_CHUNKS_ADDR = ECS_BASE + 1504;
+    const GUILD_COLOR = '#1fdbde';
+    const SQUAD_COLOR = '#ff94c9';
+    const decoder = typeof TextDecoder === 'function' ? new TextDecoder() : null;
+
+    let lastArcCtx = null;
+    let lastArcX = 0;
+    let lastArcY = 0;
+    let lastArcR = 0;
+    let reentrant = false;
+
+    const readNativeString = (bytes, words, ptr) => {
+      if (!ptr || ptr + 12 > bytes.length) return '';
+      const flag = bytes[ptr + 11];
+      let start;
+      let len;
+      if (flag & 0x80) {
+        start = words[ptr >>> 2];
+        len = words[(ptr + 4) >>> 2];
+      } else {
+        start = ptr;
+        len = flag;
+      }
+      if (!len || start + len > bytes.length || len > 128) return '';
+      if (decoder) return decoder.decode(bytes.subarray(start, start + len));
+      let s = '';
+      for (let i = 0; i < len; ++i) s += String.fromCharCode(bytes[start + i]);
+      return s;
+    };
+
+    const readEntityPos = (bytes, words, floats, doubles, entity) => {
+      if (!entity || entity + 88 > bytes.length) return null;
+      const transform = words[(entity + 84) >>> 2];
+      if (!transform || transform + 376 > bytes.length) return null;
+      if (bytes[transform + 352]) {
+        const x = doubles[(transform + 360) >>> 3];
+        const y = doubles[(transform + 368) >>> 3];
+        if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+      }
+      const x = floats[(transform + 12) >>> 2];
+      const y = floats[(transform + 16) >>> 2];
+      if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+      return null;
+    };
+
+    const resolveHandle = (bytes, words, handle) => {
+      if (!handle || handle < 32768) return 0;
+      const chunkPtrAddr = ENTITY_CHUNKS_ADDR + ((handle >>> 7) & 252);
+      if (chunkPtrAddr + 4 > bytes.length) return 0;
+      const chunk = words[chunkPtrAddr >>> 2];
+      if (!chunk) return 0;
+      const entity = chunk + (handle & 511) * 408;
+      if (entity + 32 > bytes.length) return 0;
+      if (((words[(entity + 28) >>> 2] ^ handle) >>> 0) > 32767) return 0;
+      return entity;
+    };
+
+    const findMatchingTeammate = (bytes, words, floats, doubles, isSquad, x, y) => {
+      if (isSquad) {
+        if (!words[SQUAD_COUNT_ADDR >>> 2]) return null;
+        const listPtr = words[SQUAD_DATA_ADDR >>> 2];
+        const squad = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
+        if (!squad || squad + 208 > bytes.length) return null;
+        for (let i = 0; i < 4; ++i) {
+          if ((bytes[squad + 204 + i] & 1) === 0) continue;
+          const handle = words[(squad + 12 + i * 4) >>> 2];
+          const entity = resolveHandle(bytes, words, handle);
+          if (!entity) continue;
+          const playerComp = words[(entity + 68) >>> 2];
+          if (!playerComp || playerComp + 20 > bytes.length) continue;
+          const skin = bytes[playerComp + 16];
+          if (skin < 9 || skin > 13) continue;
+          const pos = readEntityPos(bytes, words, floats, doubles, entity);
+          if (!pos) continue;
+          if (Math.abs(pos.x - x) <= 1.5 && Math.abs(pos.y - y) <= 1.5) {
+            return {
+              entity,
+              skin,
+              name: readNativeString(bytes, words, squad + 76 + i * 12),
+            };
+          }
+        }
+        return null;
+      }
+      if (!words[GUILD_COUNT_ADDR >>> 2]) return null;
+      const listPtr = words[GUILD_DATA_ADDR >>> 2];
+      const guild = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
+      if (!guild || guild + 4800 > bytes.length) return null;
+      for (let i = 0; i < 100; ++i) {
+        if ((bytes[guild + 2444 + i] & 1) === 0) continue;
+        const entity = words[(guild + 3568 + i * 12) >>> 2];
+        if (!entity || entity + 88 > bytes.length) continue;
+        const playerComp = words[(entity + 68) >>> 2];
+        if (!playerComp || playerComp + 20 > bytes.length) continue;
+        const skin = bytes[playerComp + 16];
+        if (skin < 9 || skin > 13) continue;
+        const pos = readEntityPos(bytes, words, floats, doubles, entity);
+        if (!pos) continue;
+        if (Math.abs(pos.x - x) <= 1.5 && Math.abs(pos.y - y) <= 1.5) {
+          return {
+            entity,
+            skin,
+            name: readNativeString(bytes, words, guild + 32 + i * 12),
+          };
+        }
+      }
+      return null;
+    };
+
+    const drawMinimapDot = (ctx, x, y, r, skin, color) => {
+      let start = 0;
+      let end = Math.PI * 2;
+      if (skin === 9) {
+        start = Math.PI * 0.5;
+        end = Math.PI * 1.5;
+      } else if (skin === 10) {
+        start = -Math.PI * 0.5;
+        end = Math.PI * 0.5;
+      }
+      const prevStyle = ctx.fillStyle;
+      ctx.beginPath();
+      origArc.call(ctx, x, y, r * 1.2, start, end, false);
+      ctx.fillStyle = '#000000';
+      origFill.call(ctx);
+      ctx.beginPath();
+      origArc.call(ctx, x, y, r, start, end, false);
+      ctx.fillStyle = color;
+      origFill.call(ctx);
+      ctx.fillStyle = prevStyle;
+    };
+
+    const drawSiblingsIfSplitTeammate = (ctx, color, x, y, r) => {
+      const { HEAPU8: bytes, HEAPU32: words, HEAPF32: floats, HEAPF64: doubles } = runtime;
+      if (!bytes || !words || !floats || !doubles ||
+          bytes.length <= ENTITY_CHUNKS_ADDR + 256 || !bytes[WORLD_ACTIVE_ADDR]) {
+        return;
+      }
+      const isSquad = color === SQUAD_COLOR;
+      const matched = findMatchingTeammate(bytes, words, floats, doubles, isSquad, x, y);
+      if (!matched || !matched.name) return;
+
+      // Exclude the viewer's own followed and split entities (drawn in yellow natively).
+      const selfEntities = new Set();
+      if (words[VIEW_COUNT_ADDR >>> 2]) {
+        const viewList = words[VIEW_DATA_ADDR >>> 2];
+        const view = viewList && viewList + 4 <= bytes.length ? words[viewList >>> 2] : 0;
+        if (view && view + 92 <= bytes.length) {
+          const follow = words[(view + 12) >>> 2];
+          if (follow) selfEntities.add(follow);
+          const splitCount = words[(view + 80) >>> 2];
+          const splitData = words[(view + 88) >>> 2];
+          if (splitCount > 0 && splitCount <= 8 && splitData && splitData + splitCount * 12 <= bytes.length) {
+            for (let i = 0; i < splitCount; ++i) {
+              const e = words[(splitData + i * 12) >>> 2];
+              if (e) selfEntities.add(e);
+            }
+          }
+        }
+      }
+      if (selfEntities.has(matched.entity)) return;
+
+      const nameCount = words[NAME_COUNT_ADDR >>> 2];
+      const nameData = words[NAME_DATA_ADDR >>> 2];
+      const playerCount = words[PLAYER_COUNT_ADDR >>> 2];
+      const playerData = words[PLAYER_DATA_ADDR >>> 2];
+      if (!nameCount || !nameData || !playerCount || !playerData) return;
+
+      const entityNames = new Map();
+      for (let i = 0; i < nameCount; ++i) {
+        const comp = words[(nameData + i * 4) >>> 2];
+        if (!comp || comp + 24 > bytes.length) continue;
+        const ent = words[comp >>> 2];
+        if (!ent) continue;
+        entityNames.set(ent, readNativeString(bytes, words, comp + 12));
+      }
+
+      const isTwoPart = matched.skin === 9 || matched.skin === 10;
+      const minSkin = isTwoPart ? 9 : 11;
+      const maxSkin = isTwoPart ? 10 : 13;
+      const drawnSkins = new Set([matched.skin]);
+      const bestBySkin = new Map();
+
+      for (let i = 0; i < playerCount; ++i) {
+        const playerComp = words[(playerData + i * 4) >>> 2];
+        if (!playerComp || playerComp + 20 > bytes.length) continue;
+        const ent = words[playerComp >>> 2];
+        if (!ent || ent === matched.entity || selfEntities.has(ent)) continue;
+        const skin = bytes[playerComp + 16];
+        if (skin < minSkin || skin > maxSkin || drawnSkins.has(skin)) continue;
+        if (entityNames.get(ent) !== matched.name) continue;
+        const pos = readEntityPos(bytes, words, floats, doubles, ent);
+        if (!pos) continue;
+        const distSq = (pos.x - x) * (pos.x - x) + (pos.y - y) * (pos.y - y);
+        const prev = bestBySkin.get(skin);
+        if (!prev || distSq < prev.distSq) {
+          bestBySkin.set(skin, { x: pos.x, y: pos.y, skin, distSq });
+        }
+      }
+
+      if (bestBySkin.size === 0) return;
+      reentrant = true;
+      sharedCanvasPath.enterReentrant();
+      try {
+        for (const sibling of bestBySkin.values()) {
+          drawMinimapDot(ctx, sibling.x, sibling.y, r, sibling.skin, color);
+        }
+      } finally {
+        reentrant = false;
+        sharedCanvasPath.leaveReentrant();
+      }
+    };
+
+    proto.arc = function (x, y, radius, startAngle, endAngle, anticlockwise) {
+      if (!reentrant && this.canvas?.id === 'canvas') {
+        lastArcCtx = this;
+        lastArcX = x;
+        lastArcY = y;
+        lastArcR = radius;
+      }
+      return origArc.call(this, x, y, radius, startAngle, endAngle, anticlockwise);
+    };
+
+    const normalizeDotColor = (style) => {
+      if (typeof style !== 'string') return '';
+      const s = style.trim().toLowerCase();
+      if (s === GUILD_COLOR || s === 'rgb(31, 219, 222)' || s === 'rgb(31,219,222)') return GUILD_COLOR;
+      if (s === SQUAD_COLOR || s === 'rgb(255, 148, 201)' || s === 'rgb(255,148,201)') return SQUAD_COLOR;
+      return '';
+    };
+
+    proto.fill = function (...args) {
+      const result = origFill.apply(this, args);
+      if (!reentrant && args.length === 0 && this === lastArcCtx && this.canvas?.id === 'canvas') {
+        const color = normalizeDotColor(this.fillStyle);
+        if (color && Number.isFinite(lastArcR) && lastArcR > 0) {
+          const x = lastArcX;
+          const y = lastArcY;
+          const r = lastArcR;
+          lastArcCtx = null;
+          drawSiblingsIfSplitTeammate(this, color, x, y, r);
+        }
+      }
+      return result;
+    };
+  }
+  installSplitTeammateMinimapSync();
 
   const preMainLoop = runtime.preMainLoop;
   runtime.preMainLoop = function (...args) {

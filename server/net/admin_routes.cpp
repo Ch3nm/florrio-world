@@ -732,6 +732,11 @@ AccountResponse public_shop_pricing(store::Guests& guests, const world::WorldCat
     if (i) out += ',';
     out += std::to_string(tuning.shop_rarity_base_prices[i]);
   }
+  out += "],\"craftChances\":[";
+  for (std::size_t i = 0; i < tuning.craft_chances.size(); ++i) {
+    if (i) out += ',';
+    out += format_shop_number(tuning.craft_chances[i]);
+  }
   out += "],\"petalMultipliers\":{";
   bool first = true;
   for (const auto& petal : catalog.petals()) {

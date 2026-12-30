@@ -91,6 +91,11 @@ void timed_exchange(const std::filesystem::path& path) {
   require(guests.pickup(special, "squares", 4, 7, 5).committed &&
               guests.oracle_craft(special, "square-oracle", 4, 7, 100).consumed == 5 &&
               count(guests, special, 4, 8) == 1 &&
+              guests.pickup(special, "sacrifices", 108, 7, 5).committed &&
+              guests.oracle_craft(special, "sacrifice-oracle", 108, 7,
+                                  100 + core::oracle_cooldown + 1)
+                      .consumed == 5 &&
+              count(guests, special, 108, 8) == 1 &&
               guests.oracle_craft(special, "basic-oracle", 1, 1, 1e6).error ==
                   "invalid-oracle-craft" &&
               guests.pickup(special, "native-material", 111, 0, 2).committed &&

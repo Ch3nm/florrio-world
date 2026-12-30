@@ -244,8 +244,11 @@ Result Session::receive_reliable(const Bytes& frame) {
           request.command == client_command::trade ||
           request.command == client_command::plinko;
       if (active_banned_cmd) {
-        sessions_.record_social_activity(*state_, true, std::chrono::steady_clock::now());
-        if (++state_->banned_request_strikes >= 3) {
+        const auto strikes = ++state_->banned_request_strikes;
+        if (request.command == client_command::chat || strikes >= 3) {
+          sessions_.record_social_activity(*state_, true, std::chrono::steady_clock::now());
+        }
+        if (strikes >= 3) {
           disconnect();
           return {{}, true, "Banned account continued sending requests"};
         }
@@ -950,10 +953,12 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
 }
 
 void Session::begin_split(std::uint8_t splitter_rarity) {
-  sessions_.leave_squad(state_->identity);
-  sessions_.cancel_squad_invites(state_->identity);
-  state_->squad_accounts.clear();
   const auto count = split_part_count(splitter_rarity);
+  if (!sessions_.allow_split_squads()) {
+    sessions_.leave_squad(state_->identity);
+    sessions_.cancel_squad_invites(state_->identity);
+    state_->squad_accounts.clear();
+  }
   const auto base_talents = sessions_.guests_.talents(state_->identity);
   const auto base_conn = core::ConnectionId(
       state_->control_connection != 0 ? state_->control_connection : connection_);
@@ -980,6 +985,18 @@ void Session::begin_split(std::uint8_t splitter_rarity) {
     };
   }
   state_->active_split_part = 0;
+  if (sessions_.allow_split_squads() && !sessions_.split_single_squad_slot()) {
+    if (const auto membership = sessions_.squad_members_.find(state_->identity);
+        membership != sessions_.squad_members_.end()) {
+      if (const auto found = sessions_.squads_.find(membership->second);
+          found != sessions_.squads_.end() &&
+          sessions_.squad_total_slots(found->second) > wire::limits::squad_capacity) {
+        sessions_.leave_squad(state_->identity);
+        sessions_.cancel_squad_invites(state_->identity);
+        state_->squad_accounts.clear();
+      }
+    }
+  }
   sync_split_world();
 }
 
@@ -1431,6 +1448,9 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
       }
     }
     sync_split_world();
+    if (sessions_.allow_split_squads() && !sessions_.split_single_squad_slot()) {
+      sessions_.reconcile_squads();
+    }
   }
   if (state_->world) {
     state_->world->enqueue_loadout(state_->active_account(), world_loadout(state_->equipment));

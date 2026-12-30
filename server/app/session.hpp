@@ -655,6 +655,10 @@ class Sessions {
   std::size_t broadcast_chat(const Bytes& command, std::uint32_t copies = 1);
   world::WorldInstance* social_world(const LogicalSession& state) const;
   world::WorldInstance* squad_scope(world::WorldInstance* instance) const;
+  bool allow_split_squads() const;
+  bool split_single_squad_slot() const;
+  std::size_t squad_member_slots(const std::string& identity) const;
+  std::size_t squad_total_slots(const Squad& squad) const;
   bool squad_eligible(const LogicalSession& state) const;
   std::vector<std::string> squad_roster(const LogicalSession& state) const;
   std::vector<core::AccountId> squad_map_members(const LogicalSession& state) const;

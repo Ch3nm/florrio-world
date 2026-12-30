@@ -1064,6 +1064,8 @@ const defaultGameplayTuning = Object.freeze({
   crownSummonSizeMultiplier: 1.5,
   craftChances: defaultCraftChances,
   spawnExclusionRadius: 500,
+  allowSplitSquads: true,
+  splitSingleSquadSlot: true,
 });
 
 const gameplayTuningFields = [
@@ -1083,6 +1085,8 @@ const gameplayTuningFields = [
   ['gt-loot-recipient-scale', 'lootRecipientScale', 'num'],
   ['gt-loot-threshold-scale', 'lootDamageThresholdScale', 'num'],
   ['gt-spawn-exclusion', 'spawnExclusionRadius', 'num'],
+  ['gt-allow-split-squads', 'allowSplitSquads', 'bool'],
+  ['gt-split-single-slot', 'splitSingleSquadSlot', 'bool'],
   ['gt-qcorr-locks-slot', 'uniqueCorruptionLocksSlot', 'bool'],
   ['gt-qcorr-cancels-bandage', 'uniqueCorruptionCancelsBandage', 'bool'],
   ['gt-ucorr-pvp', 'ultraCorruptionPvpEnabled', 'bool'],

@@ -895,12 +895,21 @@ std::vector<const world::WorldEntityView*> world_interest_entities(const Logical
       }
     }
   }
-  // Native squad/guild minimap references need flower transforms beyond vision.
+  // Native squad/guild minimap references need flower transforms beyond vision,
+  // including sibling Soul Splitter bodies so teammates see every split part.
+  const auto world = published_world(state);
   for (const auto* accounts : {&state.squad_accounts, &state.guild_accounts}) {
     for (const auto account : *accounts) {
-      const auto* player = published_world(state)->players().find_account(account);
-      if (player && player->body.valid()) {
+      if (const auto* player = world->players().find_account(account);
+          player && player->body.valid()) {
         ids.push_back(player->body);
+      }
+      for (std::uint8_t part = 1; part <= 2; ++part) {
+        if (const auto* sibling =
+                world->players().find_account(world::split_part_account(account, part));
+            sibling && sibling->body.valid()) {
+          ids.push_back(sibling->body);
+        }
       }
     }
   }
