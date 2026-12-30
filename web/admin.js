@@ -8,6 +8,9 @@ const state = {
   usersPageSize: 10,
   selectedUserIds: new Set(),
   lastFilteredUsers: [],
+  usersFilteredReady: false,
+  userById: new Map(),
+  usersByNameLow: new Map(),
   maxLevel: 200,
   selfId: '',
   catalog: [],
@@ -195,6 +198,21 @@ function formatRemainingDuration(untilSeconds) {
 }
 
 /* ==================== USERS ROSTER ==================== */
+function debounce(fn, delay = 120) {
+  let timer = null;
+  return (...args) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      fn(...args);
+    }, delay);
+  };
+}
+
+function fastCompareStr(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function isSpammer(user) {
   return (user?.chatSpamHits || 0) > 0 || (user?.peakSocialRate || 0) >= 6;
 }
@@ -209,6 +227,67 @@ function spamScore(user) {
 
 function canBatchSelectUser(user) {
   return Boolean(user && !user.isAdmin && user.id !== state.selfId);
+}
+
+function indexUsers(users) {
+  const nowMs = Date.now();
+  const counts = {
+    total: users.length,
+    online: 0,
+    playing: 0,
+    lobby: 0,
+    bannedOnline: 0,
+    banned: 0,
+    hel: 0,
+    admin: 0,
+    spam: 0,
+    unplayed: 0,
+  };
+  const validIds = new Set();
+  const byId = new Map();
+  const byNameLow = new Map();
+  for (let i = 0; i < users.length; ++i) {
+    const u = users[i];
+    const nameStr = u.name || '';
+    u._nameLow = nameStr.toLowerCase();
+    u._search = `${nameStr}\0${u.id}\0${u.map || ''}\0${u.guild?.name || ''}\0${u.guild?.tag || ''}`.toLowerCase();
+    const rawCreated = u.createdAt || '';
+    u._createdMs = rawCreated ? Date.parse(rawCreated.includes('T') ? rawCreated : rawCreated.replace(' ', 'T') + 'Z') || 0 : 0;
+    u._spamScore = spamScore(u);
+    u._banned = Boolean(u.ban && (u.ban.permanent || u.ban.expiresAt * 1000 > nowMs));
+    u._hel = Number.isFinite(u.helUntil) && u.helUntil * 1000 > nowMs;
+    u._spam = isSpammer(u);
+    u._unplayed = u.hasGameplay === false;
+    u._canBatch = !u.isAdmin && u.id !== state.selfId;
+    byId.set(u.id, u);
+    if (u._nameLow) {
+      let list = byNameLow.get(u._nameLow);
+      if (!list) {
+        list = [];
+        byNameLow.set(u._nameLow, list);
+      }
+      list.push(u);
+    }
+    if (u._canBatch) validIds.add(u.id);
+    if (u.online) {
+      ++counts.online;
+      if (u.playing) ++counts.playing;
+      else ++counts.lobby;
+      if (u._banned) ++counts.bannedOnline;
+    }
+    if (u._banned) ++counts.banned;
+    if (u._hel) ++counts.hel;
+    if (u.isAdmin) ++counts.admin;
+    if (u._spam) ++counts.spam;
+    if (u._unplayed && !u.isAdmin) ++counts.unplayed;
+  }
+  for (const id of [...state.selectedUserIds]) {
+    if (!validIds.has(id)) state.selectedUserIds.delete(id);
+  }
+  state.userById = byId;
+  state.usersByNameLow = byNameLow;
+  state.userCounts = counts;
+  state.usersFilteredReady = false;
 }
 
 function updateUsersBatchBar() {
@@ -242,62 +321,66 @@ function syncQuickFilterCards() {
   }
 }
 
-function renderUsers() {
-  const validIds = new Set(state.users.filter(canBatchSelectUser).map((u) => u.id));
-  for (const id of [...state.selectedUserIds]) {
-    if (!validIds.has(id)) state.selectedUserIds.delete(id);
+function renderUsers(recompute = true) {
+  if (!state.userCounts && state.users.length > 0) indexUsers(state.users);
+  if (recompute || !state.usersFilteredReady) {
+    const query = $('search').value.trim().toLowerCase();
+    const onlineOnly = $('online-only').checked;
+    const roleFilter = $('users-role-filter')?.value || 'all';
+    const sortMode = $('users-sort')?.value || 'default';
+    const filtered = [];
+    for (let i = 0; i < state.users.length; ++i) {
+      const user = state.users[i];
+      if (onlineOnly && !user.online) continue;
+      if (roleFilter === 'playing' && (!user.online || !user.playing)) continue;
+      if (roleFilter === 'lobby' && (!user.online || user.playing)) continue;
+      if (roleFilter === 'spam' && !user._spam) continue;
+      if (roleFilter === 'unplayed' && !user._unplayed) continue;
+      if (roleFilter === 'banned' && !user._banned) continue;
+      if (roleFilter === 'hel' && !user._hel) continue;
+      if (roleFilter === 'admin' && !user.isAdmin) continue;
+      if (query && !user._search.includes(query)) continue;
+      filtered.push(user);
+    }
+
+    filtered.sort((a, b) => {
+      if (sortMode === 'spam-desc') {
+        const diff = b._spamScore - a._spamScore;
+        if (diff !== 0) return diff;
+      } else if (sortMode === 'level-desc') {
+        if (a.level !== b.level) return b.level - a.level;
+      } else if (sortMode === 'level-asc') {
+        if (a.level !== b.level) return a.level - b.level;
+      } else if (sortMode === 'newest') {
+        const diff = b._createdMs - a._createdMs;
+        if (diff !== 0) return diff;
+      }
+      const ao = a.online ? (a.playing ? 2 : 1) : 0;
+      const bo = b.online ? (b.playing ? 2 : 1) : 0;
+      if (ao !== bo) return bo - ao;
+      return fastCompareStr(a._nameLow, b._nameLow) || fastCompareStr(a.id, b.id);
+    });
+    state.lastFilteredUsers = filtered;
+    state.usersFilteredReady = true;
   }
 
-  const query = $('search').value.trim().toLowerCase();
-  const onlineOnly = $('online-only').checked;
-  const roleFilter = $('users-role-filter')?.value || 'all';
-  const sortMode = $('users-sort')?.value || 'default';
-  const filtered = state.users.filter((user) => {
-    if (onlineOnly && !user.online) return false;
-    if (roleFilter === 'playing' && (!user.online || !user.playing)) return false;
-    if (roleFilter === 'lobby' && (!user.online || user.playing)) return false;
-    if (roleFilter === 'spam' && !isSpammer(user)) return false;
-    if (roleFilter === 'unplayed' && !isUnplayedUser(user)) return false;
-    if (roleFilter === 'banned' && !activeBan(user)) return false;
-    if (roleFilter === 'hel' && !activeHel(user)) return false;
-    if (roleFilter === 'admin' && !user.isAdmin) return false;
-    return [user.name, user.id, user.map, user.guild?.name || '', user.guild?.tag || ''].some((value) =>
-      value.toLowerCase().includes(query),
-    );
-  });
-
-  filtered.sort((a, b) => {
-    if (sortMode === 'spam-desc') {
-      const diff = spamScore(b) - spamScore(a);
-      if (diff !== 0) return diff;
-    } else if (sortMode === 'level-desc') {
-      if (a.level !== b.level) return b.level - a.level;
-    } else if (sortMode === 'level-asc') {
-      if (a.level !== b.level) return a.level - b.level;
-    } else if (sortMode === 'newest') {
-      const cmp = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
-      if (cmp !== 0) return cmp;
-    }
-    const ao = a.online ? (a.playing ? 2 : 1) : 0;
-    const bo = b.online ? (b.playing ? 2 : 1) : 0;
-    if (ao !== bo) return bo - ao;
-    return String(a.name || '').localeCompare(String(b.name || '')) || a.id.localeCompare(b.id);
-  });
-
-  state.lastFilteredUsers = filtered;
+  const filtered = state.lastFilteredUsers;
   const pages = Math.max(1, Math.ceil(filtered.length / state.usersPageSize));
   state.usersPage = Math.min(state.usersPage, pages - 1);
   const start = state.usersPage * state.usersPageSize;
 
-  const onlineTotal = state.users.filter((user) => user.online).length;
-  const playingTotal = state.users.filter((user) => user.online && user.playing).length;
-  const lobbyTotal = onlineTotal - playingTotal;
-  const bannedOnlineTotal = state.users.filter((user) => user.online && activeBan(user)).length;
-  const bannedTotal = state.users.filter((user) => activeBan(user)).length;
-  const helTotal = state.users.filter((user) => activeHel(user)).length;
-  const adminTotal = state.users.filter((user) => user.isAdmin).length;
-  const spamTotal = state.users.filter(isSpammer).length;
-  const unplayedTotal = state.users.filter((user) => isUnplayedUser(user) && !user.isAdmin).length;
+  const counts = state.userCounts || {
+    total: 0, online: 0, playing: 0, lobby: 0, bannedOnline: 0, banned: 0, hel: 0, admin: 0, spam: 0, unplayed: 0,
+  };
+  const onlineTotal = counts.online;
+  const playingTotal = counts.playing;
+  const lobbyTotal = counts.lobby;
+  const bannedOnlineTotal = counts.bannedOnline;
+  const bannedTotal = counts.banned;
+  const helTotal = counts.hel;
+  const adminTotal = counts.admin;
+  const spamTotal = counts.spam;
+  const unplayedTotal = counts.unplayed;
   $('total-count').textContent = state.users.length;
   $('online-count').textContent = onlineTotal;
   const breakdown = $('online-breakdown');
@@ -505,7 +588,7 @@ $('users-select-page')?.addEventListener('change', () => {
     if (checked) state.selectedUserIds.add(user.id);
     else state.selectedUserIds.delete(user.id);
   }
-  renderUsers();
+  renderUsers(false);
 });
 
 $('users-select-all-filtered')?.addEventListener('click', () => {
@@ -523,12 +606,12 @@ $('users-select-all-filtered')?.addEventListener('click', () => {
   } else if (added > 0) {
     toast(`已全选当前筛选结果（共 ${state.selectedUserIds.size} 人）。`);
   }
-  renderUsers();
+  renderUsers(false);
 });
 
 $('users-select-clear')?.addEventListener('click', () => {
   state.selectedUserIds.clear();
-  renderUsers();
+  renderUsers(false);
 });
 
 $('users-batch-ban-btn')?.addEventListener('click', async () => {
@@ -633,7 +716,7 @@ function renderBatchBanMatches(autoCheck = false) {
       return (user.name || '').toLowerCase().includes(lowerQuery) ||
         (user.id || '').toLowerCase().includes(lowerQuery);
     })
-    .sort((a, b) => spamScore(b) - spamScore(a) || (b.online ? 1 : 0) - (a.online ? 1 : 0) || a.name.localeCompare(b.name));
+    .sort((a, b) => (b._spamScore - a._spamScore) || (b.online ? 1 : 0) - (a.online ? 1 : 0) || fastCompareStr(a._nameLow || '', b._nameLow || ''));
 
   if (autoCheck) {
     bbCheckedIds.clear();
@@ -791,17 +874,13 @@ batchBanDialog?.addEventListener('click', (event) => {
 for (const btn of document.querySelectorAll('[data-bb-preset]')) {
   btn.addEventListener('click', () => applyBatchBanPreset(btn.dataset.bbPreset));
 }
-for (const [id, ev] of [
-  ['bb-query', 'input'],
-  ['bb-only-unplayed', 'change'],
-  ['bb-only-online', 'change'],
-  ['bb-only-unbanned', 'change'],
-  ['bb-use-regex', 'change'],
-]) {
-  $(id)?.addEventListener(ev, () => {
-    if (id === 'bb-query' && $('bb-query').value.trim()) bbOnlySpam = false;
-    renderBatchBanMatches(false);
-  });
+const debouncedBbSearch = debounce(() => {
+  if ($('bb-query')?.value.trim()) bbOnlySpam = false;
+  renderBatchBanMatches(false);
+}, 120);
+$('bb-query')?.addEventListener('input', debouncedBbSearch);
+for (const id of ['bb-only-unplayed', 'bb-only-online', 'bb-only-unbanned', 'bb-use-regex']) {
+  $(id)?.addEventListener('change', () => renderBatchBanMatches(false));
 }
 $('bb-raw-names')?.addEventListener('input', updateBatchBanSubmitState);
 $('bb-duration')?.addEventListener('change', updateBatchBanSubmitState);
@@ -1604,7 +1683,7 @@ $('bulk-grant-form')?.addEventListener('submit', async (event) => {
     $('ban-fields').disabled = false;
     $('close-editor').disabled = false;
     updateBulkSummary();
-    renderUsers();
+    renderUsers(false);
   }
 });
 
@@ -1671,7 +1750,7 @@ async function releaseHel(moveToGarden) {
   $('user-fields').disabled = true;
   $('close-editor').disabled = true;
   renderHel();
-  renderUsers();
+  renderUsers(false);
   message('hel-status', '');
   try {
     const result = await api('users/' + user.id + '/release-hel', {
@@ -1704,7 +1783,7 @@ async function releaseHel(moveToGarden) {
     $('user-fields').disabled = false;
     $('close-editor').disabled = false;
     renderHel();
-    renderUsers();
+    renderUsers(false);
   }
 }
 $('release-hel-only')?.addEventListener('click', () => releaseHel(false));
@@ -1787,7 +1866,7 @@ async function runUserOp(route, options, confirmText, successFormatter) {
   } finally {
     state.saving = false;
     renderUserOps();
-    renderUsers();
+    renderUsers(false);
   }
 }
 
@@ -1887,7 +1966,7 @@ async function saveBan(durationSeconds) {
   $('ban-fields').disabled = true;
   $('user-fields').disabled = true;
   $('close-editor').disabled = true;
-  renderUsers();
+  renderUsers(false);
   message('ban-status', '');
   try {
     await api('users/' + user.id + '/ban', {
@@ -1909,7 +1988,7 @@ async function saveBan(durationSeconds) {
     $('ban-fields').disabled = false;
     $('user-fields').disabled = false;
     $('close-editor').disabled = false;
-    renderUsers();
+    renderUsers(false);
   }
 }
 $('ban-mode').addEventListener('change', updateBanMode);
@@ -1967,7 +2046,7 @@ async function loadUser(id) {
     $('experience').textContent = `${user.experience.toLocaleString()} XP`;
     if ($('merge-save-user')) $('merge-save-user').hidden = !user.online;
     renderInventory('user', user.inventory);
-    renderUsers();
+    renderUsers(false);
   } catch (error) {
     message('global-status', error.message, true);
   } finally {
@@ -2052,7 +2131,7 @@ async function quickGrantUserStars(amount) {
     $('ban-fields').disabled = false;
     $('close-editor').disabled = false;
     renderHel();
-    renderUsers();
+    renderUsers(false);
   }
 }
 
@@ -2286,10 +2365,13 @@ async function refreshUsers() {
   try {
     const result = await api('users');
     state.users = result.users;
-    renderUsers();
+    indexUsers(state.users);
+    renderUsers(true);
     state.syncedAt.users = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
-    updateBroadcastSummary();
-    updateBatchLevelSummary();
+    if (state.view === 'broadcast') {
+      updateBroadcastSummary();
+      updateBatchLevelSummary();
+    }
     message('global-status', '');
   } catch (error) {
     message('global-status', error.message, true);
@@ -2564,7 +2646,7 @@ async function submitUserEdit(merge = false) {
   if (!user || state.saving) return;
   state.saving = true;
   $('close-editor').disabled = true;
-  renderUsers();
+  renderUsers(false);
   $('user-fields').disabled = true;
   $('ban-fields').disabled = true;
   try {
@@ -2612,7 +2694,7 @@ async function submitUserEdit(merge = false) {
     $('close-editor').disabled = false;
     $('user-fields').disabled = false;
     $('ban-fields').disabled = false;
-    renderUsers();
+    renderUsers(false);
   }
 }
 
@@ -3771,8 +3853,10 @@ function setTargetUserQueries(list) {
 function findUserForBatchQuery(query) {
   const q = String(query || '').trim();
   if (!q) return null;
-  const lower = q.toLowerCase();
-  return state.users.find((u) => u.id === q || (u.name || '').toLowerCase() === lower) || null;
+  const byId = state.userById.get(q);
+  if (byId) return byId;
+  const byName = state.usersByNameLow.get(q.toLowerCase());
+  return byName?.[0] || null;
 }
 
 function renderBatchLevelSelectedChips() {
@@ -3830,15 +3914,14 @@ function getBatchLevelConditionMatches() {
     minLv !== null || maxLv !== null || Number.isFinite(afterMs) || onlyOnline || onlyUnplayed;
   if (!hasAnyFilter) return { hasAnyFilter: false, users: [] };
   const users = state.users.filter((u) => {
-    if (excludeBanned && activeBan(u)) return false;
+    if (excludeBanned && u._banned) return false;
     if (onlyOnline && !u.online) return false;
-    if (onlyUnplayed && !isUnplayedUser(u)) return false;
+    if (onlyUnplayed && !u._unplayed) return false;
     const lv = Number(u.level) || 1;
     if (minLv !== null && Number.isFinite(minLv) && lv < minLv) return false;
     if (maxLv !== null && Number.isFinite(maxLv) && lv > maxLv) return false;
     if (Number.isFinite(afterMs)) {
-      const createdMs = parseUserCreatedMs(u.createdAt);
-      if (!Number.isFinite(createdMs) || createdMs < afterMs) return false;
+      if (!u._createdMs || u._createdMs < afterMs) return false;
     }
     return true;
   });
@@ -3873,7 +3956,7 @@ function renderBatchLevelCandidates() {
     .filter((u) => {
       if (selected.has(u.id) || (u.name && selected.has(u.name))) return false;
       if (!query) return u.online;
-      return (u.name || '').toLowerCase().includes(query) || u.id.toLowerCase().includes(query);
+      return (u._nameLow || '').includes(query) || u.id.includes(query);
     })
     .sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || b.level - a.level)
     .slice(0, 12);
@@ -3984,15 +4067,18 @@ function estimateBatchLevelAffected(scope, mode, rawVal, excludeBanned) {
   } else if (scope === 'users') {
     const queries = parseTargetUserQueries();
     const matched = new Map();
-    for (const q of queries) {
-      const lower = q.toLowerCase();
-      for (const u of state.users) {
-        if (u.id === q || (u.name || '').toLowerCase() === lower) matched.set(u.id, u);
+    for (let i = 0; i < queries.length; ++i) {
+      const q = queries[i];
+      const byId = state.userById.get(q);
+      if (byId) matched.set(byId.id, byId);
+      const byName = state.usersByNameLow.get(q.toLowerCase());
+      if (byName) {
+        for (let j = 0; j < byName.length; ++j) matched.set(byName[j].id, byName[j]);
       }
     }
     pool = [...matched.values()];
   }
-  if (excludeBanned) pool = pool.filter((u) => !activeBan(u));
+  if (excludeBanned) pool = pool.filter((u) => !u._banned);
   let affected = 0;
   for (const u of pool) {
     const cur = u.level || 1;
@@ -4078,7 +4164,7 @@ $('blvl-open-settings')?.addEventListener('click', () => {
     pulseHighlight(target);
   }, 60);
 });
-$('blvl-user-search')?.addEventListener('input', renderBatchLevelCandidates);
+$('blvl-user-search')?.addEventListener('input', debounce(renderBatchLevelCandidates, 120));
 $('blvl-users-clear')?.addEventListener('click', () => setTargetUserQueries([]));
 
 function applyBatchLevelCondition(mode) {
@@ -4753,29 +4839,33 @@ $('ops-tab').addEventListener('click', () => switchTab('ops'));
 $('audit-tab').addEventListener('click', () => switchTab('audit'));
 $('performance-tab').addEventListener('click', () => switchTab('performance'));
 
+const debouncedUserSearch = debounce(() => {
+  state.usersPage = 0;
+  renderUsers(true);
+}, 120);
+$('search')?.addEventListener('input', debouncedUserSearch);
 for (const [id, event] of [
-  ['search', 'input'],
   ['online-only', 'change'],
   ['users-role-filter', 'change'],
   ['users-sort', 'change'],
 ]) {
   $(id)?.addEventListener(event, () => {
     state.usersPage = 0;
-    renderUsers();
+    renderUsers(true);
   });
 }
 $('users-page-size').addEventListener('change', () => {
   state.usersPageSize = Number($('users-page-size').value);
   state.usersPage = 0;
-  renderUsers();
+  renderUsers(false);
 });
 $('users-previous-page').addEventListener('click', () => {
   --state.usersPage;
-  renderUsers();
+  renderUsers(false);
 });
 $('users-next-page').addEventListener('click', () => {
   ++state.usersPage;
-  renderUsers();
+  renderUsers(false);
 });
 $('refresh').addEventListener('click', () => {
   if (state.view === 'performance') refreshPerformance();
@@ -4822,7 +4912,7 @@ $('close-editor').addEventListener('click', () => {
   state.user = null;
   $('editor-content').hidden = true;
   $('editor-placeholder').hidden = false;
-  renderUsers();
+  renderUsers(false);
 });
 
 async function start() {
@@ -4860,8 +4950,10 @@ window.addEventListener('resize', () => {
   if (state.view === 'performance') drawPerformanceChart();
 });
 setInterval(() => {
-  if (state.authorized && !document.hidden && state.view === 'users') refreshUsers();
-}, 5000);
+  if (!state.authorized || document.hidden || state.view !== 'users') return;
+  if (document.activeElement === $('search') || batchBanDialog?.open) return;
+  refreshUsers();
+}, 20000);
 setInterval(() => {
   if (state.authorized && !document.hidden && state.view === 'spawn') spawnEditor.refreshPlayers();
 }, 3000);

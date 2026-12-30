@@ -17,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace florr::net {
 namespace {
@@ -158,6 +159,22 @@ std::string truncate_utf8(std::string_view text, std::size_t max_bytes) {
   return std::string(text.substr(0, end)) + "…";
 }
 
+std::string cached_public_account_id(const std::string& account) {
+  static std::mutex mutex;
+  static std::unordered_map<std::string, std::string> cache;
+  {
+    std::lock_guard lock(mutex);
+    if (const auto it = cache.find(account); it != cache.end()) {
+      return it->second;
+    }
+  }
+  auto hashed = store::public_account_id(account);
+  std::lock_guard lock(mutex);
+  if (cache.size() >= 200000) cache.clear();
+  cache.emplace(account, hashed);
+  return hashed;
+}
+
 std::string user_json(const store::AdminUser& user, const app::Sessions& sessions,
                       const core::Progression& progression) {
   const auto now = sessions.unix_seconds();
@@ -167,7 +184,7 @@ std::string user_json(const store::AdminUser& user, const app::Sessions& session
   const bool banned = user.ban_until > now;
   const bool permanent = user.ban_until == std::numeric_limits<std::int64_t>::max();
   const bool hel_confined = user.hel_until > now;
-  return "{\"id\":" + core::quote_json(store::public_account_id(user.account)) +
+  return "{\"id\":" + core::quote_json(cached_public_account_id(user.account)) +
          ",\"name\":" + core::quote_json(user.name) +
          ",\"createdAt\":" + core::quote_json(user.created_at) +
          ",\"isAdmin\":" + (user.administrator ? "true" : "false") +
@@ -901,14 +918,19 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
                   ",\"bugRewardPool\":" + inventory_json(settings.bug_reward_pool) + "}"};
     }
     if (route == "/world/admin/users") {
-      std::string result = "{\"users\":[";
-      for (const auto& user : guests.admin_users()) {
+      const auto users = guests.admin_users();
+      const auto progression = guests.progression();
+      std::string result;
+      result.reserve(users.size() * 340 + 32);
+      result += "{\"users\":[";
+      for (const auto& user : users) {
         if (result.back() != '[') {
           result += ',';
         }
-        result += user_json(user, sessions, guests.progression());
+        result += user_json(user, sessions, progression);
       }
-      return {200, result + "]}"};
+      result += "]}";
+      return {200, std::move(result)};
     }
     if (route == "/world/admin/audit") {
       std::size_t limit = 100;
