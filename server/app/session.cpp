@@ -280,6 +280,13 @@ Result Session::receive(std::span<const std::uint8_t> bytes) {
   }
 }
 
+void Session::set_client_ip(std::string ip) {
+  client_ip_ = std::move(ip);
+  if (state_ && !client_ip_.empty()) {
+    state_->client_ip = client_ip_;
+  }
+}
+
 Result Session::identify(const Bytes& frame) {
   const bool resuming = frame[0] == transport::resume_hello;
   if (resuming) {
@@ -290,6 +297,9 @@ Result Session::identify(const Bytes& frame) {
     if (!state_->account.valid()) {
       state_->account = account_from_token(state_->identity);
     }
+  }
+  if (!client_ip_.empty()) {
+    state_->client_ip = client_ip_;
   }
   const bool was_disconnected = resuming && state_->connections.empty();
   const auto now = std::chrono::steady_clock::now();

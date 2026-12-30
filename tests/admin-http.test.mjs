@@ -351,13 +351,33 @@ test(
       assert.equal(defaultPricingRes.status, 200);
       const defaultPricing = await defaultPricingRes.json();
       assert.deepEqual(defaultPricing.rarityBasePrices, [20, 400, 12000, 600000]);
-      assert.equal(defaultPricing.petalMultipliers['4'], 1);
-      assert.equal(defaultPricing.petalMultipliers['74'], 1);
+      assert.equal(defaultPricing.petalMultipliers['4'], 0);
+      assert.equal(defaultPricing.petalMultipliers['74'], 0);
+      assert.equal(defaultPricing.petalMultipliers['108'], 0);
       const adminShopRes = await request('shop');
       assert.equal(adminShopRes.status, 200);
       const adminShop = await adminShopRes.json();
       assert.equal(adminShop.offers.length, 10);
       assert.equal(adminShop.petals.length, 118);
+      assert.deepEqual(adminShop.petals.find((p) => p.type === 4).prices, [0, 0, 0, 0]);
+      assert.equal(adminShop.petals.find((p) => p.type === 4).effectiveMultiplier, 0);
+      assert.deepEqual(adminShop.petals.find((p) => p.type === 108).prices, [0, 0, 0, 0]);
+      const unpricedOffers = [
+        { type: 4, rarity: 4, discount: 0 },
+        { type: 2, rarity: 4, discount: 0 },
+        { type: 3, rarity: 5, discount: 0 },
+        { type: 5, rarity: 5, discount: 0 },
+        { type: 6, rarity: 6, discount: 0 },
+        { type: 7, rarity: 6, discount: 0 },
+        { type: 8, rarity: 6, discount: 0 },
+        { type: 9, rarity: 7, discount: 0 },
+        { type: 10, rarity: 7, discount: 0 },
+        { type: 11, rarity: 7, discount: 0 },
+      ];
+      assert.equal(
+        (await request('shop', { method: 'PUT', body: { offers: unpricedOffers } })).status,
+        400,
+      );
       const pricingSave = await request('shop/pricing', {
         method: 'PUT',
         body: {
@@ -484,6 +504,33 @@ test(
         method: 'PATCH', body: { version: permanent.banVersion, durationSeconds: 0 },
       })).status, 200);
       assert.equal((await profile(id)).ban, null);
+
+      // Batch ban + undo: skips admins, bans multiple users atomically, and undo restores prior state.
+      const batchBanRes = await request('batch-ban', {
+        method: 'POST',
+        body: {
+          userIds: [id, adminId],
+          durationSeconds: null,
+          note: 'spam-bot-cleanup',
+        },
+      });
+      assert.equal(batchBanRes.status, 200);
+      const batchBanData = await batchBanRes.json();
+      assert.equal(batchBanData.saved, true);
+      assert.equal(batchBanData.affectedAccounts, 1);
+      assert.equal(batchBanData.skippedAdmins, 1);
+      assert.ok(batchBanData.auditId > 0);
+      assert.deepEqual((await profile(id)).ban, { permanent: true, expiresAt: null });
+      assert.equal((await profile(adminId)).ban, null);
+      const undoBatchBan = await request(`audit/${batchBanData.auditId}/undo`, { method: 'POST', body: {} });
+      assert.equal(undoBatchBan.status, 200);
+      assert.equal((await profile(id)).ban, null);
+      const listedUsers = await (await request('users')).json();
+      const listedPlayer = listedUsers.users.find((u) => u.id === id);
+      assert.equal(typeof listedPlayer.hasGameplay, 'boolean');
+      assert.equal(typeof listedPlayer.chatMessages, 'number');
+      assert.equal(typeof listedPlayer.chatSpamHits, 'number');
+      assert.equal(typeof listedPlayer.peakSocialRate, 'number');
       const catalog = await (await request('catalog')).json();
       assert.equal(catalog.maxLevel, 320);
       assert.ok(catalog.petals.some((petal) => petal.type === 5 && petal.rarities.includes(0)));

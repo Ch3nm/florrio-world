@@ -52,6 +52,7 @@ inline constexpr ChatKey chat_keys[] = {
     {"Chat/CommandError/TargetSelf", 579},
     {"Chat/DamageDone/Self", 521},
     {"Chat/Gambler/Idle", 670},
+    {"Chat/GuestTooChatty", 512},
     {"Chat/Guild/Created", 551},
     {"Chat/Guild/InviteSent", 553},
     {"Chat/Guild/Invited", 550},

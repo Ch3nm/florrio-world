@@ -424,6 +424,25 @@ bool Guests::has_passkey(const std::string& token) const {
   return query.step() == SQLITE_ROW;
 }
 
+bool Guests::has_credentials(const std::string& token) const {
+  if (memory_) return false;
+  std::lock_guard lock(mutex_);
+  Statement passkey(db_, "SELECT 1 FROM passkeys WHERE account=?1 LIMIT 1", token);
+  if (passkey.step() == SQLITE_ROW) return true;
+  Statement password(db_, "SELECT 1 FROM account_passwords WHERE account=?1 LIMIT 1", token);
+  return password.step() == SQLITE_ROW;
+}
+
+bool Guests::has_gameplay_progress(const std::string& token) const {
+  if (memory_) return true;
+  std::lock_guard lock(mutex_);
+  Statement defeats(db_, "SELECT 1 FROM mob_defeats WHERE account=?1 LIMIT 1", token);
+  if (defeats.step() == SQLITE_ROW) return true;
+  const auto baseline = initial_experience(db_, progression().level_cap);
+  Statement xp(db_, "SELECT experience FROM profiles WHERE account=?1", token);
+  return xp.step() == SQLITE_ROW && sqlite3_column_int64(xp.value, 0) > baseline;
+}
+
 std::optional<Passkey> Guests::passkey(const std::string& credential_id) const {
   if (memory_) return {};
   std::lock_guard lock(mutex_);

@@ -124,6 +124,7 @@ struct AdminUser {
   std::uint64_t ban_version{};
   std::uint32_t stars{};
   double hel_until{};
+  bool has_gameplay{};
 };
 
 struct StarterGrant {
@@ -163,6 +164,15 @@ struct BroadcastLevelResult {
   std::string error;
   std::size_t affected_accounts{};
   std::size_t talents_reset{};
+  std::int64_t audit_id{};
+  std::vector<std::string> affected_tokens;
+};
+
+struct BatchBanResult {
+  bool committed{};
+  std::string error;
+  std::size_t affected_accounts{};
+  std::size_t skipped_admins{};
   std::int64_t audit_id{};
   std::vector<std::string> affected_tokens;
 };
@@ -538,6 +548,9 @@ class Guests {
   AdminResult admin_ban_user(const std::string& actor, const std::string& account,
                              std::uint64_t version, std::optional<std::int64_t> duration_seconds,
                              double now);
+  BatchBanResult admin_batch_ban(const std::string& actor, const std::vector<std::string>& accounts,
+                                 std::optional<std::int64_t> duration_seconds,
+                                 const std::string& summary, double now);
   AdminResult admin_release_hel(const std::string& actor, const std::string& account,
                                 bool move_to_garden, double now, bool in_hel = false);
   AdminResult admin_set_admin(const std::string& actor, const std::string& account, bool is_admin);
@@ -615,6 +628,8 @@ class Guests {
                                   std::uint64_t forge_count, std::int64_t ready_at_ms,
                                   std::int64_t remaining_seconds, double now);
   [[nodiscard]] bool has_passkey(const std::string& token) const;
+  [[nodiscard]] bool has_credentials(const std::string& token) const;
+  [[nodiscard]] bool has_gameplay_progress(const std::string& token) const;
   [[nodiscard]] std::optional<Passkey> passkey(const std::string& credential_id) const;
   bool add_passkey(const Passkey& credential);
   // Compare-and-swap serializes assertion counters across sockets/processes.

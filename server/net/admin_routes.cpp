@@ -162,6 +162,7 @@ std::string user_json(const store::AdminUser& user, const app::Sessions& session
                       const core::Progression& progression) {
   const auto now = sessions.unix_seconds();
   const auto map = sessions.online_map(user.account);
+  const auto spam = sessions.chat_spam_summary(user.account);
   const bool banned = user.ban_until > now;
   const bool permanent = user.ban_until == std::numeric_limits<std::int64_t>::max();
   const bool hel_confined = user.hel_until > now;
@@ -169,6 +170,10 @@ std::string user_json(const store::AdminUser& user, const app::Sessions& session
          ",\"name\":" + core::quote_json(user.name) +
          ",\"createdAt\":" + core::quote_json(user.created_at) +
          ",\"isAdmin\":" + (user.administrator ? "true" : "false") +
+         ",\"hasGameplay\":" + (user.has_gameplay ? "true" : "false") +
+         ",\"chatMessages\":" + std::to_string(spam.chat_messages) +
+         ",\"chatSpamHits\":" + std::to_string(spam.chat_spam_hits) +
+         ",\"peakSocialRate\":" + std::to_string(spam.peak_social_rate) +
          ",\"ban\":" + (banned ? std::string("{\"permanent\":") +
              (permanent ? "true" : "false") + ",\"expiresAt\":" +
              (permanent ? "null" : std::to_string(user.ban_until)) + "}" : "null") +
@@ -634,19 +639,20 @@ std::string admin_shop_json(store::Guests& guests, const app::Sessions& sessions
     std::array<bool, 4> native_shoppable{};
     std::array<bool, 4> existing{};
     bool running_shoppable{};
+    const bool has_default_price = petal.premium_price.has_value() && *petal.premium_price > 0.0;
     for (int tier = 0; tier <= 7; ++tier) {
       const auto& row = petal.rarities[static_cast<world::Rarity>(tier)];
       if (row && row->has_shoppable) running_shoppable = row->shoppable;
       if (tier >= 4 && row) {
         const auto slot = static_cast<std::size_t>(tier - 4);
         existing[slot] = true;
-        native_shoppable[slot] = running_shoppable;
+        native_shoppable[slot] = running_shoppable && has_default_price;
       }
     }
     const double eff_mult =
         custom != tuning.shop_petal_multipliers.end()
             ? static_cast<double>(static_cast<float>(custom->second))
-            : static_cast<double>(static_cast<float>(petal.premium_price.value_or(1.0)));
+            : static_cast<double>(static_cast<float>(petal.premium_price.value_or(0.0)));
     out += "{\"type\":" + std::to_string(type) +
            ",\"name\":" + core::quote_json(petal.name) +
            ",\"magic\":" + std::string(petal.magic ? "true" : "false") +
@@ -701,8 +707,6 @@ AccountResponse public_shop_pricing(store::Guests& guests, const world::WorldCat
   }
   const auto& settings = *cached_settings.value;
   const auto& tuning = settings.gameplay_tuning;
-  const auto rules_ptr = catalog.cached_effective_shop_rules(cached_settings.cache_id, tuning);
-  const auto& rules = *rules_ptr;
   std::string out = "{\"version\":" + core::quote_json(std::to_string(settings.version)) +
                     ",\"rarityBasePrices\":[";
   for (std::size_t i = 0; i < tuning.shop_rarity_base_prices.size(); ++i) {
@@ -718,12 +722,7 @@ AccountResponse public_shop_pricing(store::Guests& guests, const world::WorldCat
     if (custom != tuning.shop_petal_multipliers.end()) {
       emit = static_cast<double>(static_cast<float>(custom->second));
     } else if (!petal.premium_price.has_value()) {
-      const auto found = rules.find(type);
-      if (found != rules.end() &&
-          std::any_of(found->second.prices.begin(), found->second.prices.end(),
-                      [](std::uint32_t price) { return price > 0; })) {
-        emit = 1.0;
-      }
+      emit = 0.0;
     }
     if (!emit) continue;
     if (!first) out += ',';
@@ -981,6 +980,7 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
   const bool refresh_shop = route == "/world/admin/shop/refresh" && method == "POST";
   const bool broadcast_grant = route == "/world/admin/broadcast-grant" && method == "POST";
   const bool broadcast_level = route == "/world/admin/broadcast-level" && method == "POST";
+  const bool batch_ban = route == "/world/admin/batch-ban" && method == "POST";
   const bool server_restart = route == "/world/admin/server/restart" && method == "POST";
   const bool server_shutdown = route == "/world/admin/server/shutdown" && method == "POST";
   const bool server_cancel = route == "/world/admin/server/cancel-restart" && method == "POST";
@@ -1045,10 +1045,10 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       route.ends_with(reset_talents_suffix) &&
       route.size() > user_prefix.size() + reset_talents_suffix.size();
   if (method != "PATCH" && method != "PUT" && !notice && !spawn && !bulk_grant && !release_hel &&
-      !broadcast_grant && !broadcast_level && !audit_undo && !refresh_shop && !server_restart &&
-      !server_shutdown && !server_cancel && !map_clear_mobs && !map_clear_drops && !map_heal_all &&
-      !map_shift && !map_trim_spawn && !user_kick && !user_kill && !user_heal && !user_teleport &&
-      !user_reset_talents) {
+      !broadcast_grant && !broadcast_level && !batch_ban && !audit_undo && !refresh_shop &&
+      !server_restart && !server_shutdown && !server_cancel && !map_clear_mobs &&
+      !map_clear_drops && !map_heal_all && !map_shift && !map_trim_spawn && !user_kick &&
+      !user_kill && !user_heal && !user_teleport && !user_reset_talents) {
     return error(405, "method-not-allowed");
   }
   if (audit_undo) {
@@ -1535,6 +1535,78 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       sessions.notify_admin_message(*account, "[ADMIN] 管理员已重置你的全部天赋点。");
       return {200, "{\"saved\":true,\"auditId\":" + std::to_string(result.audit_id) + "}"};
     }
+      if (batch_ban) {
+        const auto* raw_users = input.find("userIds");
+        if (!raw_users || !raw_users->is_array() || raw_users->items().empty() ||
+            raw_users->size() > 1000) {
+          return error(400, "invalid-request");
+        }
+        std::optional<std::int64_t> duration_seconds;
+        if (const auto* raw_dur = input.find("durationSeconds")) {
+          if (!raw_dur->is_null()) {
+            const auto dur = raw_dur->as_integer();
+            if (dur < 0 || dur > std::numeric_limits<std::uint32_t>::max()) {
+              return error(400, "invalid-ban-duration");
+            }
+            duration_seconds = dur;
+          }
+        }
+        std::string note;
+        if (const auto* raw_note = input.find("note")) {
+          note = raw_note->as_string();
+          if (!valid_audit_note(note)) return error(400, "invalid-request");
+        }
+        std::vector<std::string> resolved;
+        std::set<std::string> seen;
+        std::size_t missing_count{};
+        std::optional<std::vector<store::AdminUser>> all_users_cache;
+        for (const auto& entry : raw_users->items()) {
+          const auto& query = entry.as_string();
+          if (query.empty() || query.size() > 128) {
+            ++missing_count;
+            continue;
+          }
+          if (const auto by_id = guests.account_by_public_id(query)) {
+            if (seen.insert(*by_id).second) resolved.push_back(*by_id);
+            continue;
+          }
+          if (!all_users_cache) all_users_cache = guests.admin_users();
+          bool matched = false;
+          for (const auto& u : *all_users_cache) {
+            if (u.name == query || store::public_account_id(u.account) == query) {
+              if (seen.insert(u.account).second) resolved.push_back(u.account);
+              matched = true;
+            }
+          }
+          if (!matched) ++missing_count;
+        }
+        if (resolved.empty()) return error(404, "unknown-user");
+        std::string summary;
+        if (!duration_seconds) {
+          summary = "批量永久封禁";
+        } else if (*duration_seconds == 0) {
+          summary = "批量解除封禁";
+        } else {
+          summary = "批量限时封禁 " + std::to_string(*duration_seconds) + " 秒";
+        }
+        if (!note.empty()) summary += " · " + note;
+        const auto result = guests.admin_batch_ban(
+            actor, resolved, duration_seconds, summary, sessions.unix_seconds());
+        if (!result.committed) {
+          if (result.error == "admin-required") return error(403, result.error);
+          if (result.error == "empty-update") return error(409, result.error);
+          return error(400, result.error);
+        }
+        for (const auto& token : result.affected_tokens) {
+          sessions.refresh_admin_ban(token);
+        }
+        return {200, "{\"saved\":true,\"affectedAccounts\":" +
+                         std::to_string(result.affected_accounts) +
+                         ",\"skippedAdmins\":" + std::to_string(result.skipped_admins) +
+                         ",\"missingCount\":" + std::to_string(missing_count) +
+                         ",\"auditId\":" + std::to_string(result.audit_id) +
+                         ",\"summary\":" + core::quote_json(summary) + "}"};
+      }
       if (broadcast_level) {
         const auto& scope = input.at("scope").as_string();
         if (scope != "all" && scope != "online" && scope != "users") {
