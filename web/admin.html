@@ -1179,6 +1179,7 @@
               <span><i class="legend-dot" style="--c:#e4a51d"></i>存档点</span>
               <span><i class="legend-dot" style="--c:#6552ac"></i>传送门</span>
               <span><i class="legend-dot" style="--c:#10b981"></i>在线玩家</span>
+              <span><i class="legend-dot" style="--c:#2bffa3;--b:#128050"></i>S+ 稀有怪</span>
               <span><i class="legend-dot" style="--c:#d35745"></i>上次刷怪</span>
             </div>
           </div>
@@ -1190,6 +1191,9 @@
                 <select id="spawn-map" aria-label="地图" disabled></select>
                 <label class="checkbox map-zone-toggle" title="在地图上叠加显示所有刷怪区域多边形">
                   <input id="map-show-zones" type="checkbox" checked />显示区域
+                </label>
+                <label class="checkbox map-rare-toggle" title="在地图上叠加显示当前存活的 Super / Eternal / Unique 怪物">
+                  <input id="map-show-rare-mobs" type="checkbox" checked />显示 S+ 怪 <span id="map-rare-count" class="count-pill" hidden>0</span>
                 </label>
                 <label id="map-multiselect-wrap" class="checkbox map-multiselect-toggle" title="开启后点击地图可连续多选多个区域一起调整（按住 Shift 点击也可多选）" hidden>
                   <input id="map-zone-multiselect" type="checkbox" />点选多区
@@ -1203,6 +1207,7 @@
               </div>
               <div id="map-surface" class="map-surface">
                 <canvas id="spawn-canvas" tabindex="0" aria-label="刷怪地图" title="滚轮缩放，拖拽移动，点击选点或选区"></canvas>
+                <div id="spawn-rare-markers" class="spawn-rare-markers" aria-label="S+ 稀有怪位置"></div>
                 <div id="map-hover-hud" class="map-hover-hud" hidden></div>
                 <p id="map-empty" class="map-empty">正在加载地图…</p>
               </div>
@@ -1255,6 +1260,13 @@
                 <section id="spawn-recent-card" class="card spawn-panel" hidden>
                   <h3>最近刷怪</h3>
                   <div id="spawn-recent" class="quick-chips"></div>
+                </section>
+
+                <section id="spawn-rare-mobs-card" class="card spawn-panel">
+                  <div class="section-heading">
+                    <h3>当前地图 S+ 稀有怪 <span id="spawn-rare-list-count" class="count-pill">0</span></h3>
+                  </div>
+                  <div id="spawn-rare-mobs" class="spawn-players-list"></div>
                 </section>
 
                 <section class="card spawn-panel">
