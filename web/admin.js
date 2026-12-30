@@ -3736,10 +3736,14 @@ function renderBatchLevelSelectedChips() {
   const clearBtn = $('blvl-users-clear');
   if (!container) return;
   const queries = parseTargetUserQueries();
-  if (clearBtn) clearBtn.hidden = queries.length === 0;
+  if (clearBtn) {
+    clearBtn.hidden = queries.length === 0;
+    clearBtn.textContent = queries.length > 0 ? `清空已选 (${queries.length})` : '清空已选';
+  }
   container.hidden = queries.length === 0;
   container.replaceChildren();
-  for (const q of queries) {
+  const limit = 40;
+  for (const q of queries.slice(0, limit)) {
     const matched = findUserForBatchQuery(q);
     const chip = document.createElement('button');
     chip.type = 'button';
@@ -3754,6 +3758,61 @@ function renderBatchLevelSelectedChips() {
     });
     container.append(chip);
   }
+  if (queries.length > limit) {
+    const more = document.createElement('span');
+    more.className = 'count-pill';
+    more.textContent = `… 还有 ${queries.length - limit} 人（共 ${queries.length} 人）`;
+    container.append(more);
+  }
+}
+
+function parseUserCreatedMs(raw) {
+  if (!raw) return NaN;
+  const iso = raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z';
+  return Date.parse(iso);
+}
+
+function getBatchLevelConditionMatches() {
+  const rawMin = ($('blvl-filter-min-lv')?.value || '').trim();
+  const rawMax = ($('blvl-filter-max-lv')?.value || '').trim();
+  const minLv = rawMin === '' ? null : Number(rawMin);
+  const maxLv = rawMax === '' ? null : Number(rawMax);
+  const rawAfter = ($('blvl-filter-after')?.value || '').trim();
+  const afterMs = rawAfter ? Date.parse(rawAfter) : NaN;
+  const onlyOnline = Boolean($('blvl-filter-online')?.checked);
+  const onlyUnplayed = Boolean($('blvl-filter-unplayed')?.checked);
+  const excludeBanned = Boolean($('blvl-exclude-banned')?.checked);
+  const hasAnyFilter =
+    minLv !== null || maxLv !== null || Number.isFinite(afterMs) || onlyOnline || onlyUnplayed;
+  if (!hasAnyFilter) return { hasAnyFilter: false, users: [] };
+  const users = state.users.filter((u) => {
+    if (excludeBanned && activeBan(u)) return false;
+    if (onlyOnline && !u.online) return false;
+    if (onlyUnplayed && !isUnplayedUser(u)) return false;
+    const lv = Number(u.level) || 1;
+    if (minLv !== null && Number.isFinite(minLv) && lv < minLv) return false;
+    if (maxLv !== null && Number.isFinite(maxLv) && lv > maxLv) return false;
+    if (Number.isFinite(afterMs)) {
+      const createdMs = parseUserCreatedMs(u.createdAt);
+      if (!Number.isFinite(createdMs) || createdMs < afterMs) return false;
+    }
+    return true;
+  });
+  return { hasAnyFilter: true, users };
+}
+
+function updateBatchLevelConditionPreview() {
+  const countEl = $('blvl-filter-count');
+  const replaceBtn = $('blvl-filter-replace');
+  const appendBtn = $('blvl-filter-append');
+  if (!countEl || !replaceBtn || !appendBtn) return;
+  const { hasAnyFilter, users } = getBatchLevelConditionMatches();
+  countEl.textContent = hasAnyFilter
+    ? `符合条件：${users.length} 人`
+    : '请设置等级区间、时间或点击上方快捷条件';
+  replaceBtn.disabled = !hasAnyFilter || users.length === 0;
+  appendBtn.disabled = !hasAnyFilter || users.length === 0;
+  replaceBtn.textContent = `一键选入 (${users.length})`;
 }
 
 function renderBatchLevelCandidates() {
@@ -3915,6 +3974,7 @@ function updateBatchLevelSummary() {
   renderBatchLevelValueChips();
   renderBatchLevelSelectedChips();
   renderBatchLevelCandidates();
+  updateBatchLevelConditionPreview();
 
   const curPreset = `${scope}:${mode}:${($('blvl-value')?.value || '').trim()}`;
   for (const btn of document.querySelectorAll('[data-level-preset]')) {
@@ -3977,6 +4037,58 @@ $('blvl-open-settings')?.addEventListener('click', () => {
 $('blvl-user-search')?.addEventListener('input', renderBatchLevelCandidates);
 $('blvl-users-clear')?.addEventListener('click', () => setTargetUserQueries([]));
 
+function applyBatchLevelCondition(mode) {
+  const { users } = getBatchLevelConditionMatches();
+  if (users.length === 0) {
+    toast('当前筛选条件没有匹配到任何玩家。', true);
+    return;
+  }
+  const ids = users.map((u) => u.id);
+  if (mode === 'append') {
+    setTargetUserQueries([...parseTargetUserQueries(), ...ids]);
+    toast(`已追加 ${ids.length} 位符合条件的玩家（当前共选 ${parseTargetUserQueries().length} 人）。`);
+  } else {
+    setTargetUserQueries(ids);
+    toast(`已选入 ${ids.length} 位符合条件的玩家。`);
+  }
+}
+
+for (const [id, ev] of [
+  ['blvl-filter-min-lv', 'input'],
+  ['blvl-filter-max-lv', 'input'],
+  ['blvl-filter-after', 'input'],
+  ['blvl-filter-online', 'change'],
+  ['blvl-filter-unplayed', 'change'],
+]) {
+  $(id)?.addEventListener(ev, updateBatchLevelConditionPreview);
+}
+
+for (const btn of document.querySelectorAll('[data-blvl-cond]')) {
+  btn.addEventListener('click', () => {
+    const cond = btn.dataset.blvlCond;
+    if ($('blvl-filter-online')) $('blvl-filter-online').checked = false;
+    if ($('blvl-filter-unplayed')) $('blvl-filter-unplayed').checked = cond === 'unplayed';
+    if (cond === 'eq200') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = '200';
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '200';
+    } else if (cond === 'ge200') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = '200';
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '';
+    } else if (cond === 'max') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = String(state.maxLevel);
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '';
+    } else if (cond === 'unplayed') {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = '';
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = '';
+    }
+    updateBatchLevelConditionPreview();
+    applyBatchLevelCondition('replace');
+  });
+}
+
+$('blvl-filter-replace')?.addEventListener('click', () => applyBatchLevelCondition('replace'));
+$('blvl-filter-append')?.addEventListener('click', () => applyBatchLevelCondition('append'));
+
 $('blvl-mode')?.addEventListener('change', () => {
   const mode = $('blvl-mode').value;
   const valInput = $('blvl-value');
@@ -3995,10 +4107,20 @@ for (const id of ['blvl-value', 'blvl-users']) {
 }
 for (const btn of document.querySelectorAll('[data-level-preset]')) {
   btn.addEventListener('click', () => {
-    const [scope, mode, val] = (btn.dataset.levelPreset || '').split(':');
+    const [scope, mode, val, filterLv] = (btn.dataset.levelPreset || '').split(':');
     if (scope && $('blvl-scope')) $('blvl-scope').value = scope;
     if (mode && $('blvl-mode')) $('blvl-mode').value = mode;
     if (val && $('blvl-value')) $('blvl-value').value = val;
+    if (filterLv) {
+      if ($('blvl-filter-min-lv')) $('blvl-filter-min-lv').value = filterLv;
+      if ($('blvl-filter-max-lv')) $('blvl-filter-max-lv').value = filterLv;
+      if ($('blvl-filter-online')) $('blvl-filter-online').checked = false;
+      if ($('blvl-filter-unplayed')) $('blvl-filter-unplayed').checked = false;
+      if ($('blvl-note') && !$('blvl-note').value) $('blvl-note').value = `将误注册的 ${filterLv} 级账号回调至 ${val} 级`;
+      updateBatchLevelSummary();
+      applyBatchLevelCondition('replace');
+      return;
+    }
     updateBatchLevelSummary();
     if (scope === 'users') $('blvl-user-search')?.focus();
   });
@@ -4015,25 +4137,37 @@ $('broadcast-level-form')?.addEventListener('submit', async (event) => {
   const note = ($('blvl-note')?.value || '').trim();
   const userIds = scope === 'users' ? parseTargetUserQueries() : undefined;
   const summaryText = $('blvl-summary').textContent;
-  if (!window.confirm(`${summaryText}\n\n确认立即执行吗？（完成后可一键撤销）`)) return;
+  const chunks = scope === 'users' && userIds.length > 800
+    ? Array.from({ length: Math.ceil(userIds.length / 800) }, (_, i) => userIds.slice(i * 800, (i + 1) * 800))
+    : [userIds];
+  const batchTip = chunks.length > 1 ? `\n\n（目标超过 800 人，将自动分 ${chunks.length} 批提交执行）` : '';
+  if (!window.confirm(`${summaryText}${batchTip}\n\n确认立即执行吗？（完成后可一键撤销）`)) return;
   state.blvlSending = true;
   $('broadcast-level-fields').disabled = true;
   updateBatchLevelSummary();
   message('blvl-status', '');
   try {
-    const body = { scope, mode, value, excludeBanned, resetTalents };
-    if (userIds) body.userIds = userIds;
-    if (note) body.note = note;
-    const result = await api('broadcast-level', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-    const text = `批量调级完成：共调整 ${result.affectedAccounts} 位玩家${result.talentsReset ? `（自动重置超预算天赋 ${result.talentsReset} 人）` : ''}，在线玩家已即时同步。`;
+    let totalAffected = 0;
+    let totalTalentsReset = 0;
+    let lastResult = null;
+    for (let i = 0; i < chunks.length; ++i) {
+      const body = { scope, mode, value, excludeBanned, resetTalents };
+      if (chunks[i]) body.userIds = chunks[i];
+      if (note) body.note = chunks.length > 1 ? `${note} (${i + 1}/${chunks.length})` : note;
+      const result = await api('broadcast-level', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      totalAffected += Number(result.affectedAccounts) || 0;
+      totalTalentsReset += Number(result.talentsReset) || 0;
+      lastResult = result;
+    }
+    const text = `批量调级完成：共调整 ${totalAffected} 位玩家${totalTalentsReset ? `（自动重置超预算天赋 ${totalTalentsReset} 人）` : ''}，在线玩家已即时同步。`;
     message('blvl-status', text);
     toast(text);
     state.lastBatchLevel = {
-      auditId: Number(result.auditId) || 0,
-      text: `${result.summary || summaryText} · 实际影响 ${result.affectedAccounts} 人`,
+      auditId: Number(lastResult?.auditId) || 0,
+      text: `${lastResult?.summary || summaryText} · 实际影响 ${totalAffected} 人`,
     };
     if ($('blvl-last-card') && state.lastBatchLevel.auditId) {
       $('blvl-last-id').textContent = `#${state.lastBatchLevel.auditId}`;

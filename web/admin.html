@@ -535,6 +535,7 @@
                   <button type="button" class="chip-btn" data-level-preset="all:set:100">全服统一 100 级</button>
                   <button type="button" class="chip-btn" data-level-preset="all:scale:0.5">全服等级减半 (×0.5)</button>
                   <button type="button" class="chip-btn" data-level-preset="online:cap:100">在线玩家封顶 100 级</button>
+                  <button type="button" class="chip-btn" data-level-preset="users:set:120:200">仅 200 级设为 120 级</button>
                   <button type="button" class="chip-btn" data-level-preset="users:set:100">指定玩家设 100 级</button>
                 </div>
 
@@ -545,7 +546,7 @@
                       <select id="blvl-scope">
                         <option value="all">全部玩家</option>
                         <option value="online">仅当前在线玩家</option>
-                        <option value="users">指定玩家（搜索点选或粘贴）</option>
+                        <option value="users">指定玩家（按条件批量选 / 搜索 / 粘贴）</option>
                       </select>
                     </label>
                     <label class="blvl-field" for="blvl-mode">
@@ -565,8 +566,42 @@
                   <div id="blvl-value-chips" class="quick-chips blvl-value-chips" aria-label="快捷数值"></div>
 
                   <div id="blvl-users-wrap" class="blvl-users-wrap" hidden>
+                    <div class="blvl-condition-box">
+                      <div class="quick-chips blvl-cond-presets" aria-label="按条件一键选取">
+                        <span class="muted">按条件批量选：</span>
+                        <button type="button" class="chip-btn accent" data-blvl-cond="eq200">仅 200 级</button>
+                        <button type="button" class="chip-btn" data-blvl-cond="ge200">≥ 200 级</button>
+                        <button type="button" class="chip-btn" data-blvl-cond="max">满级</button>
+                        <button type="button" class="chip-btn" data-blvl-cond="unplayed">仅 0 击杀</button>
+                      </div>
+                      <div class="blvl-cond-grid">
+                        <label class="blvl-cond-field">
+                          <span>等级区间</span>
+                          <div class="blvl-lv-range">
+                            <input id="blvl-filter-min-lv" type="number" min="1" max="320" step="1" placeholder="最低 (如 200)" aria-label="最低等级" />
+                            <span class="muted">~</span>
+                            <input id="blvl-filter-max-lv" type="number" min="1" max="320" step="1" placeholder="最高 (如 200)" aria-label="最高等级" />
+                          </div>
+                        </label>
+                        <label class="blvl-cond-field" for="blvl-filter-after">
+                          <span>注册晚于（本地时间，可选）</span>
+                          <input id="blvl-filter-after" type="datetime-local" />
+                        </label>
+                      </div>
+                      <div class="blvl-cond-footer">
+                        <div class="blvl-cond-checks">
+                          <label class="checkbox"><input id="blvl-filter-online" type="checkbox" />仅在线</label>
+                          <label class="checkbox"><input id="blvl-filter-unplayed" type="checkbox" />仅 0 击杀</label>
+                          <span id="blvl-filter-count" class="muted">符合条件：0 人</span>
+                        </div>
+                        <div class="shop-actions-row">
+                          <button id="blvl-filter-replace" class="chip-btn accent" type="button" disabled>一键选入 (0)</button>
+                          <button id="blvl-filter-append" class="chip-btn" type="button" disabled>追加到已选</button>
+                        </div>
+                      </div>
+                    </div>
                     <div class="blvl-picker-head">
-                      <input id="blvl-user-search" type="search" placeholder="搜索玩家昵称或公开 ID，点击下方候选快速添加…" aria-label="搜索要调级的玩家" />
+                      <input id="blvl-user-search" type="search" placeholder="搜索玩家昵称或公开 ID，点击下方候选单独添加…" aria-label="搜索要调级的玩家" />
                       <button id="blvl-users-clear" class="chip-btn" type="button" hidden>清空已选</button>
                     </div>
                     <div id="blvl-user-candidates" class="blvl-user-candidates" hidden></div>
