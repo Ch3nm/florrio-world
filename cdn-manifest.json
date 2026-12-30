@@ -12,14 +12,14 @@
     {
       "path": "admin-map.js",
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 53697,
-      "sha256": "a56d52b2168bd5d7697af3166edb16d1c730a3a42cefe619a3b4b9579504fedb"
+      "bytes": 58871,
+      "sha256": "2d4f8a96ce76ac043e13a032235943a55964e6af38ead7ea5401d4fa8a8556b6"
     },
     {
       "path": "admin.css",
       "contentType": "text/css; charset=utf-8",
-      "bytes": 69902,
-      "sha256": "261a6eb1fb1b2d6e6f99aa103fe355ebccdc6e5f6aafc8a24a22adcd3e43f169"
+      "bytes": 70719,
+      "sha256": "5bd3bd2a607c9adcc260301adf36e78f985fea60ede43bfb2a0cb5b81fe237ad"
     },
     {
       "path": "admin.js",
