@@ -584,6 +584,9 @@ class Sessions {
   std::map<std::string, std::weak_ptr<LogicalSession>> by_identity_;
   // A queued defeat can still commit after its logical session expires.
   std::map<core::AccountId, std::string> known_accounts_;
+  // Remember the last reported client UI language per account so early HTTP
+  // preference syncs (before WS identify) and reconnects keep the exact locale.
+  std::map<std::string, std::string> last_client_language_;
   struct GuildTagCache {
     std::uint64_t tick{}, revision{};
     std::map<core::AccountId, std::string> tags;

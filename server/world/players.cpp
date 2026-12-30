@@ -262,18 +262,41 @@ void WorldInstance::try_sacrifice(const sim::PlayerRecord& player, const PetalSl
   const auto fallback = local == areas.end() ? std::ranges::find_if(areas, summon_area) : local;
   if (fallback == areas.end()) return;
   const auto& pool = fallback->mobs;
+  const auto eligible_entry = [](const auto& entry) {
+    return entry.kind != Mob::none && entry.map_object == MapObjectKind::none && entry.weight > 0;
+  };
   double total = 0;
-  for (const auto& entry : pool) total += entry.weight;
-  if (total <= 0) return;
+  const MapMobWeight* last_eligible{};
+  for (const auto& entry : pool) {
+    if (!eligible_entry(entry)) continue;
+    total += entry.weight;
+    last_eligible = &entry;
+  }
+  if (total <= 0 || !last_eligible) return;
   double roll = rng_.unit(core::RngStream::effects) * total;
-  const auto picked = std::ranges::find_if(pool, [&](const auto& entry) {
+  const MapMobWeight* picked = last_eligible;
+  for (const auto& entry : pool) {
+    if (!eligible_entry(entry)) continue;
     roll -= entry.weight;
-    return roll <= 0;
-  });
-  if (picked == pool.end() || picked->kind == Mob::none) return;
+    if (roll <= 0) {
+      picked = &entry;
+      break;
+    }
+  }
   const Mob kind = picked->kind;
   const auto& definition = mob_definition(kind);
-  const auto rarity = definition.rarities[slot.rarity] ? slot.rarity : Rarity::common;
+  Rarity rarity = Rarity::common;
+  if (definition.rarities[slot.rarity]) {
+    rarity = slot.rarity;
+  } else {
+    for (int r = static_cast<int>(client_rarity(slot.rarity)); r >= 0; --r) {
+      if (const auto candidate = rarity_from_client(r);
+          candidate && definition.rarities[*candidate]) {
+        rarity = *candidate;
+        break;
+      }
+    }
+  }
   // Reserve a valid position and capacity for the entire mob before committing
   // inventory. The world is paused during the synchronous store callback.
   const auto required = static_cast<std::size_t>(std::max(1, behavior(kind).segment_count));
@@ -288,9 +311,12 @@ void WorldInstance::try_sacrifice(const sim::PlayerRecord& player, const PetalSl
     const double clearance = GardenMap::mob_wall_radius(radius);
     const core::QuadTree terrain_only(map_->bounds());
     auto point = free_near(position, radius, {}, &terrain_only, kind == Mob::worm);
+    if (point && map_->shortcut(*point)) {
+      point.reset();
+    }
     if (!point) {
-      for (unsigned ring = 0; ring <= 16 && !point; ++ring) {
-        const unsigned samples = ring == 0 ? 1 : 16 * ring;
+      for (unsigned ring = 0; ring <= 32 && !point; ++ring) {
+        const unsigned samples = ring == 0 ? 1 : 16 * std::min(ring, 16u);
         const double distance = 32.0 * ring;
         for (unsigned sample = 0; sample < samples; ++sample) {
           const double angle = tau * sample / samples;
@@ -303,8 +329,25 @@ void WorldInstance::try_sacrifice(const sim::PlayerRecord& player, const PetalSl
         }
       }
     }
-    if (!point && !map_->shortcut(position)) {
-      point = position;
+    if (!point) {
+      if (!map_->shortcut(position)) {
+        point = position;
+      } else {
+        for (unsigned ring = 1; ring <= 32 && !point; ++ring) {
+          const unsigned samples = 16 * std::min(ring, 16u);
+          const double distance = 32.0 * ring;
+          for (unsigned sample = 0; sample < samples; ++sample) {
+            const double angle = tau * sample / samples;
+            const auto candidate =
+                position + core::Vec2{std::cos(angle), std::sin(angle)} * distance;
+            if (candidate.finite() && !map_->shortcut(candidate) &&
+                !map_->blocked(candidate, 0)) {
+              point = candidate;
+              break;
+            }
+          }
+        }
+      }
     }
     if (point) {
       placement = MobPlacement{*point, radius};
@@ -315,8 +358,22 @@ void WorldInstance::try_sacrifice(const sim::PlayerRecord& player, const PetalSl
   if (slot.loadout_slot < active_loadout_slots) {
     auto saved = loadouts_.find(player.account);
     if (saved == loadouts_.end()) return;
-    // A higher-rarity Mimic can supply the effect. Consume its Sacrifice source.
-    const auto index = slot.mimic ? (slot.loadout_slot + slots - 1) % slots : slot.loadout_slot;
+    // A higher-rarity Mimic (or chain of Mimics) can supply the effect.
+    // Walk back to consume the underlying Sacrifice source slot.
+    std::size_t index = slot.loadout_slot;
+    if (slot.mimic && slots > 0) {
+      std::size_t cursor = slot.loadout_slot;
+      for (std::size_t step = 0; step < slots; ++step) {
+        cursor = (cursor + slots - 1) % slots;
+        if (saved->second[cursor].kind == Petal::sacrifice) {
+          index = cursor;
+          break;
+        }
+        if (saved->second[cursor].kind != Petal::mimic) {
+          break;
+        }
+      }
+    }
     auto& item = saved->second[index];
     if (item.kind != Petal::sacrifice) return;
     if (sacrifice_handler_) {
@@ -342,7 +399,9 @@ void WorldInstance::try_sacrifice(const sim::PlayerRecord& player, const PetalSl
   sacrifice_mobs_[player.life] = summoned;
   queue_chat(MobSacrificeAnnouncement{{kind, rarity}});
   record(event::Sacrifice{kind}, summoned, player.life, position);
-  break_petal(slot.entity, PetalBreakCause::sacrifice);
+  if (slot.entity.valid()) {
+    break_petal(slot.entity, PetalBreakCause::sacrifice);
+  }
 }
 
 void WorldInstance::apply_death(core::LifeId life) {
@@ -353,8 +412,10 @@ void WorldInstance::apply_death(core::LifeId life) {
   const auto equipped = petal_indices(life);
   const auto sacrifice = std::ranges::find_if(equipped, [&](std::size_t i) {
     const auto& slot = petal_slots_[i];
-    return slot.kind == Petal::sacrifice && store_.find(slot.entity) &&
-           petal_enabled(slot) && !petals_disabled(life, slot.kind);
+    const bool ready = store_.find(slot.entity) != nullptr ||
+                       (!slot.disabled && slot.reload_remaining <= 1e-9);
+    return slot.kind == Petal::sacrifice && ready && petal_enabled(slot) &&
+           !petals_disabled(life, slot.kind);
   });
   const auto result = players_.kill(life);
   if (!result.ok) {

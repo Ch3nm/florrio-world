@@ -1812,50 +1812,86 @@ LogicalSession::PendingProjection Sessions::project_social(
     if (!state.squad_handle) state.squad_handle = state.allocate_handle();
     wire::SocialSquadProjection value;
     const auto members = squad_roster(state);
-    std::size_t index{};
+    std::vector<std::string> others;
+    others.reserve(members.size());
     for (const auto& identity : members) {
-      if (identity == state.identity) continue;
-      if (index == wire::limits::squad_capacity) break;
+      if (identity != state.identity) others.push_back(identity);
+    }
+    const std::size_t teammate_count = std::min(others.size(), wire::limits::squad_capacity);
+    std::size_t extra_slots = wire::limits::squad_capacity - teammate_count;
+    std::size_t index{};
+    for (std::size_t m = 0; m < teammate_count && index < wire::limits::squad_capacity; ++m) {
+      const auto& identity = others[m];
       auto player = present(identity);
-      value.member_names[index] = player ? display_name(*player) : guests_.name(identity);
+      const auto name = player ? display_name(*player) : guests_.name(identity);
       const auto member = profiles.find(identity);
-      if (member == profiles.end()) value.member_guild_tags[index] = guests_.guild_tag(identity);
-      else value.member_guild_tags[index] = member->second.guild_tag();
-      value.member_ids[index] = social_id(player ? player->public_id : store::public_account_id(identity));
+      const auto guild_tag = member == profiles.end() ? guests_.guild_tag(identity)
+                                                      : member->second.guild_tag();
+      const auto base_public_id = player ? player->public_id : store::public_account_id(identity);
       const auto* world = player ? social_world(*player) : nullptr;
-      // With no flower, f869 renders '?' for flags 5 and a death portrait for 1.
-      // A different instance hides both the flower and its life state.
-      value.member_flags[index] = world && world != state.world ? 5 : 1;
-      if (player && player->playing && world && world == state.world) {
-        // A member's logical life/body can lag death or respawn until that
-        // member publishes. Resolve the same authority used by minimap interest.
+      const bool same_world = player && player->playing && world && world == state.world;
+      auto emit_slot = [&](std::size_t part_idx, const sim::PlayerRecord* flower, bool alive_flag) {
+        if (index >= wire::limits::squad_capacity) return;
+        value.member_names[index] = name;
+        value.member_guild_tags[index] = guild_tag;
+        value.member_ids[index] =
+            part_idx == 0 ? social_id(base_public_id)
+                          : social_id(base_public_id + "#" + std::to_string(part_idx));
+        // With no flower, f869 renders '?' for flags 5 and a death portrait for 1.
+        // A different instance hides both the flower and its life state.
+        value.member_flags[index] = world && world != state.world ? 5 : 1;
+        if (same_world && flower) {
+          if (alive_flag) value.member_flags[index] = 5;
+          if (const auto handle = state.wire_handles.find(flower->body);
+              handle != state.wire_handles.end()) {
+            value.member_flowers[index] = handle->second;
+          }
+        }
+        ++index;
+      };
+      if (same_world && player->is_split() && player->split_parts.size() > 1) {
         const auto view = read_world(world);
-        const auto* flower = view->players().find_account(player->account);
-        bool any_alive = flower && flower->phase == sim::PlayerPhase::alive;
-        if (player->is_split()) {
-          const auto* active = view->players().find_account(player->active_account());
-          if (active && active->phase == sim::PlayerPhase::alive) {
-            flower = active;
-            any_alive = true;
-          } else if (!any_alive) {
-            for (const auto& part : player->split_parts) {
-              const auto* candidate = view->players().find_account(part.account);
-              if (candidate && candidate->phase == sim::PlayerPhase::alive) {
-                flower = candidate;
+        std::vector<std::pair<std::size_t, const sim::PlayerRecord*>> parts;
+        parts.reserve(player->split_parts.size());
+        for (std::size_t part_idx = 0; part_idx < player->split_parts.size(); ++part_idx) {
+          if (const auto* rec = view->players().find_account(player->split_parts[part_idx].account)) {
+            parts.emplace_back(part_idx, rec);
+          }
+        }
+        if (parts.empty()) {
+          emit_slot(0, nullptr, false);
+        } else if (extra_slots > 0 && parts.size() > 1) {
+          // Use spare native SQUAD[4] slots so teammates see all of a split
+          // player's flowers in the squad HUD, pink squad nameplates, and minimap
+          // without ever crowding out another human squadmate.
+          const std::size_t emit_count = std::min(parts.size(), 1 + extra_slots);
+          extra_slots -= (emit_count - 1);
+          for (std::size_t k = 0; k < emit_count; ++k) {
+            const auto [part_idx, rec] = parts[k];
+            emit_slot(part_idx, rec, rec->phase == sim::PlayerPhase::alive);
+          }
+        } else {
+          // All 4 native slots are occupied by distinct teammates: prefer active/alive part.
+          const auto* flower = view->players().find_account(player->active_account());
+          bool any_alive = flower && flower->phase == sim::PlayerPhase::alive;
+          if (!any_alive) {
+            for (const auto& [part_idx, rec] : parts) {
+              (void)part_idx;
+              if (rec->phase == sim::PlayerPhase::alive) {
+                flower = rec;
                 any_alive = true;
                 break;
               }
             }
           }
+          if (!flower) flower = parts.front().second;
+          emit_slot(0, flower, any_alive);
         }
-        if (flower) {
-          if (any_alive) value.member_flags[index] = 5;
-          if (const auto handle = state.wire_handles.find(flower->body);
-              handle != state.wire_handles.end())
-            value.member_flowers[index] = handle->second;
-        }
+      } else {
+        const sim::PlayerRecord* flower =
+            same_world ? read_world(world)->players().find_account(player->account) : nullptr;
+        emit_slot(0, flower, flower && flower->phase == sim::PlayerPhase::alive);
       }
-      ++index;
     }
     changed(23, wire::social_squad_delta(state.squad_handle, value));
   } else remove(23, state.squad_handle);

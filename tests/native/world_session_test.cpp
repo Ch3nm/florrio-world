@@ -5792,15 +5792,26 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   require(sessions.reward_squad(acc_a).size() == 2,
           "Split player must stay in squad when allow_split_squads=true (default)");
   {
-    // Verify squadmate B sees both fractured skins (9 and 10) for minimap rendering.
+    // Verify squadmate B sees both fractured skins (9 and 10) AND receives both split
+    // flowers inside native SQUAD[4] spare slots so both appear in the Squad HUD/nameplates/minimap.
     bool saw_skin9 = false, saw_skin10 = false;
+    std::uint32_t b_handle9 = 0, b_handle10 = 0;
     for (const auto& [h, ent] : player_b.entities) {
-      (void)h;
-      if (ent.flower_skin == 9) saw_skin9 = true;
-      if (ent.flower_skin == 10) saw_skin10 = true;
+      if (ent.flower_skin == 9) { saw_skin9 = true; b_handle9 = h; }
+      if (ent.flower_skin == 10) { saw_skin10 = true; b_handle10 = h; }
     }
     require(saw_skin9 && saw_skin10,
             "Squadmate must receive both split sibling bodies (skins 9 & 10) for minimap sync");
+    bool squad_has_9 = false, squad_has_10 = false;
+    for (const auto& [h, ent] : player_b.entities) {
+      (void)h;
+      for (const auto member_flower : ent.squad_flowers) {
+        if (member_flower == b_handle9) squad_has_9 = true;
+        if (member_flower == b_handle10) squad_has_10 = true;
+      }
+    }
+    require(squad_has_9 && squad_has_10,
+            "Squadmate's native SQUAD component must include both split flowers when spare slots exist");
   }
 
   // Verify single-slot accounting (4 players including split player A fit in 1 squad)

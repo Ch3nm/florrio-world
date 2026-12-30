@@ -847,6 +847,7 @@ test('mobile fake-landscape touch taps hit rotated overlays, checkboxes animate 
   const prefs = { autoSwitchTalents: false, hideLowRarityDrops: false };
   const presets = { activeSlot: -1, slots: Array.from({ length: 5 }, (_, slot) => ({ slot, saved: false, count: 0 })) };
   const prefPosts = [];
+  const langPosts = [];
   const presetPosts = [];
   const runtime = { HEAPU8, HEAPU32, HEAPF32, HEAPF64 };
   const window = {
@@ -868,6 +869,9 @@ test('mobile fake-landscape touch taps hit rotated overlays, checkboxes animate 
           if (patch.autoSwitchTalents !== undefined || patch.hideLowRarityDrops !== undefined) {
             prefPosts.push(patch);
           }
+          if (typeof patch.language === 'string') {
+            langPosts.push(patch.language);
+          }
         }
         return { ok: true, status: 200, json: async () => ({ ...prefs }) };
       }
@@ -888,10 +892,14 @@ test('mobile fake-landscape touch taps hit rotated overlays, checkboxes animate 
       return { ok: false, status: 404, json: async () => ({}) };
     },
   };
-  const document = { getElementById: (id) => (id === 'canvas' ? mainCanvas : null) };
+  const document = {
+    documentElement: { lang: 'en-US' },
+    getElementById: (id) => (id === 'canvas' ? mainCanvas : null),
+  };
   vm.runInNewContext(localSource, {
     window,
     document,
+    navigator: { language: 'zh-CN' },
     URL,
     performance,
     fetch: window.fetch,
@@ -1003,4 +1011,20 @@ test('mobile fake-landscape touch taps hit rotated overlays, checkboxes animate 
   assert.ok(siblingFill && Math.abs(siblingFill.r - 3.0) < 0.01, 'Missing sibling cyan fill on minimap');
   assert.ok(Math.abs(siblingFill.s + Math.PI * 0.5) < 0.01 && Math.abs(siblingFill.e - Math.PI * 0.5) < 0.01,
     'Sibling Part 1 must render as right semicircle (-pi/2 .. +pi/2)');
+
+  // Authoritative client language sync: despite Chinese navigator.language ('zh-CN')
+  // and Chinese chat words drawn on canvas ('公会', '设置'), document.documentElement.lang ('en-US')
+  // must govern the reported server language, and switching documentElement.lang to 'zh-CN' updates it.
+  runtime.preMainLoop();
+  ctx.fillText('公会', 40, 700);
+  ctx.fillText('设置', 40, 720);
+  runtime.preMainLoop();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(langPosts.length >= 1 && langPosts.every((lang) => lang === 'en_US'),
+    `Expected only en_US language posts while documentElement.lang=en-US, got ${JSON.stringify(langPosts)}`);
+  document.documentElement.lang = 'zh-CN';
+  runtime.preMainLoop();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(langPosts.at(-1), 'zh_CN',
+    `Expected language sync to switch to zh_CN when documentElement.lang updates, got ${JSON.stringify(langPosts)}`);
 });

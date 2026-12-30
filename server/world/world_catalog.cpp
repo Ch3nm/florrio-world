@@ -579,6 +579,26 @@ WorldCatalog WorldCatalog::load(const std::filesystem::path& path,
     }
     for (const auto& identity : rarity_registry) {
       auto parsed = parse_mob_rarity(rarities.at(identity.client_id), identity.kind);
+      const auto& super_tier = mob.rarities[Rarity::super];
+      const bool synthesized_eternal =
+          identity.kind == Rarity::eternal && !parsed.exported && super_tier.has_value() &&
+          (mob.kind == Mob::termite_mound || mob.kind == Mob::fire_ant_burrow);
+      if (synthesized_eternal) {
+        if (!parsed.health) parsed.health = super_tier->health;
+        if (!parsed.health_min) parsed.health_min = super_tier->health_min;
+        if (!parsed.health_max) parsed.health_max = super_tier->health_max;
+        if (!parsed.damage) parsed.damage = super_tier->damage;
+        if (!parsed.armor) parsed.armor = super_tier->armor;
+        if (!parsed.exp && super_tier->exp) {
+          constexpr double kMoundEternalExpScale = 60.0;
+          parsed.exp = static_cast<std::int64_t>(
+              std::min<double>(static_cast<double>(std::numeric_limits<std::int64_t>::max() / 4),
+                               static_cast<double>(*super_tier->exp) * kMoundEternalExpScale));
+        }
+        for (const auto& [key, value] : super_tier->attributes) {
+          parsed.attributes.try_emplace(key, value);
+        }
+      }
       const auto& eternal = mob.rarities[Rarity::eternal];
       const bool inherited_unique = identity.kind == Rarity::unique && eternal.has_value();
       if (inherited_unique) {
@@ -592,7 +612,7 @@ WorldCatalog WorldCatalog::load(const std::filesystem::path& path,
           parsed.attributes.try_emplace(key, value);
         }
       }
-      if (parsed.exported || inherited_unique) {
+      if (parsed.exported || synthesized_eternal || inherited_unique) {
         mob.rarities[identity.kind] = std::move(parsed);
       }
     }

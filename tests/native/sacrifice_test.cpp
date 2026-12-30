@@ -172,7 +172,74 @@ void narrow_corridor_sacrifice() {
   // Confirm subsequent ticks remain healthy without despawning the summoned mob.
   world.step(.05);
   check(world.profile(summoned->entity) && world.profile(summoned->entity)->health > 0,
-        "Narrow-corridor Sacrifice mob remains alive on subsequent ticks");
+        "Narrow-corridor Sacrifice must keep the summoned mob alive on subsequent ticks");
+}
+
+void mixed_pool_eternal_mound_and_mimic_chain() {
+  // 1. Mixed map_object + mob pool must ignore map_object entries (never silently abort),
+  //    and Eternal Blood Sacrifice rolling termite_mound must summon Eternal (not Common).
+  auto map = w::GardenMap::load_from_text(R"({
+    "schema":"world.compiled-map/1","mapId":"fixture","source":{"sha256":"mixed-mound"},
+    "grid":{"width":8,"height":8,"tileWidth":512},
+    "bounds":{"minX":0,"minY":0,"maxX":4096,"maxY":4096},
+    "playableRegion":{"minX":0,"minY":0,"maxX":4096,"maxY":4096},
+    "spawn":[2048,2048],"collision":[],"checkpoints":[],"warps":[],"respawnAreas":[],
+    "spawnAreas":[
+      {"id":"mixed","points":[[100,100],[4000,100],[4000,4000],[100,4000]],
+       "shape":{"kind":"rectangle","points":[[100,100],[4000,100],[4000,4000],[100,4000]]},
+       "mobs":"trader:100;termite_mound:1;","density":1,"difficulty":60,"team":0,"extraSpawnDelay":0}]
+  })");
+  w::WorldInstance world(core::WorldInstanceId(45), std::move(map), 29, catalog());
+  w::Loadout loadout{};
+  // [Super Sacrifice, Eternal Mimic]: higher-rarity Mimic supplies Eternal Sacrifice,
+  // consumes slot 0 (Super Sacrifice), and summons Eternal termite_mound.
+  loadout[0] = {w::Petal::sacrifice, w::Rarity::super};
+  loadout[1] = {w::Petal::mimic, w::Rarity::eternal};
+  world.enqueue_loadout(core::AccountId(1), loadout);
+  world.enqueue_join(core::AccountId(1), core::ConnectionId(1));
+  world.enqueue_fixture("empty");
+  world.step(.05);
+
+  const auto player = *world.players().find_account(core::AccountId(1));
+  std::size_t consumed_slot = 99;
+  w::Rarity consumed_rarity = w::Rarity::common;
+  unsigned transactions{};
+  world.set_sacrifice_handler([&](auto account, const auto&, auto index, auto rarity) {
+    ++transactions;
+    consumed_slot = index;
+    consumed_rarity = rarity;
+    return account == player.account;
+  });
+  world.enqueue_kill(player.life);
+  world.step(.05);
+
+  const auto summoned = std::ranges::find_if(world.events(), [](const auto& event) {
+    return event.template is<w::event::Sacrifice>();
+  });
+  check(transactions == 1 && summoned != world.events().end() &&
+            consumed_slot == 0 && consumed_rarity == w::Rarity::super,
+        "Mimic-chained Sacrifice in a mixed map_object/mob pool must consume slot 0 and summon");
+  const auto* mob = world.profile(summoned->entity);
+  check(mob && mob->mob == w::Mob::termite_mound && mob->rarity == w::Rarity::eternal &&
+            mob->health > 0,
+        "Eternal Sacrifice rolling termite_mound must summon an Eternal termite_mound");
+
+  // 2. Verify catalog supports both Eternal and Unique termite_mound (and fire_ant_burrow)
+  //    for admin /spawn and mound population.
+  const auto& mound_def = catalog()->mob(w::Mob::termite_mound);
+  check(mound_def.rarities[w::Rarity::eternal].has_value() &&
+            mound_def.rarities[w::Rarity::unique].has_value(),
+        "Catalog must provide Eternal and Unique rarities for termite_mound");
+  const auto& burrow_def = catalog()->mob(w::Mob::fire_ant_burrow);
+  check(burrow_def.rarities[w::Rarity::eternal].has_value() &&
+            burrow_def.rarities[w::Rarity::unique].has_value(),
+        "Catalog must provide Eternal and Unique rarities for fire_ant_burrow");
+  const auto mound_path = std::string(WORLD_SOURCE_ROOT) + "/data/maps/world/ant_hole1.compiled.json";
+  for (const auto tier : {w::Rarity::eternal, w::Rarity::unique}) {
+    w::WorldInstance interior(core::WorldInstanceId(46), w::GardenMap::load(mound_path), 31, catalog());
+    check(interior.populate_termite_mound(tier),
+          "Eternal/Unique termite_mound interior must populate cleanly");
+  }
 }
 }  // namespace
 
@@ -183,6 +250,7 @@ int main() {
     fallback_pool();
     npc_only_map();
     narrow_corridor_sacrifice();
+    mixed_pool_eternal_mound_and_mimic_chain();
     std::cout << "Sacrifice contracts passed\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

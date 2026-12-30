@@ -643,7 +643,7 @@ class Guests {
   // End the run's temporary Bandage capacity, preserving primary/reserve positions.
   bool settle_equipment_slots(const std::string& token);
   EconomyResult consume_equipped(const std::string& token, const std::string& key,
-                                 const EquipmentEntry& item);
+                                 const EquipmentEntry& item, bool allow_slot_fallback = false);
   // Counts include equipped copies; all mutations serialize with pickup transactions.
   EconomyResult change_equipment(const std::string& token, const std::string& key,
                                  std::uint32_t operation, const std::vector<EquipmentEntry>& items,
