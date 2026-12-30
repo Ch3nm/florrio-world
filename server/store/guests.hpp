@@ -543,6 +543,11 @@ class Guests {
   AdminResult admin_set_admin(const std::string& actor, const std::string& account, bool is_admin);
   AdminResult admin_reset_talents(const std::string& actor, const std::string& account);
   [[nodiscard]] StarterGrant starter_grant() const;
+  struct CachedWorldSettings {
+    std::uint64_t cache_id{};
+    std::shared_ptr<const WorldSettings> value;
+  };
+  [[nodiscard]] CachedWorldSettings cached_world_settings() const;
   [[nodiscard]] WorldSettings world_settings(bool include_lists = false) const;
   [[nodiscard]] std::uint32_t squad_level_limit() const {
     return squad_level_limit_.load(std::memory_order_relaxed);

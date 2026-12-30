@@ -661,6 +661,23 @@ core::ShopRules WorldCatalog::effective_shop_rules(const core::GameplayTuning& t
   return rules;
 }
 
+std::shared_ptr<const core::ShopRules> WorldCatalog::cached_effective_shop_rules(
+    std::uint64_t cache_id, const core::GameplayTuning& tuning) const {
+  if (cache_id != 0 && effective_shop_cache_) {
+    std::lock_guard lock(effective_shop_cache_->mutex);
+    if (effective_shop_cache_->cache_id == cache_id && effective_shop_cache_->rules) {
+      return effective_shop_cache_->rules;
+    }
+  }
+  auto computed = std::make_shared<const core::ShopRules>(effective_shop_rules(tuning));
+  if (cache_id != 0 && effective_shop_cache_) {
+    std::lock_guard lock(effective_shop_cache_->mutex);
+    effective_shop_cache_->cache_id = cache_id;
+    effective_shop_cache_->rules = computed;
+  }
+  return computed;
+}
+
 const PetalDefinition* WorldCatalog::find_petal(Petal kind) const {
   const auto index = static_cast<std::size_t>(kind);
   if (index >= petal_by_kind_.size() || !petal_by_kind_[index]) {

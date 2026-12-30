@@ -243,6 +243,10 @@ struct MobBrain {
   core::EntityId carrying;
   bool carry_spawned{};
   core::EntityId carrier;
+  core::EntityId constrained_carrier;
+  core::Vec2 constrained_carrier_pos;
+  core::Vec2 constrained_carrier_facing;
+  core::Vec2 constrained_carried_pos;
   double flee_until{};
   core::EntityId attached;
   std::uint64_t attachment_tick{};

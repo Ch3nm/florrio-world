@@ -6,8 +6,11 @@
 #include "world/catalog_types.hpp"
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -142,8 +145,15 @@ class WorldCatalog {
 
   [[nodiscard]] const core::ShopRules& shop_rules() const { return shop_rules_; }
   [[nodiscard]] core::ShopRules effective_shop_rules(const core::GameplayTuning& tuning) const;
+  [[nodiscard]] std::shared_ptr<const core::ShopRules> cached_effective_shop_rules(
+      std::uint64_t cache_id, const core::GameplayTuning& tuning) const;
 
  private:
+  struct EffectiveShopCache {
+    std::mutex mutex;
+    std::uint64_t cache_id{};
+    std::shared_ptr<const core::ShopRules> rules;
+  };
   void load_behaviors(const std::filesystem::path& path);
   std::string schema_;
   std::string version_;
@@ -159,6 +169,8 @@ class WorldCatalog {
   std::vector<PetalBehavior> petal_behaviors_;
   std::vector<MobBehavior> mob_behaviors_;
   core::ShopRules shop_rules_;
+  std::shared_ptr<EffectiveShopCache> effective_shop_cache_ =
+      std::make_shared<EffectiveShopCache>();
 };
 
 }  // namespace florr::world

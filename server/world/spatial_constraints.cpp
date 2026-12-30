@@ -168,12 +168,13 @@ std::optional<core::Vec2> WorldInstance::free_near(core::Vec2 position, double r
         const double angle = tau * sample / count;
         const auto candidate =
             position + core::Vec2{std::cos(angle), std::sin(angle)} * (stride * ring);
+        if (!position_available(candidate, radius, ignore, index, underground_worm)) {
+          continue;
+        }
         if (require_los && !map_->has_line_of_sight(position, candidate)) {
           continue;
         }
-        if (position_available(candidate, radius, ignore, index, underground_worm)) {
-          return candidate;
-        }
+        return candidate;
       }
     }
     return {};
@@ -512,12 +513,26 @@ void WorldInstance::resolve_body_collisions(double dt, const TickTasks& tasks) {
       }
     }
   }
+  std::vector<std::pair<core::EntityId, core::EntityId>> dirty_carried;
   for (const auto* entry : bodies) {
-    if (entry->spatial_dirty) refresh_entity_query_entry(entry->body->id);
+    if (!entry->spatial_dirty) continue;
+    refresh_entity_query_entry(entry->body->id);
+    if (entry->profile->kind == EntityKind::mob) {
+      if (const auto* brain = mob_brains_.find(entry->body->id)) {
+        if (brain->carrier.valid()) {
+          dirty_carried.emplace_back(brain->carrier, entry->body->id);
+        } else if (brain->carrying.valid()) {
+          dirty_carried.emplace_back(entry->body->id, brain->carrying);
+        }
+      }
+    }
   }
-  for (const auto& [entity, brain] : mob_brains_) {
-    if (brain.carrier.valid()) {
-      constrain_carried_mob(brain.carrier, entity);
+  if (!dirty_carried.empty()) {
+    std::ranges::sort(dirty_carried);
+    dirty_carried.erase(std::unique(dirty_carried.begin(), dirty_carried.end()),
+                        dirty_carried.end());
+    for (const auto& [carrier_id, carried_id] : dirty_carried) {
+      constrain_carried_mob(carrier_id, carried_id);
     }
   }
 }

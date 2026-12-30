@@ -52,7 +52,8 @@ std::shared_ptr<LogicalSession> Sessions::create(const std::string& account_toke
   if (sessions_.size() >= limits::maximum_sessions) {
     throw std::runtime_error("Local session capacity reached");
   }
-  const auto identity = guests_.identify(account_token, guests_.world_settings(false).allow_guests).token;
+  const auto identity =
+      guests_.identify(account_token, guests_.cached_world_settings().value->allow_guests).token;
   // A fresh hello is a new document/group with its own ACKs and projection.
   // Only op49 may share a logical group. The newest group owns account control.
   auto state = std::make_shared<LogicalSession>();

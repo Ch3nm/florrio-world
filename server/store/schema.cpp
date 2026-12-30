@@ -699,6 +699,11 @@ Guests::Guests(const std::filesystem::path& path, bool transient, core::Progress
     check(sqlite3_busy_timeout(db_, 250), db_);
     migrate(db_);
     operations_ = operations_for(db_);
+    if (operations_) {
+      std::lock_guard cache_lock(operations_->settings_mutex);
+      ++operations_->settings_invalidation_epoch;
+      operations_->base_settings.reset();
+    }
     const auto persisted = world_settings(false);
     if (persisted.level_cap) {
       progression_->level_cap.store(*persisted.level_cap, std::memory_order_relaxed);

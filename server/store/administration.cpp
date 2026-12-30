@@ -5,9 +5,11 @@
 #include "core/level_stats.hpp"
 #include "core/npc_rules.hpp"
 #include "store/account_queries.hpp"
+#include "store/operations.hpp"
 #include "store/sqlite.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <random>
@@ -509,55 +511,100 @@ StarterGrant Guests::starter_grant() const {
   return result;
 }
 
+namespace {
+Guests::CachedWorldSettings load_base_world_settings(
+    sqlite3* db, std::mutex& db_mutex, const std::shared_ptr<OperationCache>& operations,
+    std::uint32_t current_level_cap, bool allow_cache) {
+  std::uint64_t observed_epoch{};
+  if (operations) {
+    std::lock_guard cache_lock(operations->settings_mutex);
+    if (allow_cache && operations->base_settings &&
+        (operations->base_settings->level_cap.has_value() ||
+         operations->settings_fallback_level_cap == current_level_cap)) {
+      return {operations->settings_cache_id, operations->base_settings};
+    }
+    observed_epoch = operations->settings_invalidation_epoch;
+  }
+  WorldSettings loaded;
+  {
+    std::lock_guard lock(db_mutex);
+    Statement query(
+        db,
+        "SELECT version,allow_guests,base_drop_multiplier,squad_level_limit,"
+        "initial_level,forge_min_seconds,forge_max_seconds,super_spawn_cooldown_seconds,area_per_mob,daily_login_stars,"
+        "cancel_mark_confinement,shop_legendary_count,shop_mythic_count,"
+        "shop_ultra_count,shop_super_count,shop_refresh_seconds,gameplay_tuning,"
+        "level_cap,tp_multiplier "
+        "FROM world_settings WHERE id=1");
+    if (query.step() != SQLITE_ROW) {
+      throw std::runtime_error("Missing world settings");
+    }
+    const std::uint32_t effective_level_cap =
+        sqlite3_column_type(query.value, 17) != SQLITE_NULL
+            ? static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 17))
+            : current_level_cap;
+    loaded = WorldSettings{static_cast<std::uint64_t>(sqlite3_column_int64(query.value, 0)),
+                           sqlite3_column_int(query.value, 1) != 0,
+                           static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 2)),
+                           {},
+                           std::min(effective_level_cap - 1,
+                                    static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 3))),
+                           std::min(effective_level_cap,
+                                    static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 4))),
+                           {sqlite3_column_int64(query.value, 5), sqlite3_column_int64(query.value, 6)},
+                           static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 7)),
+                           {},
+                           static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 8)),
+                           {},
+                           static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 9)),
+                           sqlite3_column_int(query.value, 10) != 0,
+                           {},
+                           {},
+                           core::GameplayTuning::parse_persisted_json(column_text(query.value, 16)),
+                           sqlite3_column_type(query.value, 17) != SQLITE_NULL
+                               ? std::optional<std::uint32_t>(
+                                     static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 17)))
+                               : std::nullopt,
+                           sqlite3_column_type(query.value, 18) != SQLITE_NULL
+                               ? std::optional<std::uint32_t>(
+                                     static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 18)))
+                               : std::nullopt};
+    for (std::size_t i = 0; i < loaded.shop.rarity_counts.size(); ++i) {
+      loaded.shop.rarity_counts[i] = sqlite3_column_int64(query.value, 11 + static_cast<int>(i));
+    }
+    loaded.shop.refresh_seconds = sqlite3_column_int64(query.value, 15);
+  }
+  static std::atomic<std::uint64_t> next_cache_id{1};
+  const auto id = next_cache_id.fetch_add(1, std::memory_order_relaxed);
+  auto shared = std::make_shared<const WorldSettings>(std::move(loaded));
+  if (operations) {
+    std::lock_guard cache_lock(operations->settings_mutex);
+    if (operations->settings_invalidation_epoch == observed_epoch) {
+      operations->settings_cache_id = id;
+      operations->settings_fallback_level_cap = current_level_cap;
+      operations->base_settings = shared;
+    } else {
+      return {0, std::move(shared)};
+    }
+  }
+  return {id, std::move(shared)};
+}
+}  // namespace
+
+Guests::CachedWorldSettings Guests::cached_world_settings() const {
+  if (memory_) {
+    static const auto empty = std::make_shared<const WorldSettings>();
+    return {0, empty};
+  }
+  return load_base_world_settings(db_, mutex_, operations_, progression().level_cap, true);
+}
+
 WorldSettings Guests::world_settings(bool include_lists) const {
   if (memory_) return {};
-  std::lock_guard lock(mutex_);
-  Statement query(
-      db_,
-      "SELECT version,allow_guests,base_drop_multiplier,squad_level_limit,"
-      "initial_level,forge_min_seconds,forge_max_seconds,super_spawn_cooldown_seconds,area_per_mob,daily_login_stars,"
-      "cancel_mark_confinement,shop_legendary_count,shop_mythic_count,"
-      "shop_ultra_count,shop_super_count,shop_refresh_seconds,gameplay_tuning,"
-      "level_cap,tp_multiplier "
-      "FROM world_settings WHERE id=1");
-  if (query.step() != SQLITE_ROW) {
-    throw std::runtime_error("Missing world settings");
-  }
-  const std::uint32_t effective_level_cap =
-      sqlite3_column_type(query.value, 17) != SQLITE_NULL
-          ? static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 17))
-          : progression().level_cap;
-  WorldSettings result{static_cast<std::uint64_t>(sqlite3_column_int64(query.value, 0)),
-                       sqlite3_column_int(query.value, 1) != 0,
-                       static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 2)),
-                       {},
-                       std::min(effective_level_cap - 1,
-                                static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 3))),
-                       std::min(effective_level_cap,
-                                static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 4))),
-                       {sqlite3_column_int64(query.value, 5), sqlite3_column_int64(query.value, 6)},
-                       static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 7)),
-                       {},
-                       static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 8)),
-                       {},
-                       static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 9)),
-                       sqlite3_column_int(query.value, 10) != 0,
-                       {},
-                       {},
-                       core::GameplayTuning::parse_persisted_json(column_text(query.value, 16)),
-                       sqlite3_column_type(query.value, 17) != SQLITE_NULL
-                           ? std::optional<std::uint32_t>(
-                                 static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 17)))
-                           : std::nullopt,
-                       sqlite3_column_type(query.value, 18) != SQLITE_NULL
-                           ? std::optional<std::uint32_t>(
-                                 static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 18)))
-                           : std::nullopt};
-  for (std::size_t i = 0; i < result.shop.rarity_counts.size(); ++i) {
-    result.shop.rarity_counts[i] = sqlite3_column_int64(query.value, 11 + static_cast<int>(i));
-  }
-  result.shop.refresh_seconds = sqlite3_column_int64(query.value, 15);
+  WorldSettings result =
+      *load_base_world_settings(db_, mutex_, operations_, progression().level_cap, false).value;
   if (include_lists) {
+    std::lock_guard lock(mutex_);
     result.unique_fixed_cooldowns = unique_fixed_cooldowns(db_);
     Statement areas(db_, "SELECT map_id,area_per_mob FROM spawn_area_overrides");
     while (areas.step() == SQLITE_ROW) {
@@ -778,6 +825,11 @@ AdminResult Guests::admin_update_settings(
   }
   if (tp_multiplier) {
     progression_->tp_multiplier.store(*tp_multiplier, std::memory_order_relaxed);
+  }
+  if (operations_) {
+    std::lock_guard cache_lock(operations_->settings_mutex);
+    ++operations_->settings_invalidation_epoch;
+    operations_->base_settings.reset();
   }
   return {true, {}, audit_id};
 }

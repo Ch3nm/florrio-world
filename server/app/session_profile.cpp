@@ -116,9 +116,10 @@ wire::GuestProfile load_profile(store::Guests& guests, const LogicalSession& sta
   result.stars = guests.stars(state.identity);
   {
     const core::SystemWallClock shop_clock;
-    const auto shop_rules =
-        catalog.effective_shop_rules(guests.world_settings(false).gameplay_tuning);
-    const auto shop = guests.shop(state.identity, shop_rules, now >= 0 ? now :
+    const auto cached_settings = guests.cached_world_settings();
+    const auto shop_rules = catalog.cached_effective_shop_rules(
+        cached_settings.cache_id, cached_settings.value->gameplay_tuning);
+    const auto shop = guests.shop(state.identity, *shop_rules, now >= 0 ? now :
         static_cast<double>(shop_clock.unix_milliseconds()) / 1000);
     if (shop.locked && shop.offers.size() == 10) {
       result.locked_shop.emplace();
@@ -386,9 +387,10 @@ void Sessions::refresh_shop_projection(const world::WorldCatalog& catalog) {
   if (shop_projection_ && now < shop_next_refresh_) {
     return;
   }
-  const auto shop_rules =
-      catalog.effective_shop_rules(guests_.world_settings(false).gameplay_tuning);
-  const auto shop = guests_.shop({}, shop_rules, now);
+  const auto cached_settings = guests_.cached_world_settings();
+  const auto shop_rules = catalog.cached_effective_shop_rules(
+      cached_settings.cache_id, cached_settings.value->gameplay_tuning);
+  const auto shop = guests_.shop({}, *shop_rules, now);
   wire::ShopOffers offers{};
   for (std::size_t i = 0; i < shop.offers.size(); ++i) {
     const auto& offer = shop.offers[i];
