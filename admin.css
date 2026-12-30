@@ -807,7 +807,8 @@ td {
   transition: background 0.1s ease;
 }
 
-td:first-child {
+td:first-child:not(.user-select-col),
+#users td:nth-child(2) {
   min-width: 155px;
 }
 
@@ -3906,9 +3907,30 @@ dialog::backdrop {
 }
 
 /* ==================== USERS BATCH BAN & SPAM TELEMETRY ==================== */
-.user-select-col {
-  width: 32px;
+th.user-select-col,
+td.user-select-col {
+  width: 36px;
+  min-width: 36px;
+  max-width: 36px;
+  padding: 8px 6px;
   text-align: center;
+}
+
+.stat-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+td.lobby-status {
+  color: var(--muted);
+}
+
+td.lobby-status .dot {
+  background: #f59e0b;
 }
 
 .spam-mark {
