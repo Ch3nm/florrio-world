@@ -523,7 +523,9 @@ class Sessions {
   struct GuildUiState {
     bool in_guild{};
     std::string name, tag, leader_name;
+    std::string parent_guild_name, parent_guild_tag;
     std::size_t total_members{};
+    std::size_t own_members{};
     std::size_t max_members{store::limits::maximum_guild_members};
     std::size_t page{};
     std::size_t page_count{1};
@@ -532,8 +534,11 @@ class Sessions {
     std::size_t max_officers{store::limits::maximum_guild_officers};
     bool is_leader{};
     bool is_officer{};
+    std::vector<std::string> sub_guild_names;
+    std::vector<std::string> leader_names;
     std::vector<std::string> officer_names;
     std::vector<std::string> member_names;
+    std::vector<std::string> member_raw_names;
   };
   struct GuildUiMutation {
     bool ok{};

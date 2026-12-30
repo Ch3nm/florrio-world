@@ -553,6 +553,13 @@ constexpr const char* migrations[] = {
     "UPDATE npc_accounts "
     "SET crystal_debt=MAX(0,COALESCE((SELECT experience FROM profiles WHERE profiles.account=npc_accounts.account),0)/21) "
     "WHERE crystal_debt>MAX(0,COALESCE((SELECT experience FROM profiles WHERE profiles.account=npc_accounts.account),0)/21);",
+
+    // Version 52: add guild_affiliations table to support non-destructive affiliated sub-guilds.
+    "CREATE TABLE IF NOT EXISTS guild_affiliations("
+    "guild_id TEXT PRIMARY KEY REFERENCES guilds(id) ON DELETE CASCADE,"
+    "parent_guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,"
+    "CHECK(guild_id<>parent_guild_id));"
+    "CREATE INDEX IF NOT EXISTS guild_affiliations_parent ON guild_affiliations(parent_guild_id);",
 };
 constexpr int latest_schema = static_cast<int>(std::size(migrations));
 

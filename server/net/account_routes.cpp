@@ -148,11 +148,22 @@ AccountResponse handle_chat_preferences_request(std::string_view method,
 
 namespace {
 std::string guild_ui_json(const app::Sessions::GuildUiState& ui) {
+  auto append_strings = [](std::string& out, const std::vector<std::string>& list) {
+    out += '[';
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (i > 0) out += ',';
+      out += core::quote_json(list[i]);
+    }
+    out += ']';
+  };
   std::string out = std::string("{\"inGuild\":") + (ui.in_guild ? "true" : "false") +
                     ",\"name\":" + core::quote_json(ui.name) +
                     ",\"tag\":" + core::quote_json(ui.tag) +
                     ",\"leaderName\":" + core::quote_json(ui.leader_name) +
+                    ",\"parentGuildName\":" + core::quote_json(ui.parent_guild_name) +
+                    ",\"parentGuildTag\":" + core::quote_json(ui.parent_guild_tag) +
                     ",\"totalMembers\":" + std::to_string(ui.total_members) +
+                    ",\"ownMembers\":" + std::to_string(ui.own_members) +
                     ",\"maxMembers\":" + std::to_string(ui.max_members) +
                     ",\"page\":" + std::to_string(ui.page) +
                     ",\"pageCount\":" + std::to_string(ui.page_count) +
@@ -161,17 +172,17 @@ std::string guild_ui_json(const app::Sessions::GuildUiState& ui) {
                     ",\"maxOfficers\":" + std::to_string(ui.max_officers) +
                     ",\"isLeader\":" + (ui.is_leader ? "true" : "false") +
                     ",\"isOfficer\":" + (ui.is_officer ? "true" : "false") +
-                    ",\"officerNames\":[";
-  for (std::size_t i = 0; i < ui.officer_names.size(); ++i) {
-    if (i > 0) out += ',';
-    out += core::quote_json(ui.officer_names[i]);
-  }
-  out += "],\"memberNames\":[";
-  for (std::size_t i = 0; i < ui.member_names.size(); ++i) {
-    if (i > 0) out += ',';
-    out += core::quote_json(ui.member_names[i]);
-  }
-  out += "]}";
+                    ",\"subGuildNames\":";
+  append_strings(out, ui.sub_guild_names);
+  out += ",\"leaderNames\":";
+  append_strings(out, ui.leader_names);
+  out += ",\"officerNames\":";
+  append_strings(out, ui.officer_names);
+  out += ",\"memberNames\":";
+  append_strings(out, ui.member_names);
+  out += ",\"memberRawNames\":";
+  append_strings(out, ui.member_raw_names);
+  out += '}';
   return out;
 }
 

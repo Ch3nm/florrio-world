@@ -1961,7 +1961,7 @@
       'Rời',
     ]);
     const guildSlashCommandRe =
-      /^\/(officer|officers|promote|demote|gkick|guild-page|guild-leave|gleave|guild-merge|gmerge|guild-merge-accept|gmerge-accept|guild-merge-decline|gmerge-decline|guild-merge-cancel|gmerge-cancel)(?:\s|$)/i;
+      /^\/(officer|officers|promote|demote|gkick|guild-page|guild-leave|gleave|guild-merge|gmerge|guild-merge-accept|gmerge-accept|guild-merge-decline|gmerge-decline|guild-merge-cancel|gmerge-cancel|guild-unmerge|gunmerge)(?:\s|$)/i;
 
     const matchMembersHeader = (text) => {
       for (let i = 0; i < memberHeaderPatterns.length; ++i) {
@@ -1991,7 +1991,10 @@
       name: '',
       tag: '',
       leaderName: '',
+      parentGuildName: '',
+      parentGuildTag: '',
       totalMembers: 0,
+      ownMembers: 0,
       maxMembers: 200,
       page: 0,
       pageCount: 1,
@@ -2000,11 +2003,16 @@
       maxOfficers: 10,
       isLeader: false,
       isOfficer: false,
+      subGuildNames: [],
+      leaderNames: [],
       officerNames: [],
       memberNames: [],
+      memberRawNames: [],
     };
+    let leaderNameSet = new Set();
     let officerNameSet = new Set();
     let memberNameMap = new Map();
+    let knownRowNameSet = new Set();
     let leaderNameLower = '';
     let guildStateLoaded = false;
     let lastFetchAt = 0;
@@ -2015,12 +2023,22 @@
     const applyGuildState = (data) => {
       if (!data || typeof data !== 'object') return;
       guildStateLoaded = true;
+      const memberNames = Array.isArray(data.memberNames) ? data.memberNames.map(String) : [];
+      const memberRawNames = Array.isArray(data.memberRawNames) ? data.memberRawNames.map(String) : [];
+      const leaderNames = Array.isArray(data.leaderNames) && data.leaderNames.length > 0
+        ? data.leaderNames.map(String)
+        : (data.leaderName ? [String(data.leaderName)] : []);
+      const totalMembers = Number(data.totalMembers) || 0;
+      const ownMembers = data.ownMembers !== undefined ? (Number(data.ownMembers) || 0) : totalMembers;
       guildState = {
         inGuild: Boolean(data.inGuild),
         name: String(data.name || ''),
         tag: String(data.tag || ''),
         leaderName: String(data.leaderName || ''),
-        totalMembers: Number(data.totalMembers) || 0,
+        parentGuildName: String(data.parentGuildName || ''),
+        parentGuildTag: String(data.parentGuildTag || ''),
+        totalMembers,
+        ownMembers,
         maxMembers: Number(data.maxMembers) || 200,
         page: Number(data.page) || 0,
         pageCount: Math.max(1, Number(data.pageCount) || 1),
@@ -2029,21 +2047,29 @@
         maxOfficers: Number(data.maxOfficers) || 10,
         isLeader: Boolean(data.isLeader),
         isOfficer: Boolean(data.isOfficer),
+        subGuildNames: Array.isArray(data.subGuildNames) ? data.subGuildNames.map(String) : [],
+        leaderNames,
         officerNames: Array.isArray(data.officerNames) ? data.officerNames.map(String) : [],
-        memberNames: Array.isArray(data.memberNames) ? data.memberNames.map(String) : [],
+        memberNames,
+        memberRawNames,
       };
+      leaderNameSet = new Set(guildState.leaderNames.map((n) => n.toLowerCase()));
       officerNameSet = new Set(guildState.officerNames.map((n) => n.toLowerCase()));
       memberNameMap = new Map();
-      for (const n of guildState.memberNames) {
-        if (n) memberNameMap.set(n.toLowerCase(), n);
+      for (let i = 0; i < guildState.memberNames.length; ++i) {
+        const shown = guildState.memberNames[i];
+        const raw = guildState.memberRawNames[i] || shown;
+        if (shown) memberNameMap.set(shown.toLowerCase(), raw);
       }
-      if (guildState.leaderName) memberNameMap.set(guildState.leaderName.toLowerCase(), guildState.leaderName);
-      for (const n of guildState.officerNames) {
-        if (n) memberNameMap.set(n.toLowerCase(), n);
-      }
+      knownRowNameSet = new Set(memberNameMap.keys());
+      for (const n of leaderNameSet) if (n) knownRowNameSet.add(n);
+      for (const n of officerNameSet) if (n) knownRowNameSet.add(n);
       leaderNameLower = guildState.leaderName.toLowerCase();
       window.__worldGuildOfficerCanLeave = Boolean(
-        guildState.inGuild && guildState.isOfficer && !guildState.isLeader,
+        guildState.inGuild && (
+          (guildState.isOfficer && !guildState.isLeader) ||
+          (guildState.isLeader && guildState.ownMembers <= 1)
+        ),
       );
     };
 
@@ -2127,20 +2153,26 @@
       }
     }
 
-    async function requestSetOfficer(targetName, promote) {
+    async function requestSetOfficer(targetName, promote, displayName = targetName) {
       if (officerPostInFlight || typeof window.fetch !== 'function' || !targetName) return;
       const token = readToken();
       if (!token) return;
       officerPostInFlight = true;
-      const lower = targetName.toLowerCase();
+      const shown = displayName || targetName;
+      const lower = shown.toLowerCase();
       const prevOfficers = [...guildState.officerNames];
+      const prevCount = guildState.officerCount;
+      const already = officerNameSet.has(lower);
       const nextOfficers = promote
-        ? (officerNameSet.has(lower) ? prevOfficers : [...prevOfficers, targetName])
+        ? (already ? prevOfficers : [...prevOfficers, shown])
         : prevOfficers.filter((n) => n.toLowerCase() !== lower);
+      const nextCount = promote
+        ? (already ? prevCount : prevCount + 1)
+        : (already ? Math.max(0, prevCount - 1) : prevCount);
       applyGuildState({
         ...guildState,
         officerNames: nextOfficers,
-        officerCount: nextOfficers.length,
+        officerCount: nextCount,
       });
       try {
         const resp = await window.fetch('/world/accounts/guild-ui', {
@@ -2160,14 +2192,14 @@
           applyGuildState({
             ...guildState,
             officerNames: prevOfficers,
-            officerCount: prevOfficers.length,
+            officerCount: prevCount,
           });
         }
       } catch {
         applyGuildState({
           ...guildState,
           officerNames: prevOfficers,
-          officerCount: prevOfficers.length,
+          officerCount: prevCount,
         });
       } finally {
         officerPostInFlight = false;
@@ -2333,28 +2365,31 @@
 
     const recordRowName = (list, text, cy, right, now) => {
       const lower = text.toLowerCase();
-      const isLeader = Boolean(leaderNameLower) && lower === leaderNameLower;
+      const isLeader = leaderNameSet.has(lower);
       const isOfficer = !isLeader && officerNameSet.has(lower);
-      if (!isLeader && !isOfficer && !memberNameMap.has(lower)) return;
-      list.push({ isOfficer, isLeader, cy, right, time: now });
+      const isManageable = memberNameMap.has(lower) && lower !== leaderNameLower;
+      if (!isLeader && !isOfficer && !isManageable) return;
+      list.push({ isOfficer, isLeader, isManageable, cy, right, time: now });
       if (list.length > 96) list.shift();
     };
 
     const recordMainMemberRow = (text, box, now) => {
       if (!guildState.inGuild || !lastGuildHeader || now - lastGuildHeader.time > 80) return;
       const lower = text.toLowerCase();
-      const canonical = memberNameMap.get(lower);
-      if (!canonical) return;
+      if (!knownRowNameSet.has(lower)) return;
       if (box.cy <= lastGuildHeader.cy + 4) return;
       if (box.left >= lastGuildHeader.cx - 8) return;
       if (lastScrollBox && now - lastScrollBox.time <= 80) {
         if (box.left < lastScrollBox.left - 4 || box.left > lastScrollBox.left + lastScrollBox.width * 0.55) return;
         if (box.bottom < lastScrollBox.top - 4 || box.top > lastScrollBox.bottom + 4) return;
       }
-      const isLeader = Boolean(leaderNameLower) && lower === leaderNameLower;
+      const isLeader = leaderNameSet.has(lower);
       const isOfficer = !isLeader && officerNameSet.has(lower);
-      recentRowNames.push({ isOfficer, isLeader, cy: box.cy, right: box.right, time: now });
+      const canonical = memberNameMap.get(lower);
+      const isManageable = Boolean(canonical) && lower !== leaderNameLower;
+      recentRowNames.push({ isOfficer, isLeader, isManageable, cy: box.cy, right: box.right, time: now });
       if (recentRowNames.length > 96) recentRowNames.shift();
+      if (!canonical) return;
       for (let i = frameMemberRows.length - 1; i >= 0; --i) {
         if (frameMemberRows[i].lower === lower && Math.abs(frameMemberRows[i].cy - box.cy) < 10) {
           frameMemberRows[i].cy = box.cy;
@@ -2364,19 +2399,17 @@
       }
       frameMemberRows.push({
         name: canonical,
+        displayName: text,
         lower,
         cy: box.cy,
         height: box.height,
-        isLeader,
+        isLeader: lower === leaderNameLower,
         isOfficer,
         time: now,
       });
     };
 
-    const isRowActualLeader = (list, cy, fontSize, now) => {
-      if (!guildState.inGuild) return true;
-      if (guildState.page > 0) return false;
-      if (!leaderNameLower) return true;
+    const findRowEntry = (list, cy, fontSize, now) => {
       const tol = Math.max(12, fontSize * 1.35);
       let best = null;
       let bestDist = Infinity;
@@ -2389,27 +2422,26 @@
           bestDist = dist;
         }
       }
+      return best;
+    };
+
+    const isRowActualLeader = (list, cy, fontSize, now) => {
+      if (!guildState.inGuild) return true;
+      if (leaderNameSet.size === 0) return true;
+      const best = findRowEntry(list, cy, fontSize, now);
       return Boolean(best && best.isLeader);
     };
 
     const isRowOfficer = (list, cy, fontSize, now) => {
-      if (!guildState.inGuild) return false;
-      if (guildState.page > 0 && officerNameSet.size > 0) return true;
-      if (officerNameSet.size === 0) return false;
-      const tol = Math.max(12, fontSize * 1.35);
-      let best = null;
-      let bestDist = Infinity;
-      for (let i = list.length - 1; i >= 0; --i) {
-        const entry = list[i];
-        if (now - entry.time > 60) break;
-        const dist = Math.abs(entry.cy - cy);
-        if (dist <= tol && dist < bestDist) {
-          best = entry;
-          bestDist = dist;
-        }
-      }
-      if (best) return best.isOfficer && !best.isLeader;
-      return false;
+      if (!guildState.inGuild || officerNameSet.size === 0) return false;
+      const best = findRowEntry(list, cy, fontSize, now);
+      return Boolean(best && best.isOfficer && !best.isLeader);
+    };
+
+    const isRowManageable = (list, cy, fontSize, now) => {
+      if (!guildState.inGuild || !guildState.isLeader) return false;
+      const best = findRowEntry(list, cy, fontSize, now);
+      return Boolean(best && best.isManageable);
     };
 
     const drawOfficerToggleButtons = (ctx, leaveBox, now) => {
@@ -2539,6 +2571,7 @@
 
           rects.push({
             name: row.name,
+            displayName: row.displayName || row.name,
             isOfficer: row.isOfficer,
             enabled: canToggle,
             left: hitLeft,
@@ -2919,7 +2952,7 @@
 
       if (isFill && lastGuildHeader !== null) {
         const lower = trimmed.toLowerCase();
-        if (memberNameMap.has(lower)) {
+        if (knownRowNameSet.has(lower)) {
           ensureBox();
           recordMainMemberRow(trimmed, box, now);
         } else if (lastScrollBox !== null && kickButtonLabels.has(trimmed)) {
@@ -2940,16 +2973,18 @@
           ensureBox();
           canvasHooks.wakePanelHooks(now);
           activeGuildLang = suffix.lang;
-          const actualLeader = suffix.prefix.length > 0
-            ? suffix.prefix.toLowerCase() === leaderNameLower
+          const prefixLower = suffix.prefix.length > 0 ? suffix.prefix.toLowerCase() : '';
+          const actualLeader = prefixLower
+            ? leaderNameSet.has(prefixLower)
             : isRowActualLeader(recentRowNames, box.cy, fontSize * box.scaleY, now);
-          const isOfficer = suffix.prefix.length > 0
-            ? (officerNameSet.has(suffix.prefix.toLowerCase()) && suffix.prefix.toLowerCase() !== leaderNameLower)
+          const isOfficer = prefixLower
+            ? (officerNameSet.has(prefixLower) && !leaderNameSet.has(prefixLower))
             : isRowOfficer(recentRowNames, box.cy, fontSize * box.scaleY, now);
           if (actualLeader && lastGuildHeader && now - lastGuildHeader.time <= 80) {
             lastLeaderColOffset = box.cx - lastGuildHeader.cx;
           }
-          if (guildState.isLeader && suffix.prefix.length === 0 && !actualLeader) {
+          if (guildState.isLeader && suffix.prefix.length === 0 && !actualLeader &&
+              isRowManageable(recentRowNames, box.cy, fontSize * box.scaleY, now)) {
             return { skip: true };
           }
           if (isOfficer) {
@@ -3097,7 +3132,7 @@
         matchSquadInvitedBy(trimmed) !== null;
       const isSquadJoinBtn = isFill && !isSquadTitle && !isSquadInvitedBy && squadJoinBtnToLang.has(trimmed);
       const lower = (guildState.inGuild || isFill) ? trimmed.toLowerCase() : '';
-      const isRowName = guildState.inGuild && memberNameMap.has(lower);
+      const isRowName = guildState.inGuild && knownRowNameSet.has(lower);
       const isSquadPopupText = (isSquadTitle || isSquadInvitedBy || isSquadJoinBtn) &&
         ctx.canvas.width <= 640 && ctx.canvas.height <= 120;
       const isPreloadShortLabel = isFill && !guildStateLoaded && !canvasHooks.isWorldActive() &&
@@ -3123,12 +3158,14 @@
         if (suffix) {
           if (suffix.prefix.length > 0) {
             const pLower = suffix.prefix.toLowerCase();
-            if (officerNameSet.has(pLower) && pLower !== leaderNameLower) {
+            if (officerNameSet.has(pLower) && !leaderNameSet.has(pLower)) {
               return {
                 text: trimmed.slice(0, trimmed.length - suffix.leaderLabel.length) + suffix.officerLabel,
               };
             }
-          } else if (guildState.isLeader && !isRowActualLeader(rowList, box.cy, fontSize * box.scaleY, now)) {
+          } else if (guildState.isLeader &&
+                     !isRowActualLeader(rowList, box.cy, fontSize * box.scaleY, now) &&
+                     isRowManageable(rowList, box.cy, fontSize * box.scaleY, now)) {
             return { skip: true };
           } else if (isRowOfficer(rowList, box.cy, fontSize * box.scaleY, now)) {
             return { text: suffix.officerLabel };
@@ -3211,7 +3248,7 @@
       }
       if (matched.length === 0) return null;
       if (matched.length === 1 && matched[0].kind === 'text' &&
-          (!guildState.inGuild || !lastGuildHeader || !memberNameMap.has(matched[0].lower))) {
+          (!guildState.inGuild || !lastGuildHeader || !knownRowNameSet.has(matched[0].lower))) {
         return null;
       }
 
@@ -3233,7 +3270,7 @@
         const entry = matched[0];
         const box = mapBox(entry);
         if (entry.kind === 'text') {
-          if (guildState.inGuild && memberNameMap.has(entry.lower)) {
+          if (guildState.inGuild && knownRowNameSet.has(entry.lower)) {
             recordMainMemberRow(entry.text, box, now);
           }
           return null;
@@ -3272,17 +3309,18 @@
         if (entry.kind === 'leader-badge' && guildState.inGuild) {
           canvasHooks.wakePanelHooks(now);
           activeGuildLang = entry.suffix.lang;
-          const actualLeader = entry.suffix.prefix.length > 0
-            ? entry.suffix.prefix.toLowerCase() === leaderNameLower
+          const prefixLower = entry.suffix.prefix.length > 0 ? entry.suffix.prefix.toLowerCase() : '';
+          const actualLeader = prefixLower
+            ? leaderNameSet.has(prefixLower)
             : isRowActualLeader(recentRowNames, box.cy, box.height, now);
-          const isOfficer = entry.suffix.prefix.length > 0
-            ? (officerNameSet.has(entry.suffix.prefix.toLowerCase()) &&
-               entry.suffix.prefix.toLowerCase() !== leaderNameLower)
+          const isOfficer = prefixLower
+            ? (officerNameSet.has(prefixLower) && !leaderNameSet.has(prefixLower))
             : isRowOfficer(recentRowNames, box.cy, box.height, now);
           if (actualLeader && lastGuildHeader && now - lastGuildHeader.time <= 80) {
             lastLeaderColOffset = box.cx - lastGuildHeader.cx;
           }
-          if (guildState.isLeader && entry.suffix.prefix.length === 0 && !actualLeader) {
+          if (guildState.isLeader && entry.suffix.prefix.length === 0 && !actualLeader &&
+              isRowManageable(recentRowNames, box.cy, box.height, now)) {
             return { handled: true, res: undefined };
           }
           if (isOfficer) {
@@ -3299,7 +3337,7 @@
         const res = drawOrig();
         for (let i = 0; i < matched.length; ++i) {
           if (matched[i].kind === 'text') {
-            if (guildState.inGuild && memberNameMap.has(matched[i].lower)) {
+            if (guildState.inGuild && knownRowNameSet.has(matched[i].lower)) {
               recordMainMemberRow(matched[i].text, mapBox(matched[i]), now);
             }
           } else if (matched[i].kind === 'leave-button') {
@@ -3362,7 +3400,9 @@
         lastPressAt = now;
         if (hitPrev && prevBtnRect?.enabled) void requestGuildPage(guildState.page - 1);
         else if (hitNext && nextBtnRect?.enabled) void requestGuildPage(guildState.page + 1);
-        else if (hitOfficer && hitOfficer.enabled) void requestSetOfficer(hitOfficer.name, !hitOfficer.isOfficer);
+        else if (hitOfficer && hitOfficer.enabled) {
+          void requestSetOfficer(hitOfficer.name, !hitOfficer.isOfficer, hitOfficer.displayName);
+        }
       }
       if (typeof event.preventDefault === 'function') event.preventDefault();
       if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation();

@@ -421,10 +421,30 @@ struct GuildMember {
   std::string account, name;
   std::int64_t experience{};
   bool officer{};
+  std::string guild_id;
+  std::string guild_name;
+  std::string guild_tag;
+  bool sub_guild{};
+  bool guild_leader{};
 };
 struct Guild {
   std::string id, name, tag, motd, leader;
   std::vector<GuildMember> members;
+  std::string parent_guild_id;
+  std::string parent_guild_name;
+  std::string parent_guild_tag;
+  std::vector<std::string> sub_guild_names;
+  std::vector<std::string> sub_guild_tags;
+  std::vector<GuildMember> alliance_members;
+  [[nodiscard]] const std::vector<GuildMember>& roster_members() const {
+    return alliance_members.empty() ? members : alliance_members;
+  }
+  [[nodiscard]] const std::string& root_guild_id() const {
+    return parent_guild_id.empty() ? id : parent_guild_id;
+  }
+  [[nodiscard]] std::string display_tag() const {
+    return !parent_guild_tag.empty() ? (parent_guild_tag + "/" + tag) : tag;
+  }
 };
 struct PublishProfile {
   std::uint64_t version{};
@@ -432,8 +452,8 @@ struct PublishProfile {
   std::shared_ptr<const Guild> guild;
   std::string invite_tag, invite_name;
   std::string standalone_guild_tag;
-  [[nodiscard]] const std::string& guild_tag() const {
-    return guild ? guild->tag : standalone_guild_tag;
+  [[nodiscard]] std::string guild_tag() const {
+    return guild ? guild->display_tag() : standalone_guild_tag;
   }
 };
 using PublishProfiles = std::map<std::string, PublishProfile>;
@@ -464,6 +484,11 @@ enum class SocialError : std::uint8_t {
   invalid_guild_motd,
   block_list_full,
   blocked_player_not_found,
+  guild_already_affiliated,
+  guild_has_affiliates,
+  guild_not_affiliated,
+  sub_guild_required,
+  sub_guild_not_found,
 };
 struct SocialResult {
   bool committed{};
@@ -475,6 +500,8 @@ struct GuildMergeResult {
   std::string target_guild_name, target_guild_tag;
   std::string source_guild_name, source_guild_tag;
   std::vector<std::string> migrated_accounts;
+  std::vector<std::string> alliance_accounts;
+  std::vector<std::string> available_sub_guilds;
 };
 
 struct OperationCache;
@@ -790,6 +817,7 @@ class Guests {
   SocialResult set_guild_motd(const std::string& actor, const std::string& text);
   GuildMergeResult merge_guilds(const std::string& target_leader,
                                 const std::string& source_leader);
+  GuildMergeResult unmerge_guild(const std::string& actor, std::string_view sub_guild_query = {});
   [[nodiscard]] std::vector<std::string> blocked_accounts(const std::string& actor) const;
   SocialResult set_blocked(const std::string& actor, const std::string& target, bool blocked);
   std::size_t clear_blocks(const std::string& actor);

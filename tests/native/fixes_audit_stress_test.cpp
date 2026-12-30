@@ -248,44 +248,153 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
   require(guests.guild(leader_b->identity)->tag == "BT",
           "Cancelled guild merge must not be acceptable");
 
-  // Accept flow: all members of BetaGuild migrate into AlphaGuild, BetaGuild disbands.
+  // Accept flow: BetaGuild becomes an affiliated sub-guild of AlphaGuild WITHOUT disbanding!
   leader_a->send_local_chat("/guild-merge LeaderB");
   leader_a->poll();
   leader_b->send_local_chat("/guild-merge-accept");
   leader_b->poll();
   const auto merged_a = guests.guild(leader_a->identity);
-  require(merged_a && merged_a->tag == "AL" && merged_a->members.size() == 5,
-          "Accepted /guild-merge must migrate all members into initiator guild");
-  require(guests.guild(leader_b->identity)->id == merged_a->id &&
-              guests.guild(officer_b->identity)->id == merged_a->id &&
-              guests.guild(member_b->identity)->id == merged_a->id,
-          "Every former member of BetaGuild must now belong to AlphaGuild");
+  const auto merged_b = guests.guild(leader_b->identity);
+  require(merged_a && merged_b && merged_a->id != merged_b->id,
+          "Accepted /guild-merge must keep BetaGuild intact as an affiliated sub-guild");
+  require(merged_a->members.size() == 2 && merged_b->members.size() == 3 &&
+              merged_a->roster_members().size() == 5 && merged_b->roster_members().size() == 5,
+          "Own members stay isolated (2 vs 3) while combined alliance roster has all 5 members");
+  require(merged_b->parent_guild_id == merged_a->id &&
+              merged_b->parent_guild_name == "AlphaGuild" &&
+              merged_b->parent_guild_tag == "AL" &&
+              merged_a->sub_guild_names.size() == 1 &&
+              merged_a->sub_guild_names[0] == "BetaGuild",
+          "Parent/sub-guild metadata must reflect AlphaGuild -> BetaGuild affiliation");
+  // Flower tags: Main guild keeps [MainTag] (AL); sub-guild displays [MainTag/SubTag] (AL/BT)!
+  require(guests.guild_tag(leader_b->identity) == "AL/BT" &&
+              guests.guild_tag(member_b->identity) == "AL/BT" &&
+              merged_b->display_tag() == "AL/BT",
+          "Sub-guild members must display [MainTag/SubTag] (AL/BT)");
+  require(guests.guild_tag(leader_a->identity) == "AL" &&
+              guests.guild_tag(officer_a->identity) == "AL" &&
+              merged_a->display_tag() == "AL",
+          "Main-guild members must keep [MainTag] (AL)");
+  // Guild UI state: alliance total 5, own members isolated, sub-guild names formatted with (BetaGuild).
+  const auto ui_a = sessions.guild_ui_state(leader_a->identity);
+  const auto ui_b = sessions.guild_ui_state(leader_b->identity);
+  require(ui_a.total_members == 5 && ui_a.own_members == 2 && ui_a.member_names.size() == 2 &&
+              ui_b.total_members == 5 && ui_b.own_members == 3 && ui_b.member_names.size() == 3,
+          "guild_ui_state must report shared alliance total and own manageable members separately");
+  require(ui_b.leader_name == "LeaderB (BetaGuild)" &&
+              std::ranges::find(ui_a.leader_names, "LeaderB (BetaGuild)") != ui_a.leader_names.end() &&
+              std::ranges::find(ui_a.officer_names, "OfficerB (BetaGuild)") != ui_a.officer_names.end(),
+          "Sub-guild members must show with (SubGuildName) suffix in shared guild roster");
+  // Management isolation: Main leader cannot kick or demote sub-guild members, and vice versa.
+  require(!guests.kick_guild(leader_a->identity, member_b->identity).committed &&
+              !guests.set_guild_officer(leader_a->identity, member_b->identity, true).committed &&
+              !guests.kick_guild(leader_b->identity, officer_a->identity).committed &&
+              guests.set_guild_officer(leader_b->identity, member_b->identity, true).committed,
+          "Leaders must manage only their own guild's members and officers");
+  require(guests.set_guild_officer(leader_b->identity, member_b->identity, false).committed,
+          "demote member B back");
 
-  // 3. Extreme capacity edge case: 199 + 2 = 201 (>200) must reject atomically!
+  // Shared Guild Chat: BetaGuild member posts in Guild channel -> AlphaGuild leader receives it!
+  leader_a->send_cmd(client_command::ready, {1});
+  member_b->send_cmd(client_command::ready, {1});
+  garden.step(0.05);
+  leader_a->poll();
+  member_b->poll();
+  member_b->send_cmd(client_command::chat,
+                     wire::Writer{}.cstring("alliance-hello").varuint(2).cstring("").bytes);
+  const auto tick_a = leader_a->session.tick();
+  bool got_alliance_chat = false;
+  for (const auto& frame : tick_a.frames) {
+    const auto decoded = leader_a->codec.decode_server(frame);
+    if (decoded.empty()) continue;
+    const std::string raw_direct(reinterpret_cast<const char*>(decoded.data()), decoded.size());
+    if (raw_direct.find("alliance-hello") != std::string::npos) {
+      got_alliance_chat = true;
+      break;
+    }
+    if (decoded[0] == transport::server_reliable) {
+      wire::Reader r(decoded);
+      (void)r.u8();
+      (void)r.varuint();
+      const auto encoded = r.take(r.remaining());
+      app::Bytes body(encoded.begin(), encoded.end());
+      wire::transform_reliable_body(body);
+      const std::string raw(reinterpret_cast<const char*>(body.data()), body.size());
+      if (raw.find("alliance-hello") != std::string::npos) {
+        got_alliance_chat = true;
+        break;
+      }
+    }
+  }
+  require(got_alliance_chat, "Main guild and sub-guild must share the same Guild chat channel");
+
+  // Anti-nesting: BetaGuild (already sub-guild) cannot accept another sub-guild or re-merge!
   auto leader_c = mk("LeaderC");
   auto member_c = mk("MemberC");
   require(guests.create_guild(leader_c->identity, "CapGuild", "CP").committed &&
               guests.invite_guild(leader_c->identity, member_c->identity).committed &&
               guests.accept_guild(member_c->identity).committed,
           "create CapGuild");
+  require(!guests.merge_guilds(leader_b->identity, leader_c->identity).committed &&
+              guests.merge_guilds(leader_b->identity, leader_c->identity).error ==
+                  store::SocialError::guild_already_affiliated,
+          "Sub-guild cannot accept its own nested sub-guild");
+  require(!guests.merge_guilds(leader_c->identity, leader_a->identity).committed &&
+              guests.merge_guilds(leader_c->identity, leader_a->identity).error ==
+                  store::SocialError::guild_has_affiliates,
+          "Main guild with existing sub-guilds cannot become a nested sub-guild");
+
+  // 3. Extreme shared alliance capacity edge case: 199 + 2 = 201 (>200) must reject atomically!
+  // Currently alliance has 2 (Alpha) + 3 (Beta) = 5 members -> add 194 to Alpha => alliance = 199!
   for (int i = 0; i < 194; ++i) {
     const auto tok = guests.identify("").token;
     require(guests.set_name(tok, "FillMem" + std::to_string(i)).committed, "fill name");
     require(guests.invite_guild(leader_a->identity, tok).committed &&
                 guests.accept_guild(tok).committed,
-            "fill guild A to 199");
+            "fill alliance to 199");
   }
-  require(guests.guild(leader_a->identity)->members.size() == 199, "A has 199 members");
+  require(guests.guild(leader_a->identity)->roster_members().size() == 199,
+          "Alliance has 199 total members");
   const auto overflow = guests.merge_guilds(leader_a->identity, leader_c->identity);
   require(!overflow.committed && overflow.error == store::SocialError::guild_full &&
-              guests.guild(leader_a->identity)->members.size() == 199 &&
+              guests.guild(leader_a->identity)->roster_members().size() == 199 &&
               guests.guild(leader_c->identity)->members.size() == 2,
-          "Merging 199 + 2 (>200) must reject atomically without mutating either guild");
+          "Affiliating 199 + 2 (>200) must reject atomically without mutating either guild");
   // Remove 1 member from CapGuild -> 199 + 1 = 200 succeeds!
   require(guests.leave_guild(member_c->identity).committed, "CapGuild down to 1");
   const auto exact_cap = guests.merge_guilds(leader_a->identity, leader_c->identity);
-  require(exact_cap.committed && guests.guild(leader_a->identity)->members.size() == 200,
-          "Merging 199 + 1 (=200) must commit cleanly");
+  require(exact_cap.committed && guests.guild(leader_a->identity)->roster_members().size() == 200,
+          "Affiliating 199 + 1 (=200) must commit cleanly");
+  require(guests.guild_tag(leader_a->identity) == "AL" &&
+              guests.guild_tag(leader_b->identity) == "AL/BT" &&
+              guests.guild_tag(leader_c->identity) == "AL/CP",
+          "Multi-sub-guild flower tags must show AL for main guild and AL/BT, AL/CP for sub-guilds");
+  // At 200 alliance total, inviting a new player into BetaGuild must ALSO be rejected as guild_full!
+  const auto extra_tok = guests.identify("").token;
+  require(guests.set_name(extra_tok, "ExtraGuy").committed, "extra name");
+  require(guests.invite_guild(leader_b->identity, extra_tok).error == store::SocialError::guild_full,
+          "Sub-guild invite must respect shared 200 alliance member cap");
+
+  // 4. Peacefully detach via /guild-unmerge (both sub-guild leader & main guild leader)!
+  // Main leader has 2 sub-guilds (BetaGuild, CapGuild) -> omitting arg requires specifying which.
+  require(guests.unmerge_guild(leader_a->identity).error == store::SocialError::sub_guild_required,
+          "Main leader with multiple sub-guilds must specify which sub-guild to unmerge");
+  // Sub-guild leader C detaches itself via /guild-unmerge -> CapGuild restored standalone!
+  leader_c->send_local_chat("/guild-unmerge");
+  leader_c->poll();
+  require(guests.guild(leader_c->identity)->parent_guild_id.empty() &&
+              guests.guild_tag(leader_c->identity) == "CP" &&
+              guests.guild(leader_a->identity)->roster_members().size() == 199,
+          "Sub-guild leader /guild-unmerge must cleanly restore independent guild and tag");
+  // Main leader detaches the remaining single sub-guild (BetaGuild) with no argument!
+  leader_a->send_local_chat("/guild-unmerge");
+  leader_a->poll();
+  require(guests.guild(leader_b->identity)->parent_guild_id.empty() &&
+              guests.guild_tag(leader_b->identity) == "BT" &&
+              guests.guild_tag(leader_a->identity) == "AL" &&
+              guests.guild(leader_b->identity)->members.size() == 3 &&
+              guests.guild(leader_a->identity)->roster_members().size() == 196,
+          "Main leader /guild-unmerge must cleanly detach BetaGuild and restore both tags");
 }
 
 void test_crystal_debt_repair_and_migration(const std::filesystem::path& dir) {
@@ -320,7 +429,7 @@ void test_crystal_debt_repair_and_migration(const std::filesystem::path& dir) {
   // Simulate pre-v51 stuck DB and reopen -> Schema v51 migration must repair it!
   exec_sql(db, "UPDATE npc_accounts SET crystal_debt=999999999999, crystal_updated_at=1000.0 "
                "WHERE account='" + stuck_tok + "';"
-               "DELETE FROM schema_migrations WHERE version=51; PRAGMA user_version=50;");
+               "DELETE FROM schema_migrations WHERE version>=51; PRAGMA user_version=50;");
   {
     store::Guests migrated(db);
     const auto st = migrated.npc_status(stuck_tok, 1000.0 + 3600.0);
