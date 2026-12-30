@@ -254,6 +254,8 @@ function renderUsers() {
   const sortMode = $('users-sort')?.value || 'default';
   const filtered = state.users.filter((user) => {
     if (onlineOnly && !user.online) return false;
+    if (roleFilter === 'playing' && (!user.online || !user.playing)) return false;
+    if (roleFilter === 'lobby' && (!user.online || user.playing)) return false;
     if (roleFilter === 'spam' && !isSpammer(user)) return false;
     if (roleFilter === 'unplayed' && !isUnplayedUser(user)) return false;
     if (roleFilter === 'banned' && !activeBan(user)) return false;
@@ -276,8 +278,8 @@ function renderUsers() {
       const cmp = String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
       if (cmp !== 0) return cmp;
     }
-    const ao = a.online ? 1 : 0;
-    const bo = b.online ? 1 : 0;
+    const ao = a.online ? (a.playing ? 2 : 1) : 0;
+    const bo = b.online ? (b.playing ? 2 : 1) : 0;
     if (ao !== bo) return bo - ao;
     return String(a.name || '').localeCompare(String(b.name || '')) || a.id.localeCompare(b.id);
   });
@@ -288,6 +290,9 @@ function renderUsers() {
   const start = state.usersPage * state.usersPageSize;
 
   const onlineTotal = state.users.filter((user) => user.online).length;
+  const playingTotal = state.users.filter((user) => user.online && user.playing).length;
+  const lobbyTotal = onlineTotal - playingTotal;
+  const bannedOnlineTotal = state.users.filter((user) => user.online && activeBan(user)).length;
   const bannedTotal = state.users.filter((user) => activeBan(user)).length;
   const helTotal = state.users.filter((user) => activeHel(user)).length;
   const adminTotal = state.users.filter((user) => user.isAdmin).length;
@@ -295,8 +300,24 @@ function renderUsers() {
   const unplayedTotal = state.users.filter((user) => isUnplayedUser(user) && !user.isAdmin).length;
   $('total-count').textContent = state.users.length;
   $('online-count').textContent = onlineTotal;
+  const breakdown = $('online-breakdown');
+  if (breakdown) {
+    breakdown.hidden = onlineTotal === 0;
+    breakdown.textContent = lobbyTotal > 0 ? `进图 ${playingTotal} · 标题页 ${lobbyTotal}` : `全部在地图中`;
+  }
+  const kickBannedBtn = $('kick-banned-online');
+  if (kickBannedBtn) {
+    kickBannedBtn.hidden = bannedOnlineTotal === 0;
+    kickBannedBtn.textContent = `踢出已封禁连接 (${bannedOnlineTotal})`;
+  }
   if ($('banned-count')) $('banned-count').textContent = bannedTotal;
   if ($('admin-count')) $('admin-count').textContent = adminTotal;
+  if ($('users-filter-playing')) {
+    $('users-filter-playing').textContent = playingTotal > 0 ? `仅游戏中（已进图 ${playingTotal}）` : '仅游戏中（已进图）';
+  }
+  if ($('users-filter-lobby')) {
+    $('users-filter-lobby').textContent = lobbyTotal > 0 ? `仅标题页挂机（未进图 ${lobbyTotal}）` : '仅标题页挂机（未进图）';
+  }
   if ($('users-filter-spam')) {
     $('users-filter-spam').textContent = spamTotal > 0 ? `仅高频刷屏 / 异常发言 (${spamTotal})` : '仅高频刷屏 / 异常发言';
   }
@@ -311,7 +332,8 @@ function renderUsers() {
   }
   const badge = $('tab-online-badge');
   if (badge) {
-    badge.textContent = String(onlineTotal);
+    badge.textContent = String(playingTotal > 0 ? playingTotal : onlineTotal);
+    badge.title = lobbyTotal > 0 ? `地图中 ${playingTotal} 人 · 标题页 ${lobbyTotal} 连接` : `在线 ${onlineTotal} 人`;
     badge.hidden = onlineTotal === 0;
   }
   syncQuickFilterCards();
@@ -391,10 +413,12 @@ function renderUsers() {
     id.textContent = user.id.slice(0, 12);
     id.title = user.id;
     name.append(title, id);
-    const status = cell(row, '', user.online ? '' : 'offline');
+    const statusClass = !user.online ? 'offline' : user.playing ? '' : 'lobby-status';
+    const status = cell(row, '', statusClass);
     const dot = document.createElement('i');
     dot.className = 'dot';
-    status.append(dot, user.online ? '在线' : '离线');
+    status.append(dot, !user.online ? '离线' : user.playing ? '游戏中' : '标题页');
+    if (user.online && !user.playing) status.title = 'WebSocket 已连接，但未进入地图（停在标题界面或封禁页）';
     const map = cell(row, user.map ? mapName(user.map) : '—');
     if (!user.online && user.map) map.title = '最后所在地图：' + user.map;
     cell(row, user.guild ? `[${user.guild.tag}] ${user.guild.name}` : '—');
@@ -739,6 +763,26 @@ function applyBatchBanPreset(preset) {
 }
 
 $('open-batch-ban')?.addEventListener('click', () => openBatchBanDialog());
+$('kick-banned-online')?.addEventListener('click', async () => {
+  const btn = $('kick-banned-online');
+  if (!window.confirm('确定立即断开所有已被封禁但仍连着标题页的在线连接吗？（不影响正常玩家）')) return;
+  btn.disabled = true;
+  try {
+    const result = await api('server/kick-banned', { method: 'POST', body: '{}' });
+    const text = result.kicked > 0
+      ? `已踢出 ${result.kicked} 个已封禁的在线连接。`
+      : '当前没有需要踢出的已封禁在线连接。';
+    message('users-batch-status', text);
+    toast(text);
+    if (state.view === 'audit') loadAudit();
+    await refreshUsers();
+  } catch (error) {
+    message('users-batch-status', error.message, true);
+    toast(error.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
 $('batch-ban-close')?.addEventListener('click', () => batchBanDialog?.close());
 $('bb-cancel')?.addEventListener('click', () => batchBanDialog?.close());
 batchBanDialog?.addEventListener('click', (event) => {

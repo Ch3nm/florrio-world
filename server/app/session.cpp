@@ -176,6 +176,11 @@ std::optional<std::string> Sessions::online_map(const std::string& identity) con
   return state->world ? state->world->map().map_id() : std::string{};
 }
 
+bool Sessions::online_playing(const std::string& identity) const {
+  const auto state = online(identity);
+  return state && state->playing;
+}
+
 std::vector<std::string> Sessions::online_identities() const {
   std::vector<std::string> result;
   for (const auto& [identity, weak] : by_identity_) {
@@ -300,6 +305,15 @@ Result Session::identify(const Bytes& frame) {
   }
   if (!client_ip_.empty()) {
     state_->client_ip = client_ip_;
+  }
+  if (state_->ban_until && *state_->ban_until > sessions_.unix_seconds() &&
+      sessions_.chat_spam_summary(state_->identity).chat_spam_hits > 0) {
+    const auto reject_token = state_->connection_token;
+    if (state_->connections.empty()) {
+      sessions_.sessions_.erase(reject_token);
+    }
+    state_.reset();
+    return {{}, true, "Banned spammer account"};
   }
   const bool was_disconnected = resuming && state_->connections.empty();
   const auto now = std::chrono::steady_clock::now();

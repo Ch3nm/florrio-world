@@ -3058,6 +3058,36 @@ void local_chat_anti_spam(const std::filesystem::path& path) {
   drain({victim.get(), proxy_a.get(), proxy_b.get()});
   require(victim->consumer.count("proxy-ok") == 12,
           "Verified real players sharing a proxy IP must not be falsely throttled");
+
+  // 5. Banned spam bots that keep sending chat requests are disconnected after 3 strikes
+  //    and rejected immediately on reconnect, while passive banned clients stay connected.
+  auto banned_bot = named(sessions, guests, "BannedSpamBot");
+  enter(world, {banned_bot.get()});
+  require(sessions.online_playing(banned_bot->identity), "Entered player must report playing=true");
+  {
+    sqlite3* db{};
+    require(sqlite3_open(path.string().c_str(), &db) == SQLITE_OK, "Cannot open ban test db");
+    const std::string sql =
+        "INSERT INTO account_bans(account,ban_until,version) VALUES('" + banned_bot->identity +
+        "',9223372036854775807,1) ON CONFLICT(account) DO UPDATE SET ban_until=excluded.ban_until";
+    const auto rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    require(rc == SQLITE_OK, "Cannot ban spam bot fixture");
+  }
+  sessions.refresh_admin_ban(banned_bot->identity);
+  banned_bot->poll();
+  require(!sessions.online_playing(banned_bot->identity), "Banned player must be removed from map");
+  const auto strike1 = banned_bot->send(banned_bot->chat_frame(++banned_bot->sequence, "still-spam-1"));
+  const auto strike2 = banned_bot->send(banned_bot->chat_frame(++banned_bot->sequence, "still-spam-2"));
+  const auto strike3 = banned_bot->send(banned_bot->chat_frame(++banned_bot->sequence, "still-spam-3"));
+  require(!strike1.close && !strike2.close && strike3.close,
+          "Banned account continuing to spam chat must be disconnected after 3 strikes");
+  Client reconnect_bot(sessions);
+  const auto reconnect_res = reconnect_bot.send(wire::Writer{}
+      .u8(transport::guest_hello).cstring(wire::identity_build).cstring(banned_bot->identity)
+      .cstring(wire::identity_build).bytes);
+  require(reconnect_res.close,
+          "Banned account with recorded spam strikes must be rejected immediately on reconnect");
 }
 }  // namespace
 int main() {

@@ -230,6 +230,30 @@ Result Session::receive_reliable(const Bytes& frame) {
       ++state_->gap_requests;
       continue;
     }
+    if (update_ban()) {
+      const bool active_banned_cmd =
+          request.command == client_command::chat ||
+          request.command == client_command::ready ||
+          request.command == client_command::squad_invite ||
+          request.command == client_command::squad_accept ||
+          request.command == client_command::guild_create ||
+          request.command == client_command::guild_invite ||
+          request.command == client_command::select_map ||
+          request.command == client_command::craft ||
+          request.command == client_command::buy_shop_petal ||
+          request.command == client_command::trade ||
+          request.command == client_command::plinko;
+      if (active_banned_cmd) {
+        sessions_.record_social_activity(*state_, true, std::chrono::steady_clock::now());
+        if (++state_->banned_request_strikes >= 3) {
+          disconnect();
+          return {{}, true, "Banned account continued sending requests"};
+        }
+      }
+      ++state_->accepted_requests;
+      state_->request_ack = request.sequence;
+      continue;
+    }
     handle_request(request, feedback);
     ++state_->accepted_requests;
     state_->request_ack = request.sequence;

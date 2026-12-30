@@ -527,10 +527,14 @@ test(
       assert.equal((await profile(id)).ban, null);
       const listedUsers = await (await request('users')).json();
       const listedPlayer = listedUsers.users.find((u) => u.id === id);
+      assert.equal(typeof listedPlayer.playing, 'boolean');
       assert.equal(typeof listedPlayer.hasGameplay, 'boolean');
       assert.equal(typeof listedPlayer.chatMessages, 'number');
       assert.equal(typeof listedPlayer.chatSpamHits, 'number');
       assert.equal(typeof listedPlayer.peakSocialRate, 'number');
+      const kickBannedRes = await request('server/kick-banned', { method: 'POST', body: {} });
+      assert.equal(kickBannedRes.status, 200);
+      assert.equal(typeof (await kickBannedRes.json()).kicked, 'number');
       const catalog = await (await request('catalog')).json();
       assert.equal(catalog.maxLevel, 320);
       assert.ok(catalog.petals.some((petal) => petal.type === 5 && petal.rarities.includes(0)));

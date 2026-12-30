@@ -94,6 +94,7 @@
             <button type="button" class="stat-card stat-online" data-quick-filter="online" aria-pressed="false">
               <span class="stat-label"><i class="dot"></i>在线</span>
               <strong id="online-count">0</strong>
+              <span id="online-breakdown" class="stat-sub" hidden></span>
             </button>
             <button type="button" class="stat-card stat-banned" data-quick-filter="banned" aria-pressed="false">
               <span class="stat-label">已封禁</span>
@@ -117,6 +118,8 @@
                 <label class="checkbox"><input id="online-only" type="checkbox" />仅在线</label>
                 <select id="users-role-filter" aria-label="用户筛选">
                   <option value="all">全部状态</option>
+                  <option id="users-filter-playing" value="playing">仅游戏中（已进图）</option>
+                  <option id="users-filter-lobby" value="lobby">仅标题页挂机（未进图）</option>
                   <option id="users-filter-spam" value="spam">仅高频刷屏 / 异常发言</option>
                   <option id="users-filter-unplayed" value="unplayed">仅 0 击杀新号</option>
                   <option value="banned">仅已封禁</option>
@@ -131,6 +134,7 @@
                   <option value="newest">最新注册</option>
                 </select>
                 <button id="open-batch-ban" class="chip-btn danger" type="button" title="按刷屏/前缀/名单批量封禁或解封">批量封禁</button>
+                <button id="kick-banned-online" class="chip-btn danger" type="button" hidden title="立即断开所有已被封禁但仍连着标题页的脚本僵尸连接">踢出已封禁连接</button>
               </div>
               <div id="users-batch-bar" class="users-batch-bar" hidden>
                 <div class="users-batch-left">
