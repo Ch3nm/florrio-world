@@ -60,6 +60,10 @@ std::shared_ptr<LogicalSession> Sessions::create(const std::string& account_toke
   state->rift = rift_mode();
   state->group = next_group_++;
   bind_identity(*state, identity);
+  if (const auto lang = last_client_language_.find(identity);
+      lang != last_client_language_.end()) {
+    state->language = lang->second;
+  }
   do {
     state->connection_token = core::random_token();
   } while (sessions_.contains(state->connection_token));

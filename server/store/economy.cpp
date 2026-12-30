@@ -284,7 +284,7 @@ bool Guests::settle_equipment_slots(const std::string& token) {
 }
 
 EconomyResult Guests::consume_equipped(const std::string& token, const std::string& key,
-                                       const EquipmentEntry& item) {
+                                       const EquipmentEntry& item, bool allow_slot_fallback) {
   if (memory_) {
     std::lock_guard lock(mutex_);
     return memory_->consume(token, key, item, *operations_);
@@ -293,7 +293,20 @@ EconomyResult Guests::consume_equipped(const std::string& token, const std::stri
     return rejected("invalid-operation");
   }
   const auto fingerprint = "consume/1" + equipment_fingerprint(item);
+  auto admission = background_write_access();
   std::lock_guard lock(mutex_);
+  // Simulation callbacks run on a connection with busy_timeout=0; wait briefly
+  // if a WAL checkpoint or external reader/writer holds SQLite transiently.
+  struct BusyTimeoutGuard {
+    sqlite3* db;
+    bool restore_zero;
+    explicit BusyTimeoutGuard(sqlite3* handle, bool zero) : db(handle), restore_zero(zero) {
+      if (db && restore_zero) sqlite3_busy_timeout(db, 250);
+    }
+    ~BusyTimeoutGuard() {
+      if (db && restore_zero) sqlite3_busy_timeout(db, 0);
+    }
+  } busy_guard(db_, nonblocking_writes_ || !checkpointer_);
   EconomyOperation write{Transaction(db_), *operations_, token, key, fingerprint};
   if (const auto replay = write.replay()) {
     return *replay;
@@ -301,7 +314,16 @@ EconomyResult Guests::consume_equipped(const std::string& token, const std::stri
   run(db_, "DELETE FROM equipment WHERE account=?1 AND slot=?2 AND type=?3 AND rarity=?4",
       token, item.slot, item.type, item.rarity);
   if (sqlite3_changes(db_) != 1) {
-    return rejected("stale-equipment");
+    if (!allow_slot_fallback) {
+      return rejected("stale-equipment");
+    }
+    // Same-tick loadout swaps or Soul Splitter sibling deaths may no longer
+    // match the exact DB slot row; clear any matching equipped slot if present,
+    // and still require an owned inventory copy below.
+    run(db_,
+        "DELETE FROM equipment WHERE rowid=(SELECT rowid FROM equipment "
+        "WHERE account=?1 AND type=?2 AND rarity=?3 ORDER BY slot LIMIT 1)",
+        token, item.type, item.rarity);
   }
   run(db_, "UPDATE inventory SET count=count-1 "
            "WHERE account=?1 AND type=?2 AND rarity=?3 AND count>0",

@@ -192,20 +192,34 @@ void Sessions::configure_rewards(world::WorldInstance& instance) {
     CallbackTimer timer{phases.database, "checkpoint"};
     return commit_checkpoint(account, progress);
   });
-  instance.set_sacrifice_handler([this](core::AccountId account, const std::string& key,
-                                        std::size_t slot, world::Rarity rarity) {
+  instance.set_sacrifice_handler([this, &instance](core::AccountId account, const std::string& key,
+                                                   std::size_t slot, world::Rarity rarity) {
     CallbackTimer timer{phases.database, "sacrifice"};
-    const auto identity = known_accounts_.find(account);
+    const auto owner = instance.owner_account(account);
+    const auto identity = known_accounts_.find(owner);
     if (identity == known_accounts_.end()) return false;
+    const auto petal_type = world::client_petal(world::Petal::sacrifice);
+    const auto petal_rarity = static_cast<int>(world::client_rarity(rarity));
     const auto outcome = rewards_.consume_equipped(
-        identity->second, key, {static_cast<std::uint32_t>(slot),
-                                world::client_petal(world::Petal::sacrifice),
-                                static_cast<int>(world::client_rarity(rarity))});
+        identity->second, key, {static_cast<std::uint32_t>(slot), petal_type, petal_rarity}, true);
     if (!outcome.committed || outcome.replayed) return false;
     const auto found = by_identity_.find(identity->second);
     if (found != by_identity_.end()) {
       if (auto state = found->second.lock()) {
-        state->equipment[slot] = {};
+        if (state->is_split()) {
+          for (std::size_t idx = 0; idx < state->split_parts.size(); ++idx) {
+            if (state->split_parts[idx].account != account) continue;
+            if (slot < state->split_parts[idx].equipment.size()) {
+              state->split_parts[idx].equipment[slot] = {};
+            }
+            if (idx == state->active_split_part && slot < state->equipment.size()) {
+              state->equipment[slot] = {};
+            }
+            break;
+          }
+        } else if (slot < state->equipment.size()) {
+          state->equipment[slot] = {};
+        }
       }
     }
     return true;

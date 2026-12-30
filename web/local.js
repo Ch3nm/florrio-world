@@ -3059,57 +3059,44 @@
       ['Таланты', 'ru_RU'],
       ['Thiên Phú', 'vi_VN'],
     ]);
-    // Unambiguous native UI strings rendered on title screen & HUD so client
-    // language is synced before the player opens Talents/Settings.
-    const uiLangHintByText = new Map([
-      ['Ready', 'en_US'],
-      ['Inventory', 'en_US'],
-      ['Guild', 'en_US'],
-      ['Settings', 'en_US'],
-      ['开始', 'zh_CN'],
-      ['背包', 'zh_CN'],
-      ['公会', 'zh_CN'],
-      ['设置', 'zh_CN'],
-      ['開始', 'zh_TW'],
-      ['庫存', 'zh_TW'],
-      ['公會', 'zh_TW'],
-      ['遊ぶ', 'ja_JP'],
-      ['持ち物', 'ja_JP'],
-      ['ギルド', 'ja_JP'],
-      ['Jogar', 'pt_BR'],
-      ['Inventário', 'pt_BR'],
-      ['Clã', 'pt_BR'],
-      ['Configurações', 'pt_BR'],
-      ['Играть', 'ru_RU'],
-      ['Инвентарь', 'ru_RU'],
-      ['Гильдия', 'ru_RU'],
-      ['Настройки', 'ru_RU'],
-      ['Sẵn sàng', 'vi_VN'],
-      ['Túi Đồ', 'vi_VN'],
-      ['Hội', 'vi_VN'],
-      ['Cài Đặt', 'vi_VN'],
-    ]);
-    const guessBrowserLang = () => {
-      const raw = String((typeof navigator !== 'undefined' ? navigator?.language : '') || '').toLowerCase();
-      if (raw.startsWith('zh-tw') || raw.startsWith('zh-hk') || raw.startsWith('zh-hant')) return 'zh_TW';
-      if (raw.startsWith('zh')) return 'zh_CN';
-      if (raw.startsWith('ja')) return 'ja_JP';
-      if (raw.startsWith('pt')) return 'pt_BR';
-      if (raw.startsWith('ru')) return 'ru_RU';
-      if (raw.startsWith('vi')) return 'vi_VN';
+    const normalizeClientLang = (raw) => {
+      const lower = String(raw || '').trim().toLowerCase().replace(/_/g, '-');
+      if (!lower) return '';
+      if (lower.startsWith('zh-tw') || lower.startsWith('zh-hk') || lower.startsWith('zh-mo') ||
+          lower.startsWith('zh-hant')) return 'zh_TW';
+      if (lower.startsWith('zh')) return 'zh_CN';
+      if (lower.startsWith('ja')) return 'ja_JP';
+      if (lower.startsWith('pt')) return 'pt_BR';
+      if (lower.startsWith('ru')) return 'ru_RU';
+      if (lower.startsWith('vi')) return 'vi_VN';
+      if (lower.startsWith('en')) return 'en_US';
       return 'en_US';
     };
+    // Native client.wasm (4632879 / 4633018) writes the exact in-game locale with
+    // region subtag (e.g. "en-US", "zh-CN") to document.documentElement.lang on boot
+    // and on every language change. Ignore the static <html lang="en"> shell tag
+    // before WASM initializes (no hyphen).
+    const readAuthoritativeClientLang = () => {
+      const raw = String(document?.documentElement?.lang || '').trim();
+      if (!raw || (!raw.includes('-') && !raw.includes('_'))) return '';
+      return normalizeClientLang(raw);
+    };
+    const guessBrowserLang = () => (
+      normalizeClientLang(typeof navigator !== 'undefined' ? navigator?.language : '') || 'en_US'
+    );
     const hideOtherByText = new Map(settingsI18n.map((entry) => [entry.hideOther, entry]));
     const equipDropsByText = new Map(settingsI18n.map((entry) => [entry.equipDrops, entry]));
     const i18nByLang = new Map(settingsI18n.map((entry) => [entry.lang, entry]));
-    let activeLang = guessBrowserLang();
+    let activeLang = readAuthoritativeClientLang() || guessBrowserLang();
+    let observedPanelLang = false;
     let lastReportedLang = '';
     let lastReportedLangToken = '';
-    const syncClientLanguage = (lang) => {
+    let lastWorldActiveForLang = 0;
+    const syncClientLanguage = (lang, force = false) => {
       if (!lang || typeof fetch !== 'function') return;
       const token = readToken();
       if (!token) return;
-      if (lang === lastReportedLang && token === lastReportedLangToken) return;
+      if (!force && lang === lastReportedLang && token === lastReportedLangToken) return;
       lastReportedLang = lang;
       lastReportedLangToken = token;
       void fetch('/world/accounts/preferences', {
@@ -3127,6 +3114,32 @@
         }
       });
     };
+    const syncAuthoritativeLanguage = (force = false) => {
+      const nativeLang = readAuthoritativeClientLang();
+      if (nativeLang) {
+        if (nativeLang !== activeLang) activeLang = nativeLang;
+        syncClientLanguage(nativeLang, force);
+        return nativeLang;
+      }
+      if (observedPanelLang && activeLang) {
+        syncClientLanguage(activeLang, force);
+        return activeLang;
+      }
+      return '';
+    };
+    if (typeof MutationObserver === 'function' && document?.documentElement) {
+      try {
+        const langObserver = new MutationObserver(() => {
+          syncAuthoritativeLanguage(false);
+        });
+        langObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['lang'],
+        });
+      } catch {
+        // Ignore in minimal test stubs.
+      }
+    }
 
     const readToken = () => {
       try {
@@ -3164,7 +3177,7 @@
     const syncPreferences = async (force = false) => {
       const token = readToken();
       if (!token) return;
-      syncClientLanguage(activeLang);
+      syncAuthoritativeLanguage();
       const now = performance.now();
       if (!force && prefsSyncedToken === token && now - prefsLastFetchAt < 5000) return;
       if (prefsSyncing) return;
@@ -3255,7 +3268,7 @@
     const syncTalentPresets = async (force = false) => {
       const token = readToken();
       if (!token) return;
-      syncClientLanguage(activeLang);
+      syncAuthoritativeLanguage();
       const now = performance.now();
       if (!force && presetsSyncedToken === token && now - presetsLastFetchAt < 2500) return;
       if (presetsSyncing) return;
@@ -3988,8 +4001,11 @@
     };
 
     const queueExtendedSettings = (ctx, equipBox, entry, fontSize, now) => {
-      activeLang = entry.lang;
-      syncClientLanguage(activeLang);
+      if (!readAuthoritativeClientLang()) {
+        activeLang = entry.lang;
+        observedPanelLang = true;
+      }
+      syncAuthoritativeLanguage();
       void syncPreferences();
       const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
       if (alpha <= 0.05) return;
@@ -4047,7 +4063,11 @@
       }
       const talentLang = talentTitleToLang.get(trimmed);
       if (talentLang) {
-        activeLang = talentLang;
+        if (!readAuthoritativeClientLang()) {
+          activeLang = talentLang;
+          observedPanelLang = true;
+        }
+        syncAuthoritativeLanguage();
         syncClientLanguage(activeLang);
         let redPanel = null;
         for (let i = recentPanels.length - 1; i >= 0; --i) {
@@ -4197,11 +4217,6 @@
           if (reentrant || !this.canvas) return res;
           const trimmed = String(text ?? '').trim();
           if (!trimmed) return res;
-          const langHint = uiLangHintByText.get(trimmed);
-          if (langHint) {
-            if (langHint !== activeLang) activeLang = langHint;
-            syncClientLanguage(langHint);
-          }
           const interesting = hideOtherByText.has(trimmed) || equipDropsByText.has(trimmed) ||
             talentTitleToLang.has(trimmed);
           if (!interesting) return res;
@@ -4301,6 +4316,10 @@
     // Fallback draw if Talents title was seen and its X close button wasn't caught by stroke().
     const origPre = runtime.preMainLoop;
     runtime.preMainLoop = function (...args) {
+      const worldActive = runtime.HEAPU8 && runtime.HEAPU8.length > 5440332 ? runtime.HEAPU8[5440332] : 0;
+      const worldEntered = worldActive && !lastWorldActiveForLang;
+      lastWorldActiveForLang = worldActive;
+      syncAuthoritativeLanguage(Boolean(worldEntered));
       const now = performance.now();
       const canvas = document.getElementById('canvas');
       const ctx = canvas?.getContext?.('2d');
@@ -5130,11 +5149,15 @@
         const listPtr = words[SQUAD_DATA_ADDR >>> 2];
         const squad = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
         if (!squad || squad + 208 > bytes.length) return null;
+        const nativeEntities = new Set();
+        let matched = null;
         for (let i = 0; i < 4; ++i) {
           if ((bytes[squad + 204 + i] & 1) === 0) continue;
           const handle = words[(squad + 12 + i * 4) >>> 2];
           const entity = resolveHandle(bytes, words, handle);
           if (!entity) continue;
+          nativeEntities.add(entity);
+          if (matched) continue;
           const playerComp = words[(entity + 68) >>> 2];
           if (!playerComp || playerComp + 20 > bytes.length) continue;
           const skin = bytes[playerComp + 16];
@@ -5142,23 +5165,23 @@
           const pos = readEntityPos(bytes, words, floats, doubles, entity);
           if (!pos) continue;
           if (Math.abs(pos.x - x) <= 1.5 && Math.abs(pos.y - y) <= 1.5) {
-            return {
-              entity,
-              skin,
-              name: readNativeString(bytes, words, squad + 76 + i * 12),
-            };
+            matched = { entity, skin, fallbackName: '', nativeEntities };
           }
         }
-        return null;
+        return matched;
       }
       if (!words[GUILD_COUNT_ADDR >>> 2]) return null;
       const listPtr = words[GUILD_DATA_ADDR >>> 2];
       const guild = listPtr && listPtr + 4 <= bytes.length ? words[listPtr >>> 2] : 0;
       if (!guild || guild + 4800 > bytes.length) return null;
+      const nativeEntities = new Set();
+      let matched = null;
       for (let i = 0; i < 100; ++i) {
         if ((bytes[guild + 2444 + i] & 1) === 0) continue;
         const entity = words[(guild + 3568 + i * 12) >>> 2];
         if (!entity || entity + 88 > bytes.length) continue;
+        nativeEntities.add(entity);
+        if (matched) continue;
         const playerComp = words[(entity + 68) >>> 2];
         if (!playerComp || playerComp + 20 > bytes.length) continue;
         const skin = bytes[playerComp + 16];
@@ -5166,14 +5189,15 @@
         const pos = readEntityPos(bytes, words, floats, doubles, entity);
         if (!pos) continue;
         if (Math.abs(pos.x - x) <= 1.5 && Math.abs(pos.y - y) <= 1.5) {
-          return {
+          matched = {
             entity,
             skin,
-            name: readNativeString(bytes, words, guild + 32 + i * 12),
+            fallbackName: readNativeString(bytes, words, guild + 32 + i * 12),
+            nativeEntities,
           };
         }
       }
-      return null;
+      return matched;
     };
 
     const drawMinimapDot = (ctx, x, y, r, skin, color) => {
@@ -5206,7 +5230,7 @@
       }
       const isSquad = color === SQUAD_COLOR;
       const matched = findMatchingTeammate(bytes, words, floats, doubles, isSquad, x, y);
-      if (!matched || !matched.name) return;
+      if (!matched) return;
 
       // Exclude the viewer's own followed and split entities (drawn in yellow natively).
       const selfEntities = new Set();
@@ -5242,21 +5266,34 @@
         if (!ent) continue;
         entityNames.set(ent, readNativeString(bytes, words, comp + 12));
       }
+      const matchedName = entityNames.get(matched.entity) || matched.fallbackName;
+      if (!matchedName) return;
 
       const isTwoPart = matched.skin === 9 || matched.skin === 10;
       const minSkin = isTwoPart ? 9 : 11;
       const maxSkin = isTwoPart ? 10 : 13;
+      // Skip sibling skins already represented natively in SQUAD[0..3] / GUILD[0..99]
+      // so parts projected directly into spare squad slots are never double-drawn.
       const drawnSkins = new Set([matched.skin]);
+      for (const nativeEnt of matched.nativeEntities) {
+        if (nativeEnt === matched.entity || selfEntities.has(nativeEnt)) continue;
+        if (entityNames.get(nativeEnt) !== matchedName) continue;
+        const pc = words[(nativeEnt + 68) >>> 2];
+        if (pc && pc + 20 <= bytes.length) {
+          drawnSkins.add(bytes[pc + 16]);
+        }
+      }
       const bestBySkin = new Map();
 
       for (let i = 0; i < playerCount; ++i) {
         const playerComp = words[(playerData + i * 4) >>> 2];
         if (!playerComp || playerComp + 20 > bytes.length) continue;
         const ent = words[playerComp >>> 2];
-        if (!ent || ent === matched.entity || selfEntities.has(ent)) continue;
+        if (!ent || ent === matched.entity || selfEntities.has(ent) ||
+            matched.nativeEntities.has(ent)) continue;
         const skin = bytes[playerComp + 16];
         if (skin < minSkin || skin > maxSkin || drawnSkins.has(skin)) continue;
-        if (entityNames.get(ent) !== matched.name) continue;
+        if (entityNames.get(ent) !== matchedName) continue;
         const pos = readEntityPos(bytes, words, floats, doubles, ent);
         if (!pos) continue;
         const distSq = (pos.x - x) * (pos.x - x) + (pos.y - y) * (pos.y - y);

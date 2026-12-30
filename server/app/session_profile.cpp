@@ -471,6 +471,12 @@ std::string Sessions::normalize_client_language(std::string_view raw) {
 
 bool Sessions::set_session_language(const std::string& identity, std::string_view language) {
   const auto normalized = normalize_client_language(language);
+  if (!identity.empty()) {
+    if (last_client_language_.size() >= 50000 && !last_client_language_.contains(identity)) {
+      last_client_language_.clear();
+    }
+    last_client_language_[identity] = normalized;
+  }
   bool matched = false;
   for (const auto& [token, state] : sessions_) {
     (void)token;

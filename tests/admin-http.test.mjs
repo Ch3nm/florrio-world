@@ -579,6 +579,9 @@ test(
       assert.equal(catalog.petals.find((petal) => petal.type === 104).forgeableUnique, false);
       assert.equal(catalog.petals.find((petal) => petal.type === 118).forgeableUnique, false);
       assert.ok(catalog.mobs.some((mob) => mob.type === 7 && mob.rarities.includes(2)));
+      const moundCatalog = catalog.mobs.find((mob) => mob.type === 49);
+      assert.ok(moundCatalog && moundCatalog.rarities.includes(8) && moundCatalog.rarities.includes(9),
+        'Admin catalog must allow spawning Eternal and Unique termite_mound');
       assert.ok(
         !catalog.mobs.some((mob) => [13, 15, 17, 35, 57, 60, 62, 64, 66, 69, 84].includes(mob.type)),
         'Segments and identities without exported rarity data are not independently spawnable',
@@ -623,6 +626,14 @@ test(
         map: 'garden', revision: garden.revision, type: 7, rarity: 0,
         x: garden.spawn.x + 200, y: garden.spawn.y, count: 3,
       };
+      assert.equal(
+        (await request('spawn', { method: 'POST', body: { ...spawn, type: 49, rarity: 8, count: 1 } })).status,
+        200,
+      );
+      assert.equal(
+        (await request('spawn', { method: 'POST', body: { ...spawn, type: 49, rarity: 9, count: 1 } })).status,
+        200,
+      );
       for (const body of [
         {}, { ...spawn, type: 99999 }, { ...spawn, rarity: 99 },
         { ...spawn, count: 0 }, { ...spawn, count: 101 }, { ...spawn, count: 1.5 },
