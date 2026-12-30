@@ -467,36 +467,12 @@ class WorldInstance {
     return found == split_groups_.end() ? std::span<const core::AccountId>{}
                                         : std::span<const core::AccountId>{found->second.parts};
   }
-  [[nodiscard]] bool player_is_undead(core::AccountId account) const {
-    const auto* rec = players_.find_account(account);
-    if (!rec || !rec->body.valid()) return false;
-    const auto* prof = profile(rec->body);
-    return prof != nullptr && (prof->status.undead(elapsed_) || prof->health <= 0);
-  }
   [[nodiscard]] bool player_can_split(core::AccountId account) const {
     const auto owner = owner_account(account);
     const auto* rec = players_.find_account(owner);
     if (!rec || rec->phase != sim::PlayerPhase::alive || !rec->body.valid()) return false;
     const auto* prof = profile(rec->body);
-    if (!prof || prof->health <= 0 || prof->status.undead(elapsed_)) return false;
-    return !any_split_part_dead(owner);
-  }
-  [[nodiscard]] bool any_split_part_dead(core::AccountId account) const {
-    if (split_groups_.empty()) return false;
-    const auto parts = split_parts(owner_account(account));
-    if (parts.size() < 2) return false;
-    for (const auto part : parts) {
-      const auto* rec = players_.find_account(part);
-      if (!rec) continue;
-      if (rec->phase == sim::PlayerPhase::dead) return true;
-      if (rec->phase == sim::PlayerPhase::alive && rec->body.valid()) {
-        if (const auto* prof = profile(rec->body);
-            prof && (prof->health <= 0 || prof->status.undead(elapsed_))) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return prof != nullptr && prof->health > 0 && !prof->status.undead(elapsed_);
   }
   [[nodiscard]] std::uint8_t flower_skin(core::AccountId account) const {
     if (!account.valid()) return 0;

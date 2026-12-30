@@ -1414,13 +1414,7 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
   }
   const auto next_splitter = find_primary_splitter(after, active_slots);
   const auto key = state_->operation_key(request.sequence);
-  const bool split_has_dead =
-      state_->playing && state_->world && state_->world->any_split_part_dead(state_->account);
   if (!next_splitter) {
-    if (split_has_dead) {
-      feedback.reject("petal-locked");
-      return true;
-    }
     // Removing Soul Splitter from primary slots merges the flower back into one.
     const auto p0_slots = split_slots_for(*state_, 0);
     const auto p0_splitter = find_primary_splitter(state_->split_parts[0].equipment, p0_slots);
@@ -1459,10 +1453,6 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
   }
   const auto next_rarity = next_splitter->second;
   const bool rarity_changed = !current_splitter || current_splitter->second != next_rarity;
-  if (rarity_changed && split_has_dead) {
-    feedback.reject("petal-locked");
-    return true;
-  }
   auto candidate_parts = state_->split_parts;
   if (rarity_changed) {
     for (std::size_t p = 0; p < candidate_parts.size(); ++p) {

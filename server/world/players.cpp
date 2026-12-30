@@ -883,31 +883,29 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
   core::Vec2 anchor = spawn_point();
   double anchor_health_ratio = 1.0;
   bool anchor_alive = false;
+  auto consider_anchor = [&](core::AccountId candidate_account) {
+    const auto* candidate = players_.find_account(candidate_account);
+    const auto* candidate_body = candidate ? store_.find(candidate->body) : nullptr;
+    if (!candidate || !candidate_body) return false;
+    if (!anchor_alive) anchor = candidate_body->position;
+    if (candidate->phase != sim::PlayerPhase::alive) return false;
+    const auto* candidate_prof = profile(candidate->body);
+    if (!candidate_prof || candidate_prof->max_health <= 0 || candidate_prof->health <= 0 ||
+        candidate_prof->status.undead(elapsed_)) {
+      return false;
+    }
+    anchor = candidate_body->position;
+    anchor_health_ratio =
+        std::clamp(candidate_prof->health / candidate_prof->max_health, 0.01, 1.0);
+    anchor_alive = true;
+    return true;
+  };
   const auto active_for_anchor = std::min(active_index, group.parts.size() - 1);
-  if (const auto* active_player = players_.find_account(group.parts[active_for_anchor])) {
-    if (const auto* active_body = store_.find(active_player->body)) {
-      anchor = active_body->position;
-    }
-    if (active_player->phase == sim::PlayerPhase::alive) {
-      if (const auto* active_prof = profile(active_player->body);
-          active_prof && active_prof->max_health > 0 && active_prof->health > 0 &&
-          !active_prof->status.undead(elapsed_)) {
-        anchor_alive = true;
-        anchor_health_ratio = std::clamp(active_prof->health / active_prof->max_health, 0.01, 1.0);
-      }
-    }
-  } else if (const auto* base_body = store_.find(base->body)) {
-    anchor = base_body->position;
-    if (base->phase == sim::PlayerPhase::alive) {
-      if (const auto* base_prof = profile(base->body);
-          base_prof && base_prof->max_health > 0 && base_prof->health > 0 &&
-          !base_prof->status.undead(elapsed_)) {
-        anchor_alive = true;
-        anchor_health_ratio = std::clamp(base_prof->health / base_prof->max_health, 0.01, 1.0);
-      }
+  if (!consider_anchor(group.parts[active_for_anchor])) {
+    for (std::size_t idx = 0; idx < group.parts.size(); ++idx) {
+      if (idx != active_for_anchor && consider_anchor(group.parts[idx])) break;
     }
   }
-  const bool group_has_dead = any_split_part_dead(owner);
   const auto owner_name = names_.find(owner);
   const auto owner_level = player_level(owner);
   const auto owner_rift_slots = rift_slots_.find(owner);
@@ -929,8 +927,9 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
     }
     const auto* existing = players_.find_account(part_acc);
     if (!existing || existing->phase == sim::PlayerPhase::departed || !existing->body.valid()) {
-      // Never spawn brand-new living split clones while any clone is dead or the anchor is dead.
-      if (!anchor_alive || group_has_dead) {
+      // Never spawn brand-new living split clones unless a genuinely alive (non-undead)
+      // anchor flower exists.
+      if (!anchor_alive) {
         continue;
       }
       if (!catalog_->rift_mode()) {
@@ -1004,34 +1003,84 @@ void WorldInstance::clear_split_group(core::AccountId owner, bool preserve_activ
   }
   const auto group = std::move(found->second);
   split_groups_.erase(found);
-  if (preserve_active_position && group.active_index > 0 &&
-      group.active_index < group.parts.size()) {
-    const auto* active = players_.find_account(group.parts[group.active_index]);
-    const auto* active_body = active ? store_.find(active->body) : nullptr;
-    const auto* active_profile = active_body ? profile(active_body->id) : nullptr;
+  if (preserve_active_position && group.parts.size() > 1) {
     const auto* base = players_.find_account(owner);
-    if (active && active->phase == sim::PlayerPhase::alive && active_body && active_profile && base) {
-      const auto target_pos = active_body->position;
-      const double active_ratio =
-          active_profile->max_health > 0
-              ? std::clamp(active_profile->health / active_profile->max_health, 0.01, 1.0)
-              : 1.0;
-      if (base->phase == sim::PlayerPhase::alive) {
-        if (players_.relocate(base->life, target_pos)) {
-          refresh_entity_query(base->body);
-        }
-        if (auto* base_prof = profile(base->body);
-            base_prof && base_prof->max_health > 0 && base_prof->health > 0 &&
-            !base_prof->status.undead(elapsed_)) {
-          // Keep the lower health ratio across base and active clone so unsplit never heals.
-          const double base_ratio = std::clamp(base_prof->health / base_prof->max_health, 0.01, 1.0);
-          const double merged_ratio = std::min(base_ratio, active_ratio);
-          base_prof->health =
-              std::clamp(base_prof->max_health * merged_ratio, 1.0, base_prof->max_health);
+    auto is_living_part = [&](core::AccountId acc) -> bool {
+      const auto* p = players_.find_account(acc);
+      if (!p || p->phase != sim::PlayerPhase::alive) return false;
+      const auto* prof = profile(p->body);
+      return prof && prof->max_health > 0 && prof->health > 0 && !prof->status.undead(elapsed_);
+    };
+    std::optional<std::size_t> survivor_idx;
+    if (group.active_index < group.parts.size() && is_living_part(group.parts[group.active_index])) {
+      survivor_idx = group.active_index;
+    } else if (is_living_part(owner)) {
+      survivor_idx = 0;
+    } else {
+      for (std::size_t idx = 1; idx < group.parts.size(); ++idx) {
+        if (is_living_part(group.parts[idx])) {
+          survivor_idx = idx;
+          break;
         }
       }
-      // Never auto-respawn a dead base body or clear unrevivable_until_ on unsplit;
-      // unsplit is already locked while any split clone is dead.
+    }
+    if (base && survivor_idx && *survivor_idx > 0) {
+      const auto* active = players_.find_account(group.parts[*survivor_idx]);
+      const auto* active_body = active ? store_.find(active->body) : nullptr;
+      const auto* active_profile = active_body ? profile(active_body->id) : nullptr;
+      if (active && active_body && active_profile) {
+        const auto target_pos = active_body->position;
+        const double active_ratio =
+            std::clamp(active_profile->health / active_profile->max_health, 0.01, 1.0);
+        if (base->phase == sim::PlayerPhase::alive && is_living_part(owner)) {
+          if (players_.relocate(base->life, target_pos)) {
+            refresh_entity_query(base->body);
+          }
+          if (auto* base_prof = profile(base->body); base_prof && base_prof->max_health > 0) {
+            // Keep the lower health ratio across base and active clone so unsplit never heals.
+            const double base_ratio =
+                std::clamp(base_prof->health / base_prof->max_health, 0.01, 1.0);
+            const double merged_ratio = std::min(base_ratio, active_ratio);
+            base_prof->health =
+                std::clamp(base_prof->max_health * merged_ratio, 1.0, base_prof->max_health);
+          }
+        } else if (base->phase == sim::PlayerPhase::dead && base->controller.valid()) {
+          // Base corpse merges into the genuinely surviving sibling clone at its exact
+          // position and HP ratio, with NO free respawn_protection invulnerability.
+          const auto old_body = base->body;
+          const auto old_life = base->life;
+          const auto revived = players_.respawn(base->controller, old_life, target_pos);
+          if (revived.ok) {
+            remove_owned_entities(old_life);
+            profiles_.erase(old_body);
+            auto next = new_player_profile(owner, revived.life);
+            next.previous_position = target_pos;
+            profiles_[revived.body] = std::move(next);
+            refresh_entity_query(revived.body);
+            equip_initial_petals(revived.life);
+            recompute_player_stats(revived.life);
+            auto& prof = profiles_.at(revived.body);
+            prof.health = std::clamp(prof.max_health * active_ratio, 1.0, prof.max_health);
+            unrevivable_until_.erase(owner);
+            unrevivable_duration_.erase(owner);
+            record(event::Respawn{}, revived.body, revived.life, target_pos);
+          }
+        } else if (base->phase == sim::PlayerPhase::alive) {
+          // Base was in Bandage fake-death while a sibling clone was genuinely alive:
+          // carry over the surviving clone's position and HP without free invulnerability.
+          if (players_.relocate(base->life, target_pos)) {
+            refresh_entity_query(base->body);
+          }
+          if (auto* base_prof = profile(base->body); base_prof && base_prof->max_health > 0) {
+            base_prof->status.undead_until = 0;
+            base_prof->status.undead_duration = 0;
+            base_prof->status.undead_unrevivable = 0;
+            base_prof->status.undead_slot.reset();
+            base_prof->health =
+                std::clamp(base_prof->max_health * active_ratio, 1.0, base_prof->max_health);
+          }
+        }
+      }
     }
   }
   for (std::size_t idx = 1; idx < group.parts.size(); ++idx) {

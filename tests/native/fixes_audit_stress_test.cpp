@@ -548,11 +548,14 @@ void test_native_admin_slash_commands_and_split_lock(const std::filesystem::path
 
   admin.send_chat_command("/flush");
 
-  // 3. Soul Splitter infinite-revive prevention:
+  // 3. Soul Splitter infinite-revive prevention (WITHOUT locking the Splitter slot!):
   //    (a) Dead unsplit player equipping Soul Splitter must NOT spawn any living clone
   //        or enter a broken split state (Continue must still work cleanly).
   //    (b) Bandage fake-death (undead) unsplit player equipping Soul Splitter must NOT split.
-  //    (c) Dead or Bandage-undead split clone locks Soul Splitter unequip & rarity swap.
+  //    (c) When a split clone dies while another clone is alive, unequipping Soul Splitter
+  //        remains ALLOWED (never locked) and keeps the surviving flower without free heal/invuln.
+  //    (d) When ALL split clones die, unequipping & re-equipping Soul Splitter while dead
+  //        must keep the player DEAD and spawn ZERO living clones.
   const auto splitter_id = world::client_petal(world::Petal::splitter);
   require(guests.admin_bulk_grant_user(
               admin.identity, admin.identity, std::nullopt,
@@ -634,38 +637,56 @@ void test_native_admin_slash_commands_and_split_lock(const std::filesystem::path
   require(p1_rec && garden.profile(p1_rec->body)->status.invulnerable_until <= garden.elapsed(),
           "Split clone must not receive free invulnerability");
 
-  // (c1) Put Part 1 into Bandage fake-death (undead) -> Splitter unequip & rarity swap must lock!
-  auto* p1_prof = garden.profile(p1_rec->body);
-  p1_prof->health = 0;
-  p1_prof->status.undead_until = garden.elapsed() + 5.0;
-  p1_prof->status.undead_duration = 5.0;
-  require(garden.any_split_part_dead(admin.session.account()),
-          "Bandage-undead split clone must count as dead/dying for Splitter lock");
-  admin.send_cmd(client_command::unequip_to_inventory,
-                 wire::Writer{}.u8(0).varuint(splitter_id).u8(7).bytes);
-  garden.step(0.05);
-  admin.poll();
-  require(garden.split_parts(admin.session.account()).size() == 2,
-          "Bandage-undead split clone must lock Soul Splitter unequip");
-
-  // (c2) Fully kill Part 1 -> Part 0 must NOT be able to unequip Splitter or swap rarity!
-  p1_prof->status.undead_until = 0;
-  p1_prof->status.undead_duration = 0;
+  // (c) Kill Part 1 while Part 0 is alive -> unequipping Soul Splitter must STILL BE ALLOWED
+  //     (slot is NOT locked!) and cleanly merges back into surviving Part 0 without free invuln.
   garden.enqueue_kill(p1_rec->life);
   garden.step(0.05);
   admin.poll();
-  require(garden.any_split_part_dead(admin.session.account()), "Part 1 must be dead");
-  // Try to unequip Splitter -> rejected, still split with dead Part 1!
+  require(garden.players().find_account(parts[1])->phase == florr::sim::PlayerPhase::dead,
+          "Part 1 must be dead");
   admin.send_cmd(client_command::unequip_to_inventory,
                  wire::Writer{}.u8(0).varuint(splitter_id).u8(7).bytes);
-  // Try to swap Super Splitter to Eternal Splitter -> rejected!
-  admin.send_cmd(client_command::equip_from_inventory,
-                 wire::Writer{}.u8(0).varuint(splitter_id).u8(8).bytes);
   garden.step(0.05);
   admin.poll();
-  require(garden.split_parts(admin.session.account()).size() == 2 &&
-              garden.players().find_account(parts[1])->phase == florr::sim::PlayerPhase::dead,
-          "Dead split clone must lock Soul Splitter unequip & rarity swap to prevent infinite revive");
+  require(garden.split_parts(admin.session.account()).empty(),
+          "Unequipping Soul Splitter while one clone is dead must NOT be locked");
+  require(garden.players().find_account(admin.session.account())->phase ==
+              florr::sim::PlayerPhase::alive,
+          "Surviving Part 0 must remain alive after unequipping Soul Splitter");
+
+  // (d) Re-split while alive, then kill ALL parts -> unequipping & re-equipping while all dead
+  //     must NEVER spawn a living clone!
+  admin.send_cmd(client_command::equip_from_inventory,
+                 wire::Writer{}.u8(0).varuint(splitter_id).u8(7).bytes);
+  garden.step(0.05);
+  admin.poll();
+  garden.step(0.05);
+  admin.poll();
+  const auto parts2 = garden.split_parts(admin.session.account());
+  require(parts2.size() == 2, "Re-split while alive succeeds");
+  garden.enqueue_kill(garden.players().find_account(parts2[0])->life);
+  garden.enqueue_kill(garden.players().find_account(parts2[1])->life);
+  garden.step(0.05);
+  admin.poll();
+  require(garden.players().find_account(parts2[0])->phase == florr::sim::PlayerPhase::dead &&
+              garden.players().find_account(parts2[1])->phase == florr::sim::PlayerPhase::dead,
+          "Both split parts dead");
+  admin.send_cmd(client_command::unequip_to_inventory,
+                 wire::Writer{}.u8(0).varuint(splitter_id).u8(7).bytes);
+  garden.step(0.05);
+  admin.poll();
+  require(garden.split_parts(admin.session.account()).empty() &&
+              garden.players().find_account(admin.session.account())->phase ==
+                  florr::sim::PlayerPhase::dead,
+          "Unsplitting when all parts are dead must keep base dead");
+  admin.send_cmd(client_command::equip_from_inventory,
+                 wire::Writer{}.u8(0).varuint(splitter_id).u8(7).bytes);
+  garden.step(0.05);
+  admin.poll();
+  require(garden.split_parts(admin.session.account()).empty() &&
+              garden.players().find_account(admin.session.account())->phase ==
+                  florr::sim::PlayerPhase::dead,
+          "Re-equipping Soul Splitter after all parts died must NOT spawn any living clone");
 }
 
 void test_activity_log_extreme_burst_stress(const std::filesystem::path& dir) {
