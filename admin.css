@@ -612,7 +612,7 @@ fieldset {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 6px;
   padding: 14px 16px;
   min-height: 76px;

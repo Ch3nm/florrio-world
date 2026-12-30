@@ -18,8 +18,8 @@
     {
       "path": "admin.css",
       "contentType": "text/css; charset=utf-8",
-      "bytes": 69905,
-      "sha256": "8894b2af6afdd46c49915ab1ccd02d806d7c1e351da82487ab4811eadadf04f9"
+      "bytes": 69902,
+      "sha256": "261a6eb1fb1b2d6e6f99aa103fe355ebccdc6e5f6aafc8a24a22adcd3e43f169"
     },
     {
       "path": "admin.js",
@@ -1740,8 +1740,8 @@
     {
       "path": "local.js",
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 219602,
-      "sha256": "5f65675cf2f24d6d43c3aec24af87325a5d0f12f723b345558a8589396e8ddf9"
+      "bytes": 221596,
+      "sha256": "a755181a7cdcd4035a079d7dd2b9b89ea1e2625f7983e96fe1a563749ff4ba82"
     },
     {
       "path": "manifest.json",
