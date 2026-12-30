@@ -291,7 +291,8 @@ std::vector<AdminUser> Guests::admin_users() const {
       db_,
       "SELECT g.token,COALESCE(p.name,''),g.created_at,COALESCE(w.map_id,''),"
       "COALESCE(c.id,''),COALESCE(c.name,''),COALESCE(c.tag,''),p.experience,p.version,g.is_admin,"
-      "COALESCE(b.ban_until,0),COALESCE(b.version,0),p.stars,COALESCE(h.until,0) "
+      "COALESCE(b.ban_until,0),COALESCE(b.version,0),p.stars,COALESCE(h.until,0),"
+      "EXISTS(SELECT 1 FROM mob_defeats d WHERE d.account=g.token) "
       "FROM guests g JOIN profiles p ON p.account=g.token "
       "LEFT JOIN world_progress w ON w.account=g.token "
       "LEFT JOIN guild_members m ON m.account=g.token "
@@ -309,7 +310,8 @@ std::vector<AdminUser> Guests::admin_users() const {
                      sqlite3_column_int64(query.value, 10),
                      static_cast<std::uint64_t>(sqlite3_column_int64(query.value, 11)),
                      static_cast<std::uint32_t>(sqlite3_column_int64(query.value, 12)),
-                     sqlite3_column_double(query.value, 13)});
+                     sqlite3_column_double(query.value, 13),
+                     sqlite3_column_int(query.value, 14) != 0});
   }
   return users;
 }
@@ -377,6 +379,93 @@ AdminResult Guests::admin_ban_user(const std::string& actor, const std::string& 
                                          target_name, true, payload);
   transaction.commit();
   return {true, {}, audit_id};
+}
+
+BatchBanResult Guests::admin_batch_ban(const std::string& actor,
+                                       const std::vector<std::string>& accounts,
+                                       std::optional<std::int64_t> duration_seconds,
+                                       const std::string& summary, double now) {
+  BatchBanResult result;
+  if (memory_) {
+    result.error = "unavailable-in-rift";
+    return result;
+  }
+  if (accounts.empty() || accounts.size() > 1000 || !std::isfinite(now) || now < 0 ||
+      now >= 1e12 ||
+      (duration_seconds &&
+       (*duration_seconds < 0 || *duration_seconds > std::numeric_limits<std::uint32_t>::max()))) {
+    result.error = "invalid-ban-duration";
+    return result;
+  }
+  const bool is_unban = duration_seconds && *duration_seconds == 0;
+  const std::int64_t until = !duration_seconds
+                                 ? std::numeric_limits<std::int64_t>::max()
+                                 : *duration_seconds == 0
+                                       ? 0
+                                       : static_cast<std::int64_t>(std::ceil(now)) +
+                                             *duration_seconds;
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  if (!administrator(db_, actor)) {
+    result.error = "admin-required";
+    return result;
+  }
+  Statement lookup(db_,
+                   "SELECT g.is_admin,COALESCE(b.version,0),COALESCE(b.ban_until,0) "
+                   "FROM guests g JOIN profiles p ON p.account=g.token "
+                   "LEFT JOIN account_bans b ON b.account=g.token WHERE g.token=?1");
+  std::set<std::string> seen;
+  std::string payload = "{\"kind\":\"batch_ban_restore\",\"entries\":[";
+  bool first_entry = true;
+  for (const auto& account : accounts) {
+    if (!seen.insert(account).second) continue;
+    lookup.bind(1, account);
+    if (lookup.step() != SQLITE_ROW) {
+      check(sqlite3_reset(lookup.value), db_);
+      continue;
+    }
+    const bool is_target_admin = sqlite3_column_int(lookup.value, 0) != 0;
+    const auto version = sqlite3_column_int64(lookup.value, 1);
+    const auto prev_until = sqlite3_column_int64(lookup.value, 2);
+    check(sqlite3_reset(lookup.value), db_);
+    if (!is_unban && (is_target_admin || account == actor)) {
+      ++result.skipped_admins;
+      continue;
+    }
+    if (is_unban && prev_until <= static_cast<std::int64_t>(now)) {
+      continue;
+    }
+    if (!is_unban && prev_until == until) {
+      continue;
+    }
+    const auto next_version =
+        version < std::numeric_limits<std::int64_t>::max() ? version + 1 : version;
+    run(db_,
+        "INSERT INTO account_bans(account,ban_until,version) VALUES(?1,?2,?3) "
+        "ON CONFLICT(account) DO UPDATE SET ban_until=excluded.ban_until,version=excluded.version",
+        account, until, next_version);
+    if (!first_entry) payload += ',';
+    first_entry = false;
+    payload += '[' + core::quote_json(account) + ',' + std::to_string(prev_until) + ']';
+    result.affected_tokens.push_back(account);
+    ++result.affected_accounts;
+  }
+  payload += "]}";
+  if (result.affected_accounts == 0) {
+    result.error = "empty-update";
+    return result;
+  }
+  const std::string action = is_unban ? "batch_unban" : "batch_ban";
+  const std::string full_summary =
+      summary + "（实际影响 " + std::to_string(result.affected_accounts) + " 人" +
+      (result.skipped_admins ? "，已跳过管理员 " + std::to_string(result.skipped_admins) + " 人" : "") +
+      "）";
+  result.audit_id =
+      insert_audit_row(db_, actor, action, full_summary, "batch",
+                       std::to_string(result.affected_accounts) + " 位玩家", true, payload);
+  transaction.commit();
+  result.committed = true;
+  return result;
 }
 
 AdminResult Guests::admin_release_hel(const std::string& actor, const std::string& account,
@@ -1920,6 +2009,21 @@ UndoResult Guests::admin_undo_audit(const std::string& actor, std::int64_t id, d
           account, prev_until);
       result.affected_tokens.push_back(account);
       result.restored_accounts = 1;
+      result.ban_changed = true;
+    } else if (kind == "batch_ban_restore") {
+      for (const auto& entry : payload.at("entries").items()) {
+        const auto& account = entry.at(0).as_string();
+        if (!has_profile(db_, account)) continue;
+        const auto prev_until = entry.at(1).as_integer();
+        run(db_,
+            "INSERT INTO account_bans(account,ban_until,version) VALUES(?1,?2,1) "
+            "ON CONFLICT(account) DO UPDATE SET ban_until=excluded.ban_until,"
+            "version=CASE WHEN account_bans.version<9223372036854775807 THEN account_bans.version+1 "
+            "ELSE account_bans.version END",
+            account, prev_until);
+        result.affected_tokens.push_back(account);
+        ++result.restored_accounts;
+      }
       result.ban_changed = true;
     } else if (kind == "hel_restore") {
       const auto& account = payload.at("account").as_string();

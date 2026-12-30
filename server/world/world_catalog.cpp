@@ -472,16 +472,18 @@ WorldCatalog WorldCatalog::load(const std::filesystem::path& path,
     shop.magic = petal.magic;
     bool shoppable{};
     constexpr std::array<double, 4> shop_prices{20, 400, 12000, 600000};
-    for (int tier = 0; tier <= 7; ++tier) {
-      const auto& row = petal.rarities[static_cast<Rarity>(tier)];
-      if (row && row->has_shoppable) shoppable = row->shoppable;
-      if (tier < 4 || !row || !shoppable) continue;
-      const auto slot = static_cast<std::size_t>(tier - 4);
-      const auto price = std::floor(shop_prices[slot] * static_cast<double>(static_cast<float>(
-                                                            petal.premium_price.value_or(1))));
-      if (price > 0 && price <= std::numeric_limits<std::uint32_t>::max()) {
-        shop.prices[slot] = static_cast<std::uint32_t>(price);
-        shop.random_eligible[slot] = true;
+    if (petal.premium_price.has_value() && *petal.premium_price > 0.0) {
+      for (int tier = 0; tier <= 7; ++tier) {
+        const auto& row = petal.rarities[static_cast<Rarity>(tier)];
+        if (row && row->has_shoppable) shoppable = row->shoppable;
+        if (tier < 4 || !row || !shoppable) continue;
+        const auto slot = static_cast<std::size_t>(tier - 4);
+        const auto price = std::floor(shop_prices[slot] *
+                                      static_cast<double>(static_cast<float>(*petal.premium_price)));
+        if (price > 0 && price <= std::numeric_limits<std::uint32_t>::max()) {
+          shop.prices[slot] = static_cast<std::uint32_t>(price);
+          shop.random_eligible[slot] = true;
+        }
       }
     }
     result.shop_rules_.emplace(client_petal(petal.kind), shop);
@@ -628,10 +630,11 @@ core::ShopRules WorldCatalog::effective_shop_rules(const core::GameplayTuning& t
     shop.magic = petal.magic;
     std::array<bool, 4> native_shoppable{};
     bool running_shoppable{};
+    const bool has_default_price = petal.premium_price.has_value() && *petal.premium_price > 0.0;
     for (int tier = 0; tier <= 7; ++tier) {
       const auto& row = petal.rarities[static_cast<Rarity>(tier)];
       if (row && row->has_shoppable) running_shoppable = row->shoppable;
-      if (tier >= 4 && row && running_shoppable) {
+      if (tier >= 4 && row && running_shoppable && has_default_price) {
         native_shoppable[static_cast<std::size_t>(tier - 4)] = true;
       }
     }
@@ -639,7 +642,7 @@ core::ShopRules WorldCatalog::effective_shop_rules(const core::GameplayTuning& t
     const bool has_custom = custom != tuning.shop_petal_multipliers.end();
     const float multiplier =
         has_custom ? static_cast<float>(custom->second)
-                   : static_cast<float>(petal.premium_price.value_or(1.0));
+                   : static_cast<float>(petal.premium_price.value_or(0.0));
     if (multiplier > 0.0f) {
       for (int tier = 4; tier <= 7; ++tier) {
         const auto slot = static_cast<std::size_t>(tier - 4);

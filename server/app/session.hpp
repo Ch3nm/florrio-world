@@ -106,8 +106,13 @@ struct LogicalSession {
   bool hide_other_petals{};
   double chat_credit{8};
   std::chrono::steady_clock::time_point chat_refilled{std::chrono::steady_clock::now()};
+  std::string client_ip;
+  bool chat_gameplay_verified{};
   std::chrono::steady_clock::time_point squad_auto_after{};
   std::uint64_t chat_messages{}, social_dropped{};
+  std::uint64_t chat_spam_hits{};
+  std::uint32_t social_sec_count{}, social_peak_per_sec{};
+  std::chrono::steady_clock::time_point social_sec_start{};
   auth::Challenge passkey_challenge;
   std::uint32_t epoch{}, world_tick{}, last_confirmed_tick{}, request_ack{}, reliable_sequence{2};
   std::uint32_t last_projection_tick{};
@@ -441,6 +446,12 @@ class Sessions {
   [[nodiscard]] std::uint32_t drop_multiplier(core::AccountId account) const;
   [[nodiscard]] std::optional<std::string> online_map(const std::string& identity) const;
   [[nodiscard]] std::vector<std::string> online_identities() const;
+  struct ChatSpamSummary {
+    std::uint64_t chat_messages{};
+    std::uint64_t chat_spam_hits{};
+    std::uint32_t peak_social_rate{};
+  };
+  [[nodiscard]] ChatSpamSummary chat_spam_summary(const std::string& identity) const;
   [[nodiscard]] std::vector<AdminMapPlayer> online_players_in(
       const world::WorldInstance& instance) const;
   void refresh_admin_profile(const std::string& identity);
@@ -603,7 +614,20 @@ class Sessions {
     std::chrono::steady_clock::time_point refilled{};
   };
   std::map<std::string, HttpSocialBucket> http_social_credits_;
+  std::map<std::string, HttpSocialBucket> ip_chat_credits_;
+  std::map<std::string, HttpSocialBucket> ip_low_level_chat_credits_;
+  struct SpamRecord {
+    std::uint64_t chat_messages{};
+    std::uint64_t chat_spam_hits{};
+    std::uint32_t peak_social_rate{};
+    std::chrono::steady_clock::time_point last_seen{};
+  };
+  std::map<std::string, SpamRecord> spam_records_;
+  void record_social_activity(LogicalSession& state, bool spam_hit,
+                              std::chrono::steady_clock::time_point now);
   bool consume_http_social_credit(const std::string& identity);
+  bool consume_ip_chat_credit(const std::string& ip, bool low_level,
+                              std::chrono::steady_clock::time_point now);
   std::shared_ptr<LogicalSession> online(const std::string& identity) const;
   std::shared_ptr<LogicalSession> present(const std::string& identity) const;
   std::optional<std::string> social_target(std::string_view target) const;
@@ -656,6 +680,7 @@ class Session {
   bool evicted() const;
   Result notice(std::string message);
   void disconnect();
+  void set_client_ip(std::string ip);
   std::string diagnostic() const;
   core::AccountId account() const { return state_ ? state_->account : core::AccountId{}; }
   std::uint64_t group() const { return state_ ? state_->group : 0; }
@@ -671,6 +696,7 @@ class Session {
   Sessions& sessions_;
   wire::Codec codec_;
   std::shared_ptr<LogicalSession> state_;
+  std::string client_ip_;
   std::uint64_t connection_{};
   bool identified_{}, closed_{};
   std::uint64_t received_{}, sent_{};

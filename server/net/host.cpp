@@ -46,6 +46,38 @@ std::string environment(const char* name) {
   return value ? value : "";
 }
 
+std::string extract_client_ip(const tcp::socket& socket,
+                              const http::request<http::string_body>& request) {
+  beast::error_code ec;
+  const auto endpoint = socket.remote_endpoint(ec);
+  if (ec) return {};
+  const auto addr = endpoint.address();
+  if (!addr.is_loopback()) {
+    return addr.to_string();
+  }
+  auto clean_header = [](std::string_view raw) -> std::string {
+    const auto comma = raw.find(',');
+    if (comma != std::string_view::npos) raw = raw.substr(0, comma);
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+    if (raw.empty() || raw.size() > 64) return {};
+    for (const unsigned char ch : raw) {
+      if (ch <= 0x20 || ch >= 0x7f) return {};
+    }
+    beast::error_code parse_ec;
+    const auto parsed = asio::ip::make_address(std::string(raw), parse_ec);
+    if (parse_ec || parsed.is_loopback()) return {};
+    return parsed.to_string();
+  };
+  if (const auto it = request.find("X-Real-IP"); it != request.end()) {
+    if (auto ip = clean_header(it->value()); !ip.empty()) return ip;
+  }
+  if (const auto it = request.find("X-Forwarded-For"); it != request.end()) {
+    if (auto ip = clean_header(it->value()); !ip.empty()) return ip;
+  }
+  return {};
+}
+
 struct Host;
 struct Connection : std::enable_shared_from_this<Connection> {
   websocket::stream<beast::tcp_stream> ws;
@@ -813,6 +845,10 @@ void Connection::start() {
             (request.target() == "/world/socket/world-map-0" || latency) &&
             (self->host.origin.empty() || request[http::field::origin] == self->host.origin)) {
           self->latency = latency;
+          const auto client_ip = extract_client_ip(beast::get_lowest_layer(self->ws).socket(), request);
+          if (!latency && !client_ip.empty()) {
+            self->app.set_client_ip(client_ip);
+          }
           beast::get_lowest_layer(self->ws).expires_never();
           // Enable WebSocket keepalive pings with a short idle timeout so
           // half-open mobile/background sockets close promptly instead of
@@ -831,7 +867,7 @@ void Connection::start() {
           header << request;
           const auto retained = header.str() + beast::buffers_to_string(self->buffer.data());
           self->buffer.consume(self->buffer.size());
-          self->ws.async_accept(asio::buffer(retained), [self](beast::error_code error) {
+          self->ws.async_accept(asio::buffer(retained), [self, client_ip](beast::error_code error) {
             if (error) {
               self->stop();
               return;
@@ -839,7 +875,9 @@ void Connection::start() {
             self->upgraded = true;
             ++self->host.websocket_accepted;
             std::cout << "{\"event\":\"socket-open\",\"connection\":" << self->id << ",\"kind\":\""
-                      << (self->latency ? "latency" : "game") << "\"}" << std::endl;
+                      << (self->latency ? "latency" : "game") << "\""
+                      << (client_ip.empty() ? "" : ",\"ip\":" + florr::core::quote_json(client_ip))
+                      << "}" << std::endl;
             self->read();
           });
           return;

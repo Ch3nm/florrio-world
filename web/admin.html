@@ -117,21 +117,46 @@
                 <label class="checkbox"><input id="online-only" type="checkbox" />仅在线</label>
                 <select id="users-role-filter" aria-label="用户筛选">
                   <option value="all">全部状态</option>
+                  <option id="users-filter-spam" value="spam">仅高频刷屏 / 异常发言</option>
+                  <option id="users-filter-unplayed" value="unplayed">仅 0 击杀新号</option>
                   <option value="banned">仅已封禁</option>
                   <option id="users-filter-hel" value="hel">仅地狱禁足</option>
                   <option value="admin">仅管理员</option>
                 </select>
                 <select id="users-sort" aria-label="用户排序">
                   <option value="default">在线优先</option>
+                  <option value="spam-desc">刷屏频率从高到低</option>
                   <option value="level-desc">等级从高到低</option>
                   <option value="level-asc">等级从低到高</option>
                   <option value="newest">最新注册</option>
                 </select>
+                <button id="open-batch-ban" class="chip-btn danger" type="button" title="按刷屏/前缀/名单批量封禁或解封">批量封禁</button>
               </div>
+              <div id="users-batch-bar" class="users-batch-bar" hidden>
+                <div class="users-batch-left">
+                  <strong id="users-batch-count">已选 0 人</strong>
+                  <button id="users-select-all-filtered" class="chip-btn" type="button">全选当前筛选</button>
+                  <button id="users-select-clear" class="chip-btn" type="button">清空</button>
+                </div>
+                <div class="users-batch-right">
+                  <select id="users-batch-duration" aria-label="批量封禁时长">
+                    <option value="permanent">永久封禁</option>
+                    <option value="3600">封禁 1 小时</option>
+                    <option value="86400">封禁 1 天</option>
+                    <option value="604800">封禁 7 天</option>
+                    <option value="2592000">封禁 30 天</option>
+                  </select>
+                  <input id="users-batch-note" type="text" maxlength="120" placeholder="备注（如：刷屏脚本）" aria-label="批量封禁备注" />
+                  <button id="users-batch-ban-btn" class="danger" type="button">批量封禁</button>
+                  <button id="users-batch-unban-btn" class="chip-btn" type="button">批量解封</button>
+                </div>
+              </div>
+              <p id="users-batch-status" class="message" role="status" hidden></p>
               <div class="table-scroll">
                 <table>
                   <thead>
                     <tr>
+                      <th class="user-select-col"><input id="users-select-page" type="checkbox" aria-label="全选本页" /></th>
                       <th>用户</th>
                       <th>状态</th>
                       <th>地图</th>
@@ -495,8 +520,12 @@
               <fieldset id="broadcast-level-fields">
                 <div class="section-heading">
                   <div>
-                    <h3>批量等级调整（全体 / 在线 / 指定玩家降级与设级）</h3>
-                    <p class="muted">支持给全部玩家、在线玩家或指定玩家降级、封顶、统一设级或按比例减半（配合「全局设置」中的天赋点倍率使用，例如全服封顶 100 级 + 天赋点 ×2）。</p>
+                    <h3>批量等级调整</h3>
+                    <p class="muted">支持全体、在线或指定玩家封顶降级、统一设级、增减或按比例缩放。</p>
+                  </div>
+                  <div class="blvl-current-bar">
+                    <span id="blvl-current-progression" class="count-pill">上限 Lv.200 · 天赋 ×1</span>
+                    <button id="blvl-open-settings" class="chip-btn" type="button">改上限 / 倍率 →</button>
                   </div>
                 </div>
 
@@ -505,36 +534,52 @@
                   <button type="button" class="chip-btn accent" data-level-preset="all:cap:100">全服封顶 100 级（推荐）</button>
                   <button type="button" class="chip-btn" data-level-preset="all:set:100">全服统一 100 级</button>
                   <button type="button" class="chip-btn" data-level-preset="all:scale:0.5">全服等级减半 (×0.5)</button>
+                  <button type="button" class="chip-btn" data-level-preset="online:cap:100">在线玩家封顶 100 级</button>
                   <button type="button" class="chip-btn" data-level-preset="users:set:100">指定玩家设 100 级</button>
                 </div>
 
-                <div class="broadcast-section">
-                  <div class="level-row">
-                    <label for="blvl-scope">调整范围</label>
-                    <select id="blvl-scope">
-                      <option value="all">全部玩家</option>
-                      <option value="online">仅当前在线玩家</option>
-                      <option value="users">指定玩家（按昵称或公开 ID）</option>
-                    </select>
-                    <label for="blvl-mode">调整方式</label>
-                    <select id="blvl-mode">
-                      <option value="cap">封顶降级（仅高于目标等级者降至目标）</option>
-                      <option value="set">统一设为指定等级</option>
-                      <option value="delta">增减等级（填负数如 -100 表示降级）</option>
-                      <option value="scale">按比例缩放（如 0.5 表示减半）</option>
-                    </select>
-                    <label for="blvl-value">目标值</label>
-                    <input id="blvl-value" type="number" step="any" value="100" required />
-                  </div>
-                  <div id="blvl-users-wrap" class="blvl-users-wrap" hidden>
-                    <label for="blvl-users">
-                      指定玩家列表（每行一个，或用逗号 / 空格分隔，支持玩家昵称或公开 ID）
-                      <textarea id="blvl-users" rows="3" placeholder="例如：Crystal_awa, Player2&#10;或公开 ID"></textarea>
+                <div class="broadcast-section blvl-section">
+                  <div class="blvl-controls-grid">
+                    <label class="blvl-field" for="blvl-scope">
+                      <span>调整范围</span>
+                      <select id="blvl-scope">
+                        <option value="all">全部玩家</option>
+                        <option value="online">仅当前在线玩家</option>
+                        <option value="users">指定玩家（搜索点选或粘贴）</option>
+                      </select>
+                    </label>
+                    <label class="blvl-field" for="blvl-mode">
+                      <span>调整方式</span>
+                      <select id="blvl-mode">
+                        <option value="cap">封顶降级（仅高于目标者降至目标）</option>
+                        <option value="set">统一设为指定等级</option>
+                        <option value="delta">增减等级（负数表示降级）</option>
+                        <option value="scale">按比例缩放（如 0.5 减半）</option>
+                      </select>
+                    </label>
+                    <label class="blvl-field blvl-value-field" for="blvl-value">
+                      <span id="blvl-value-label">目标等级</span>
+                      <input id="blvl-value" type="number" step="any" value="100" required />
                     </label>
                   </div>
-                  <div class="level-row">
+                  <div id="blvl-value-chips" class="quick-chips blvl-value-chips" aria-label="快捷数值"></div>
+
+                  <div id="blvl-users-wrap" class="blvl-users-wrap" hidden>
+                    <div class="blvl-picker-head">
+                      <input id="blvl-user-search" type="search" placeholder="搜索玩家昵称或公开 ID，点击下方候选快速添加…" aria-label="搜索要调级的玩家" />
+                      <button id="blvl-users-clear" class="chip-btn" type="button" hidden>清空已选</button>
+                    </div>
+                    <div id="blvl-user-candidates" class="blvl-user-candidates" hidden></div>
+                    <div id="blvl-selected-chips" class="blvl-selected-chips" hidden></div>
+                    <details class="blvl-raw-details">
+                      <summary class="muted">批量粘贴昵称 / ID 列表（每行或逗号分隔）</summary>
+                      <textarea id="blvl-users" rows="3" placeholder="例如：Crystal_awa, Player2&#10;或公开 ID"></textarea>
+                    </details>
+                  </div>
+
+                  <div class="blvl-options-row">
                     <label class="checkbox"><input id="blvl-exclude-banned" type="checkbox" />排除封禁账号</label>
-                    <label class="checkbox" title="不勾选时，仅当降级后已点天赋超出新天赋点预算才自动重置；勾选则无论是否超预算均重置天赋"><input id="blvl-reset-talents" type="checkbox" />强制重置被调级玩家的天赋（不勾选则仅超预算时重置）</label>
+                    <label class="checkbox" title="不勾选时，仅当降级后已点天赋超出新天赋点预算才自动重置；勾选则无论是否超预算均重置天赋"><input id="blvl-reset-talents" type="checkbox" />强制重置天赋（不勾选则仅超预算时自动重置）</label>
                   </div>
                   <label class="broadcast-note-label" for="blvl-note">
                     调级备注（可选，记入操作记录）
@@ -724,7 +769,10 @@
                     </div>
                   </div>
                   <p id="progression-preview" class="muted"></p>
-                  <p class="muted">保存后服务端立即生效并持久化；已在线玩家刷新游戏页后客户端显示新上限与天赋点倍率。<button id="open-batch-level" class="chip-btn" type="button">去批量调整/降低玩家等级 →</button></p>
+                  <div class="settings-jump-row">
+                    <span class="muted">保存后立即生效；若需同步给现有玩家降级或统一设级：</span>
+                    <button id="open-batch-level" class="chip-btn accent" type="button">前往批量调整 / 降低玩家等级 →</button>
+                  </div>
                   <label class="checkbox guest-setting">
                     <input id="cancel-mark-confinement" type="checkbox" aria-describedby="mark-confinement-description" />是否取消 Mark 禁足
                   </label>
@@ -964,60 +1012,96 @@
             <hr class="shop-divider" />
 
             <div class="section-heading">
-              <h3>花瓣自由定价 <span class="muted">独立保存 · 原版客户端商店直接显示与购买</span></h3>
+              <div>
+                <h3>花瓣自由定价 <span class="muted">点击花瓣卡片即可直接改价并保存生效</span></h3>
+                <p class="muted">原版未定价花瓣（Square、Coin、Chip、Basic、Sacrifice、Splitter、Crown 等）默认<strong>不可购买</strong>；设置大于 0 的倍率保存后才可上架与购买，设为 0 表示禁售。</p>
+              </div>
               <button id="reset-shop-base-prices" class="chip-btn" type="button">恢复原版基准价</button>
             </div>
-            <p class="muted">支持修改 4 个稀有度的基准 Stars 价格，并为任意花瓣（含原版未定价的 Square、Coin、Chip、Basic、Sacrifice、Splitter，以及 Corruption 等）自由设置价格倍率或按目标 Stars 自动换算。倍率设为 0 表示禁售该花瓣。</p>
-            <div class="level-row shop-base-row">
-              <label for="shop-base-l">Legendary 基准</label>
-              <input id="shop-base-l" type="number" min="1" max="100000000" step="1" value="20" />
-              <label for="shop-base-m">Mythic 基准</label>
-              <input id="shop-base-m" type="number" min="1" max="100000000" step="1" value="400" />
-              <label for="shop-base-u">Ultra 基准</label>
-              <input id="shop-base-u" type="number" min="1" max="100000000" step="1" value="12000" />
-              <label for="shop-base-s">Super 基准</label>
-              <input id="shop-base-s" type="number" min="1" max="100000000" step="1" value="600000" />
+            <div class="shop-base-panel">
+              <div class="shop-base-grid">
+                <label class="shop-base-field" for="shop-base-l"><span>Legendary 基准</span><input id="shop-base-l" type="number" min="1" max="100000000" step="1" value="20" /></label>
+                <label class="shop-base-field" for="shop-base-m"><span>Mythic 基准</span><input id="shop-base-m" type="number" min="1" max="100000000" step="1" value="400" /></label>
+                <label class="shop-base-field" for="shop-base-u"><span>Ultra 基准</span><input id="shop-base-u" type="number" min="1" max="100000000" step="1" value="12000" /></label>
+                <label class="shop-base-field" for="shop-base-s"><span>Super 基准</span><input id="shop-base-s" type="number" min="1" max="100000000" step="1" value="600000" /></label>
+              </div>
+              <div class="shop-base-footer">
+                <label class="checkbox">
+                  <input id="shop-custom-in-random" type="checkbox" />允许已自定义定价的非原版可售花瓣/稀有度参与随机商店轮换
+                </label>
+                <div class="shop-actions-row">
+                  <span id="shop-pricing-dirty" class="muted"></span>
+                  <button id="save-shop-pricing" class="primary" type="button">保存基准价与全部定价</button>
+                </div>
+              </div>
             </div>
-            <label class="checkbox guest-setting">
-              <input id="shop-custom-in-random" type="checkbox" />允许非原版可售但已自定义定价的稀有度参与随机商店轮换（例如 Ultra Corruption、Legendary Moon）
-            </label>
 
-            <div class="shop-price-builder">
-              <div class="level-row">
-                <input id="shop-price-search" type="search" placeholder="搜索花瓣名称或 ID（如 Square / Coin / 4 / 74）…" aria-label="搜索花瓣定价" />
-                <select id="shop-price-petal" aria-label="选择要定价的花瓣"></select>
+            <div class="shop-pricing-workbench">
+              <div class="shop-petal-picker">
+                <div class="shop-picker-toolbar">
+                  <input id="shop-price-search" type="search" placeholder="搜索花瓣名或 ID（如 Square / Coin / 4）…" aria-label="搜索花瓣定价" />
+                  <div class="shop-filter-tabs" role="tablist" aria-label="花瓣定价分类">
+                    <button type="button" class="chip-btn active" data-shop-filter="unpriced">原版未定价 <span id="shop-filter-count-unpriced"></span></button>
+                    <button type="button" class="chip-btn" data-shop-filter="custom">已自定义 <span id="shop-filter-count-custom"></span></button>
+                    <button type="button" class="chip-btn" data-shop-filter="all">全部 <span id="shop-filter-count-all"></span></button>
+                  </div>
+                </div>
+                <div id="shop-petal-grid" class="shop-petal-grid" role="listbox" aria-label="选择要定价的花瓣"></div>
               </div>
-              <div class="level-row">
-                <label for="shop-price-mult">价格倍率（0 = 禁售）</label>
-                <input id="shop-price-mult" type="number" min="0" max="100000" step="any" placeholder="例如 1、5、50 或 0" />
-                <label for="shop-price-target-rarity">或按目标价换算</label>
-                <select id="shop-price-target-rarity" aria-label="按稀有度换算倍率">
-                  <option value="4">Legendary</option>
-                  <option value="5">Mythic</option>
-                  <option value="6">Ultra</option>
-                  <option value="7" selected>Super</option>
-                </select>
-                <input id="shop-price-target-stars" type="number" min="0" max="4294967295" step="1" placeholder="目标 Stars" aria-label="目标 Stars 价格" />
-              </div>
-              <p id="shop-price-preview" class="muted"></p>
-              <div class="shop-actions-row">
-                <button id="add-shop-price-override" type="button">添加 / 更新此花瓣定价</button>
-                <button id="disable-shop-price-petal" class="chip-btn" type="button">设为禁售 (0)</button>
-                <button id="remove-shop-price-petal" class="chip-btn" type="button">恢复该花瓣默认</button>
+
+              <div id="shop-price-editor" class="shop-price-editor">
+                <div class="shop-editor-head">
+                  <div id="shop-editor-icon" class="shop-editor-icon"></div>
+                  <div class="shop-editor-meta">
+                    <h4 id="shop-editor-title">请选择左侧花瓣</h4>
+                    <div id="shop-editor-badges" class="shop-editor-badges"></div>
+                  </div>
+                </div>
+                <div class="quick-chips shop-mult-chips" aria-label="快捷价格倍率">
+                  <span class="muted">快捷倍率：</span>
+                  <button type="button" class="chip-btn" data-shop-mult="0">禁售 (0)</button>
+                  <button type="button" class="chip-btn" data-shop-mult="0.5">&times;0.5</button>
+                  <button type="button" class="chip-btn" data-shop-mult="1">&times;1</button>
+                  <button type="button" class="chip-btn" data-shop-mult="2">&times;2</button>
+                  <button type="button" class="chip-btn" data-shop-mult="5">&times;5</button>
+                  <button type="button" class="chip-btn" data-shop-mult="10">&times;10</button>
+                  <button type="button" class="chip-btn" data-shop-mult="50">&times;50</button>
+                  <button type="button" class="chip-btn" data-shop-mult="100">&times;100</button>
+                </div>
+                <div class="shop-editor-inputs">
+                  <label class="shop-editor-field" for="shop-price-mult">
+                    <span>价格倍率（0 = 禁售/不可购）</span>
+                    <input id="shop-price-mult" type="number" min="0" max="100000" step="any" placeholder="例如 10 或 0" />
+                  </label>
+                  <div class="shop-editor-field">
+                    <span>或按目标 Stars 自动反算</span>
+                    <div class="shop-target-inline">
+                      <select id="shop-price-target-rarity" aria-label="按稀有度换算倍率">
+                        <option value="4">Legendary</option>
+                        <option value="5">Mythic</option>
+                        <option value="6">Ultra</option>
+                        <option value="7" selected>Super</option>
+                      </select>
+                      <input id="shop-price-target-stars" type="number" min="0" max="4294967295" step="1" placeholder="目标 Stars" aria-label="目标 Stars 价格" />
+                    </div>
+                  </div>
+                </div>
+                <div id="shop-price-tier-cards" class="shop-price-tier-cards"></div>
+                <p id="shop-price-preview" class="muted"></p>
+                <div class="shop-actions-row shop-editor-actions">
+                  <button id="add-shop-price-override" class="primary" type="button">保存此花瓣定价</button>
+                  <button id="disable-shop-price-petal" class="chip-btn" type="button">设为禁售并保存</button>
+                  <button id="remove-shop-price-petal" class="chip-btn" type="button">恢复原版默认</button>
+                </div>
               </div>
             </div>
 
             <div class="shop-overrides-wrap">
               <div class="section-heading">
-                <h4>当前自定义花瓣定价列表 <span id="shop-overrides-count" class="count-pill"></span></h4>
-                <button id="clear-shop-price-overrides" class="chip-btn" type="button">清空全部自定义定价</button>
+                <h4>已自定义定价列表 <span id="shop-overrides-count" class="count-pill"></span></h4>
+                <button id="clear-shop-price-overrides" class="chip-btn" type="button">清空全部自定义</button>
               </div>
               <div id="shop-price-overrides" class="shop-price-overrides"></div>
-            </div>
-
-            <div class="save-row">
-              <span id="shop-pricing-dirty" class="muted"></span>
-              <button id="save-shop-pricing" class="primary" type="button">保存定价配置</button>
             </div>
             <p id="shop-pricing-status" class="message" role="status" hidden></p>
           </div>
@@ -1061,8 +1145,11 @@
               <div class="map-toolbar">
                 <label class="sr-only" for="spawn-map">地图</label>
                 <select id="spawn-map" aria-label="地图" disabled></select>
-                <label class="checkbox map-zone-toggle" title="在地图上叠加显示所有刷怪区域多边形，点击地图即可定位所在区域">
-                  <input id="map-show-zones" type="checkbox" checked />显示刷怪区域
+                <label class="checkbox map-zone-toggle" title="在地图上叠加显示所有刷怪区域多边形">
+                  <input id="map-show-zones" type="checkbox" checked />显示区域
+                </label>
+                <label id="map-multiselect-wrap" class="checkbox map-multiselect-toggle" title="开启后点击地图可连续多选多个区域一起调整（按住 Shift 点击也可多选）" hidden>
+                  <input id="map-zone-multiselect" type="checkbox" />点选多区
                 </label>
                 <div class="map-zoom">
                   <button id="map-zoom-out" class="icon" type="button" title="缩小" aria-label="缩小">&#8722;</button>
@@ -1072,7 +1159,8 @@
                 </div>
               </div>
               <div id="map-surface" class="map-surface">
-                <canvas id="spawn-canvas" tabindex="0" aria-label="刷怪地图" title="滚轮或双指缩放，拖拽移动，点击选点"></canvas>
+                <canvas id="spawn-canvas" tabindex="0" aria-label="刷怪地图" title="滚轮缩放，拖拽移动，点击选点或选区"></canvas>
+                <div id="map-hover-hud" class="map-hover-hud" hidden></div>
                 <p id="map-empty" class="map-empty">正在加载地图…</p>
               </div>
               <div class="map-caption">
@@ -1082,110 +1170,198 @@
             </div>
 
             <aside class="spawn-sidebar">
-              <form id="spawn-form" class="card">
-                <fieldset id="spawn-fields" disabled>
-                  <div class="section-heading">
-                    <h3>生成位置</h3>
-                    <button id="spawn-use-origin" class="chip-btn" type="button" title="定位到出生点">出生点</button>
-                  </div>
-                  <div class="spawn-coordinates">
-                    <label for="spawn-x">X<input id="spawn-x" type="number" step="any" required /></label>
-                    <label for="spawn-y">Y<input id="spawn-y" type="number" step="any" required /></label>
-                  </div>
-                  <div class="section-heading inventory-heading">
-                    <h3>怪物</h3>
-                    <button id="choose-spawn-mob" type="button" title="选择怪物与稀有度" aria-label="选择怪物与稀有度">+</button>
-                  </div>
-                  <div class="spawn-mob-row">
-                    <div id="spawn-mob"></div>
-                    <div class="spawn-mob-meta">
-                      <p id="spawn-mob-name" class="muted"></p>
-                      <div class="quick-chips spawn-count-chips" aria-label="快捷刷怪数量">
-                        <button type="button" class="chip-btn" data-spawn-count="1">&times;1</button>
-                        <button type="button" class="chip-btn" data-spawn-count="5">&times;5</button>
-                        <button type="button" class="chip-btn" data-spawn-count="10">&times;10</button>
-                        <button type="button" class="chip-btn" data-spawn-count="25">&times;25</button>
+              <div class="sidebar-mode-switch" role="tablist" aria-label="地图操作模式">
+                <button id="spawn-mode-mob" type="button" class="sidebar-mode-btn active" role="tab" aria-selected="true">手动刷怪</button>
+                <button id="spawn-mode-zone" type="button" class="sidebar-mode-btn" role="tab" aria-selected="false">区域刷怪调控 <span id="spawn-mode-zone-badge" class="mode-badge" hidden>0</span></button>
+              </div>
+
+              <div id="spawn-sidebar-mob">
+                <form id="spawn-form" class="card">
+                  <fieldset id="spawn-fields" disabled>
+                    <div class="section-heading">
+                      <h3>生成位置</h3>
+                      <button id="spawn-use-origin" class="chip-btn" type="button" title="定位到出生点">出生点</button>
+                    </div>
+                    <div class="spawn-coordinates">
+                      <label for="spawn-x">X<input id="spawn-x" type="number" step="any" required /></label>
+                      <label for="spawn-y">Y<input id="spawn-y" type="number" step="any" required /></label>
+                    </div>
+                    <div class="section-heading inventory-heading">
+                      <h3>怪物</h3>
+                      <button id="choose-spawn-mob" type="button" title="选择怪物与稀有度" aria-label="选择怪物与稀有度">+</button>
+                    </div>
+                    <div class="spawn-mob-row">
+                      <div id="spawn-mob"></div>
+                      <div class="spawn-mob-meta">
+                        <p id="spawn-mob-name" class="muted"></p>
+                        <div class="quick-chips spawn-count-chips" aria-label="快捷刷怪数量">
+                          <button type="button" class="chip-btn" data-spawn-count="1">&times;1</button>
+                          <button type="button" class="chip-btn" data-spawn-count="5">&times;5</button>
+                          <button type="button" class="chip-btn" data-spawn-count="10">&times;10</button>
+                          <button type="button" class="chip-btn" data-spawn-count="25">&times;25</button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div class="spawn-submit-row">
-                    <button id="spawn-submit" class="primary" type="submit" disabled>刷怪</button>
-                    <button id="spawn-undo" class="danger" type="button" hidden>撤销上次刷怪</button>
-                  </div>
-                </fieldset>
-              </form>
+                    <div class="spawn-submit-row">
+                      <button id="spawn-submit" class="primary" type="submit" disabled>刷怪</button>
+                      <button id="spawn-undo" class="danger" type="button" hidden>撤销上次刷怪</button>
+                    </div>
+                  </fieldset>
+                </form>
 
-              <section id="spawn-recent-card" class="card spawn-panel" hidden>
-                <h3>最近刷怪</h3>
-                <div id="spawn-recent" class="quick-chips"></div>
-              </section>
+                <section id="spawn-recent-card" class="card spawn-panel" hidden>
+                  <h3>最近刷怪</h3>
+                  <div id="spawn-recent" class="quick-chips"></div>
+                </section>
 
-              <section class="card spawn-panel">
-                <div class="section-heading">
-                  <h3>当前地图在线玩家 <span id="spawn-players-count" class="count-pill">0</span></h3>
-                  <button id="refresh-spawn-players" class="chip-btn" type="button">刷新</button>
-                </div>
-                <p class="muted">点击玩家可快速定位并填入坐标</p>
-                <div id="spawn-players" class="spawn-players-list"></div>
-              </section>
+                <section class="card spawn-panel">
+                  <div class="section-heading">
+                    <h3>当前地图在线玩家 <span id="spawn-players-count" class="count-pill">0</span></h3>
+                    <button id="refresh-spawn-players" class="chip-btn" type="button">刷新</button>
+                  </div>
+                  <p class="muted">点击玩家可快速定位并填入坐标</p>
+                  <div id="spawn-players" class="spawn-players-list"></div>
+                </section>
+              </div>
+
+              <div id="spawn-sidebar-zone" class="spawn-sidebar-zone" hidden>
+                <section id="zone-inspector-card" class="card zone-inspector-card">
+                  <div class="section-heading">
+                    <h3 id="zone-inspector-title">点击左侧地图选区</h3>
+                    <button id="zone-inspector-clear" class="chip-btn" type="button" hidden>清空选择</button>
+                  </div>
+                  <p id="zone-inspector-empty" class="muted zone-inspector-guide">
+                    直接点击左侧地图上的房间/区域即可实时调节刷怪密度与上限；按住 <kbd>Shift</kbd> 点击或勾选上方「点选多区」可一次批量调整多个区域。
+                  </p>
+                  <div id="zone-inspector-body" hidden>
+                    <div id="zone-inspector-selected-list" class="zone-selected-tags" hidden></div>
+                    <div id="zone-inspector-stats" class="zone-inspector-stats"></div>
+                    <div id="zone-inspector-mobs" class="zone-inspector-mobs"></div>
+
+                    <div class="zone-control-block">
+                      <div class="zone-control-head">
+                        <label for="zi-density">刷怪密度倍率</label>
+                        <span id="zi-cap-preview" class="zone-cap-preview"></span>
+                      </div>
+                      <div class="quick-chips zone-density-presets" aria-label="快捷密度倍率">
+                        <button type="button" class="chip-btn" data-zi-density="0">禁刷 (0)</button>
+                        <button type="button" class="chip-btn" data-zi-density="0.25">&times;0.25</button>
+                        <button type="button" class="chip-btn" data-zi-density="0.5">&times;0.5</button>
+                        <button type="button" class="chip-btn" data-zi-density="0.75">&times;0.75</button>
+                        <button type="button" class="chip-btn" data-zi-density="1">&times;1</button>
+                        <button type="button" class="chip-btn" data-zi-density="1.5">&times;1.5</button>
+                        <button type="button" class="chip-btn" data-zi-density="2">&times;2</button>
+                        <button type="button" class="chip-btn" data-zi-density="3">&times;3</button>
+                      </div>
+                      <div class="zone-slider-row">
+                        <input id="zi-density-range" type="range" min="0" max="4" step="0.05" value="1" aria-label="密度倍率滑块" />
+                        <input id="zi-density" type="number" min="0" max="50" step="any" placeholder="默认 1.0" aria-label="密度倍率数值" />
+                      </div>
+                    </div>
+
+                    <div class="zone-advanced-grid">
+                      <label class="zone-adv-field" for="zi-capacity">
+                        <span>固定上限（优先于倍率）</span>
+                        <input id="zi-capacity" type="number" min="0" max="2000" step="1" placeholder="留空按倍率" />
+                      </label>
+                      <label class="zone-adv-field" for="zi-delay">
+                        <span>额外延迟 (秒)</span>
+                        <input id="zi-delay" type="number" min="0" max="3600" step="1" placeholder="默认" />
+                      </label>
+                      <label class="zone-adv-field" for="zi-diff">
+                        <span>难度偏移</span>
+                        <input id="zi-diff" type="number" min="-100" max="100" step="1" placeholder="0" />
+                      </label>
+                    </div>
+
+                    <label class="checkbox zone-trim-check">
+                      <input id="zi-trim" type="checkbox" checked />保存后立即裁剪超额野生怪
+                    </label>
+                    <div class="zone-inspector-actions">
+                      <button id="zi-save" class="primary" type="button">保存此区域</button>
+                      <button id="zi-reset" class="chip-btn" type="button">恢复默认</button>
+                    </div>
+                  </div>
+                  <p id="zone-inspector-status" class="message" role="status" hidden></p>
+                </section>
+
+                <section class="card spawn-panel zone-quick-panel">
+                  <div class="section-heading">
+                    <h3>按怪物一键选区</h3>
+                    <button id="zi-select-filtered" class="chip-btn accent" type="button" disabled>全选匹配区域</button>
+                  </div>
+                  <div id="spawn-zone-chips-side" class="quick-chips spawn-zone-chips" aria-label="按怪物高亮并选区"></div>
+                  <div class="zone-map-overview">
+                    <span id="zone-side-summary" class="muted"></span>
+                    <div class="zone-side-actions">
+                      <button id="zi-refresh" class="chip-btn" type="button">刷新</button>
+                      <button id="zi-trim-map" class="chip-btn" type="button">裁剪本图超额怪</button>
+                      <button id="zi-reset-map" class="chip-btn danger" type="button">重置本图</button>
+                    </div>
+                  </div>
+                </section>
+              </div>
             </aside>
           </div>
 
-          <section id="spawn-zones-card" class="card spawn-zones-card">
-            <div class="section-heading">
-              <div>
-                <h3>区域刷怪调控 <span id="spawn-zones-summary" class="count-pill">0 区域</span></h3>
-                <p class="muted">按单个刷怪区域调整密度倍率、固定上限、额外刷新延迟与难度偏移（解决如 Ant Hell 部分区域过密、部分过稀的问题）。点击上方地图可直接定位对应区域。</p>
+          <details id="spawn-zones-card" class="card spawn-zones-card">
+            <summary class="spawn-zones-summary-toggle">
+              <div class="spawn-zones-summary-left">
+                <h3>全部区域明细表与批量筛查 <span id="spawn-zones-summary" class="count-pill">0 区域</span></h3>
+                <span class="muted">展开查看全部区域列表、按难度/ID 筛选或批量修改（平时直接在上方地图点击调节更快捷）</span>
               </div>
+              <span class="chip-btn spawn-zones-expand-hint">展开 / 收起</span>
+            </summary>
+            <div class="spawn-zones-collapsible-body">
               <div class="spawn-zones-head-actions">
                 <button id="refresh-spawn-zones" class="chip-btn" type="button">刷新区域状态</button>
                 <button id="trim-map-spawn-zones" class="chip-btn" type="button">裁剪超额野生怪</button>
                 <button id="reset-map-spawn-zones" class="chip-btn danger" type="button">重置本图全部覆写</button>
               </div>
-            </div>
 
-            <div class="spawn-zones-filters">
-              <input id="zone-search" type="search" placeholder="筛选区域 ID 或怪物名（如 fire_ant、termite、queen、egg）…" aria-label="筛选刷怪区域" />
-              <label class="zone-inline-field">难度 ≥<input id="zone-diff-min" type="number" step="1" placeholder="不限" /></label>
-              <label class="zone-inline-field">≤<input id="zone-diff-max" type="number" step="1" placeholder="不限" /></label>
-              <label class="checkbox"><input id="zone-only-overridden" type="checkbox" />仅看已覆写</label>
-              <span id="zone-filter-count" class="muted"></span>
-            </div>
-            <div id="spawn-zone-chips" class="quick-chips spawn-zone-chips" aria-label="快捷区域分组筛选"></div>
+              <div class="spawn-zones-filters">
+                <input id="zone-search" type="search" placeholder="筛选区域 ID 或怪物名（如 fire_ant、termite、queen、egg）…" aria-label="筛选刷怪区域" />
+                <label class="zone-inline-field">难度 ≥<input id="zone-diff-min" type="number" step="1" placeholder="不限" /></label>
+                <label class="zone-inline-field">≤<input id="zone-diff-max" type="number" step="1" placeholder="不限" /></label>
+                <label class="checkbox"><input id="zone-only-overridden" type="checkbox" />仅看已覆写</label>
+                <span id="zone-filter-count" class="muted"></span>
+              </div>
+              <div id="spawn-zone-chips" class="quick-chips spawn-zone-chips" aria-label="快捷区域分组筛选"></div>
 
-            <div class="spawn-zones-batch">
-              <span class="batch-title">批量设置当前筛选区域：</span>
-              <label class="zone-inline-field">密度倍率<input id="zone-batch-density" type="number" min="0" max="50" step="any" placeholder="留空不改" /></label>
-              <label class="zone-inline-field">固定上限<input id="zone-batch-capacity" type="number" min="0" max="2000" step="1" placeholder="留空不改" /></label>
-              <label class="zone-inline-field">延迟(秒)<input id="zone-batch-delay" type="number" min="0" max="3600" step="1" placeholder="留空不改" /></label>
-              <label class="zone-inline-field">难度偏移<input id="zone-batch-diff" type="number" min="-100" max="100" step="1" placeholder="留空不改" /></label>
-              <label class="checkbox"><input id="zone-batch-trim" type="checkbox" checked />同时裁剪超额野生怪</label>
-              <button id="zone-batch-apply" class="primary" type="button" disabled>应用到筛选区域</button>
-              <button id="zone-batch-reset" class="chip-btn" type="button" disabled>重置筛选区域</button>
-            </div>
+              <div class="spawn-zones-batch">
+                <span class="batch-title">批量设置当前筛选区域：</span>
+                <label class="zone-inline-field">密度倍率<input id="zone-batch-density" type="number" min="0" max="50" step="any" placeholder="留空不改" /></label>
+                <label class="zone-inline-field">固定上限<input id="zone-batch-capacity" type="number" min="0" max="2000" step="1" placeholder="留空不改" /></label>
+                <label class="zone-inline-field">延迟(秒)<input id="zone-batch-delay" type="number" min="0" max="3600" step="1" placeholder="留空不改" /></label>
+                <label class="zone-inline-field">难度偏移<input id="zone-batch-diff" type="number" min="-100" max="100" step="1" placeholder="留空不改" /></label>
+                <label class="checkbox"><input id="zone-batch-trim" type="checkbox" checked />同时裁剪超额野生怪</label>
+                <button id="zone-batch-apply" class="primary" type="button" disabled>应用到筛选区域</button>
+                <button id="zone-batch-reset" class="chip-btn" type="button" disabled>重置筛选区域</button>
+              </div>
 
-            <p id="spawn-zones-status" class="message" role="status" hidden></p>
+              <p id="spawn-zones-status" class="message" role="status" hidden></p>
 
-            <div class="table-scroll spawn-zones-table-wrap">
-              <table class="spawn-zones-table">
-                <thead>
-                  <tr>
-                    <th>区域 ID</th>
-                    <th>难度</th>
-                    <th>怪物池</th>
-                    <th>存活 / 上限（默认）</th>
-                    <th>密度倍率</th>
-                    <th>固定上限</th>
-                    <th>延迟(秒)</th>
-                    <th>难度偏移</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="spawn-zones-list"></tbody>
-              </table>
-              <p id="spawn-zones-empty" class="empty" hidden>暂无匹配的刷怪区域</p>
+              <div class="table-scroll spawn-zones-table-wrap">
+                <table class="spawn-zones-table">
+                  <thead>
+                    <tr>
+                      <th>区域 ID</th>
+                      <th>难度</th>
+                      <th>怪物池</th>
+                      <th>存活 / 上限（默认）</th>
+                      <th>密度倍率</th>
+                      <th>固定上限</th>
+                      <th>延迟(秒)</th>
+                      <th>难度偏移</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="spawn-zones-list"></tbody>
+                </table>
+                <p id="spawn-zones-empty" class="empty" hidden>暂无匹配的刷怪区域</p>
+              </div>
             </div>
-          </section>
+          </details>
         </section>
 
         <!-- ==================== AUDIT LOG VIEW ==================== -->
@@ -1208,6 +1384,8 @@
                 <option value="bulk_grant">单人批量发放</option>
                 <option value="user_edit">单人存档修改</option>
                 <option value="ban">账号封禁</option>
+                <option value="batch_ban">批量封禁</option>
+                <option value="batch_unban">批量解封</option>
                 <option value="unban">解除封禁</option>
                 <option value="hel_release">解除地狱禁足</option>
                 <option value="starter_grant">初始花瓣</option>
@@ -1601,6 +1779,71 @@
           <button id="bulk-submit" class="primary" type="submit">执行批量发放</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="batch-ban-dialog" class="dialog batch-ban-dialog" aria-labelledby="batch-ban-title">
+      <div class="dialog-header">
+        <div>
+          <h3 id="batch-ban-title">批量封禁 / 解封玩家</h3>
+          <p class="muted">支持一键筛选高频刷屏号、0 击杀号、按前缀/正则匹配或粘贴名单，确认后立即踢出并支持一键撤销（自动跳过管理员）。</p>
+        </div>
+        <button id="batch-ban-close" class="icon" type="button" aria-label="关闭">&#10005;</button>
+      </div>
+      <div class="batch-ban-body">
+        <div class="quick-chips batch-ban-quick-filters" aria-label="一键筛选疑似脚本">
+          <span class="muted">快速筛选：</span>
+          <button type="button" class="chip-btn danger" data-bb-preset="spam">全部高频刷屏号 <span id="bb-spam-count"></span></button>
+          <button type="button" class="chip-btn" data-bb-preset="unplayed-online">在线 0 击杀号</button>
+          <button type="button" class="chip-btn" data-bb-preset="hex-bots">疑似随机十六进制号 (f+10位hex)</button>
+          <button type="button" class="chip-btn" data-bb-preset="selected">导入列表已勾选</button>
+        </div>
+
+        <div class="batch-ban-filter-row">
+          <input id="bb-query" type="search" placeholder="按昵称前缀 / 关键词 / 正则（如 ^f[0-9a-f]{10}$）筛选…" aria-label="筛选批量封禁目标" />
+          <label class="checkbox"><input id="bb-only-unplayed" type="checkbox" />仅 0 击杀</label>
+          <label class="checkbox"><input id="bb-only-online" type="checkbox" />仅在线</label>
+          <label class="checkbox"><input id="bb-only-unbanned" type="checkbox" checked />仅未封禁</label>
+          <label class="checkbox" title="按正则匹配昵称（不区分大小写）"><input id="bb-use-regex" type="checkbox" />正则匹配</label>
+        </div>
+
+        <div class="batch-ban-preview-head">
+          <span id="bb-match-summary" class="muted">匹配 0 人</span>
+          <div class="shop-actions-row">
+            <button id="bb-check-all" class="chip-btn" type="button">全选匹配</button>
+            <button id="bb-uncheck-all" class="chip-btn" type="button">全不选</button>
+          </div>
+        </div>
+        <div id="bb-match-list" class="batch-ban-match-list"></div>
+
+        <details class="blvl-raw-details">
+          <summary class="muted">或直接粘贴昵称 / 公开 ID 列表（每行、逗号或空格分隔）</summary>
+          <textarea id="bb-raw-names" rows="3" placeholder="例如：fae07a33787, f31d5aa7498, f3460093c78"></textarea>
+        </details>
+
+        <div class="batch-ban-action-grid">
+          <label class="blvl-field" for="bb-duration">
+            <span>封禁时长 / 操作</span>
+            <select id="bb-duration">
+              <option value="permanent">永久封禁</option>
+              <option value="3600">限时封禁 1 小时</option>
+              <option value="86400">限时封禁 1 天</option>
+              <option value="604800">限时封禁 7 天</option>
+              <option value="2592000">限时封禁 30 天</option>
+              <option value="0">批量解除封禁</option>
+            </select>
+          </label>
+          <label class="blvl-field" for="bb-note">
+            <span>备注（可选，记入操作记录）</span>
+            <input id="bb-note" type="text" maxlength="120" placeholder="例如：清理 Local 刷屏脚本" />
+          </label>
+        </div>
+
+        <p id="bb-status" class="message" role="status" hidden></p>
+        <div class="save-row">
+          <button id="bb-cancel" type="button">取消</button>
+          <button id="bb-submit" class="danger" type="button" disabled>确认批量封禁</button>
+        </div>
+      </div>
     </dialog>
   </body>
 </html>

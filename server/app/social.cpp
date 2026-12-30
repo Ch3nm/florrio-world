@@ -598,26 +598,130 @@ Sessions::GuildUiMutation Sessions::execute_guild_command(const std::string& ide
   return {true, 200, {}, guild_ui_state(identity)};
 }
 
+Sessions::ChatSpamSummary Sessions::chat_spam_summary(const std::string& identity) const {
+  ChatSpamSummary result{};
+  if (const auto it = spam_records_.find(identity); it != spam_records_.end()) {
+    result.chat_messages = it->second.chat_messages;
+    result.chat_spam_hits = it->second.chat_spam_hits;
+    result.peak_social_rate = it->second.peak_social_rate;
+  }
+  if (const auto live = by_identity_.find(identity); live != by_identity_.end()) {
+    if (const auto state = live->second.lock()) {
+      result.chat_messages = std::max(result.chat_messages, state->chat_messages);
+      result.chat_spam_hits = std::max(result.chat_spam_hits, state->chat_spam_hits);
+      result.peak_social_rate = std::max(result.peak_social_rate, state->social_peak_per_sec);
+    }
+  }
+  return result;
+}
+
+void Sessions::record_social_activity(LogicalSession& state, bool spam_hit,
+                                      std::chrono::steady_clock::time_point now) {
+  if (state.social_sec_start == std::chrono::steady_clock::time_point{} ||
+      now - state.social_sec_start >= std::chrono::seconds(1)) {
+    state.social_sec_start = now;
+    state.social_sec_count = 1;
+  } else if (state.social_sec_count < std::numeric_limits<std::uint32_t>::max()) {
+    ++state.social_sec_count;
+  }
+  state.social_peak_per_sec = std::max(state.social_peak_per_sec, state.social_sec_count);
+  if (spam_hit) ++state.chat_spam_hits;
+  if (state.chat_spam_hits > 0 || state.social_peak_per_sec >= 3) {
+    if (spam_records_.size() >= 4096 && !spam_records_.contains(state.identity)) {
+      auto oldest = spam_records_.begin();
+      for (auto it = spam_records_.begin(); it != spam_records_.end(); ++it) {
+        if (it->second.last_seen < oldest->second.last_seen) oldest = it;
+      }
+      if (oldest != spam_records_.end()) spam_records_.erase(oldest);
+    }
+    auto& rec = spam_records_[state.identity];
+    rec.chat_messages = std::max(rec.chat_messages, state.chat_messages);
+    rec.chat_spam_hits = std::max(rec.chat_spam_hits, state.chat_spam_hits);
+    rec.peak_social_rate = std::max(rec.peak_social_rate, state.social_peak_per_sec);
+    rec.last_seen = now;
+  }
+}
+
+bool Sessions::consume_ip_chat_credit(const std::string& ip, bool low_level,
+                                      std::chrono::steady_clock::time_point now) {
+  if (ip.empty()) return true;
+  auto& table = low_level ? ip_low_level_chat_credits_ : ip_chat_credits_;
+  const double capacity = low_level ? 4.0 : 20.0;
+  const double refill_rate = low_level ? 0.5 : 4.0;
+  if (table.size() >= 4096 && !table.contains(ip)) {
+    for (auto it = table.begin(); it != table.end();) {
+      const double elapsed = std::chrono::duration<double>(now - it->second.refilled).count();
+      if (it->second.credit + elapsed * refill_rate >= capacity) {
+        it = table.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (table.size() >= 4096) {
+      return false;
+    }
+  }
+  auto [it, inserted] = table.try_emplace(ip, HttpSocialBucket{capacity, now});
+  auto& bucket = it->second;
+  if (!inserted) {
+    const double elapsed = std::chrono::duration<double>(now - bucket.refilled).count();
+    bucket.credit = std::min(capacity, bucket.credit + elapsed * refill_rate);
+    bucket.refilled = now;
+  }
+  if (bucket.credit < 1.0) {
+    return false;
+  }
+  bucket.credit -= 1.0;
+  return true;
+}
+
 void Sessions::receive_social(LogicalSession& state, std::uint32_t command,
                                std::span<const std::uint8_t> payload) {
   auto request = decode_social(command, payload);
   if (!request) return;
   reconcile_squads();
   const auto now = std::chrono::steady_clock::now();
-  state.chat_credit = std::min(8.0, state.chat_credit +
-      std::chrono::duration<double>(now - state.chat_refilled).count());
-  state.chat_refilled = now;
   const auto* chat_post = std::get_if<ChatPost>(&*request);
-  const bool admin_command = chat_post && trim(chat_post->message).starts_with('!') &&
-                             guests_.is_admin(state.identity);
+  const bool is_admin = guests_.is_admin(state.identity);
+  const bool admin_command = chat_post && trim(chat_post->message).starts_with('!') && is_admin;
+  const bool outbound_social =
+      (chat_post && !trim(chat_post->message).starts_with('/')) ||
+      std::holds_alternative<SquadInviteRequest>(*request) ||
+      std::holds_alternative<GuildInvite>(*request) ||
+      std::holds_alternative<GuildCreate>(*request);
+  if (!state.chat_gameplay_verified && !is_admin && outbound_social) {
+    state.chat_gameplay_verified = guests_.has_gameplay_progress(state.identity);
+    if (state.chat_gameplay_verified) {
+      state.chat_credit = std::max(state.chat_credit, 2.0);
+    }
+  }
+  const bool low_trust_social =
+      outbound_social && !is_admin &&
+      (!state.chat_gameplay_verified || guests_.level(state.identity) < 10);
+  const double credit_cap = low_trust_social ? 2.0 : 8.0;
+  const double refill_rate = low_trust_social ? (1.0 / 3.0) : 1.0;
+  state.chat_credit = std::min(
+      credit_cap,
+      state.chat_credit + std::chrono::duration<double>(now - state.chat_refilled).count() *
+                              refill_rate);
+  state.chat_refilled = now;
   if (!admin_command) {
     if (state.chat_credit < 1) {
       // At most one feedback per refill; repeated flood requests still advance
       // the cumulative receipt and never grow another player's output queue.
+      if (outbound_social && !is_admin) record_social_activity(state, true, now);
       if (state.chat_credit >= 0) queue_social(state, localized_notice("Chat/Spam"));
-      state.chat_credit = -1;
+      state.chat_credit = low_trust_social ? -1.5 : -1.0;
       return;
     }
+    if (outbound_social && !is_admin &&
+        !consume_ip_chat_credit(state.client_ip, low_trust_social, now)) {
+      record_social_activity(state, true, now);
+      if (state.chat_credit >= 0) queue_social(state, localized_notice("Chat/Spam"));
+      state.chat_credit = low_trust_social ? -1.5 : -1.0;
+      return;
+    }
+    if (outbound_social && !is_admin) record_social_activity(state, false, now);
     state.chat_credit -= 1;
   }
   const auto fail_arguments = [&] {
@@ -662,10 +766,17 @@ void Sessions::receive_social(LogicalSession& state, std::uint32_t command,
     },
     [&](const GuildCreate& create) {
       if (create.name.empty() || create.tag.empty()) return fail_arguments();
-      if (!guests_.has_passkey(state.identity) &&
+      if (!is_admin && !guests_.has_passkey(state.identity) &&
           guests_.level(state.identity) < 25) {
         queue_social(state, localized_notice("Chat/CommandError/MustLevelToCreateGuild", {25}));
         return;
+      }
+      if (!is_admin && !state.chat_gameplay_verified) {
+        state.chat_gameplay_verified = guests_.has_gameplay_progress(state.identity);
+        if (!state.chat_gameplay_verified) {
+          social_notice(state, "Defeat at least one mob before creating a guild.");
+          return;
+        }
       }
       guild_result(guests_.create_guild(state.identity, create.name, create.tag),
                    "Chat/Guild/Created", GuildAction::create);
@@ -950,11 +1061,18 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
   if (message.starts_with('/') && handle_guild_chat_command(state, message)) {
     return;
   }
-  if ((channel == ChatChannel::global || channel == ChatChannel::map) &&
-      !guests_.is_admin(state.identity)) {
+  const bool is_admin = guests_.is_admin(state.identity);
+  if ((channel == ChatChannel::global || channel == ChatChannel::map) && !is_admin) {
     social_notice(state, channel == ChatChannel::global
                              ? "Global broadcasts require administrator permission."
                              : "Map broadcasts require administrator permission.");
+    return;
+  }
+  if ((channel == ChatChannel::local || channel == ChatChannel::whisper ||
+       channel == ChatChannel::guild) &&
+      state.world && !state.playing && !is_admin) {
+    record_social_activity(state, true, std::chrono::steady_clock::now());
+    queue_social(state, localized_notice("Chat/CommandError/MustHaveFlower"));
     return;
   }
   if (channel == ChatChannel::whisper && !state.social_settings.whispers) {
@@ -974,6 +1092,10 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
     const auto membership = squad_members_.find(state.identity);
     if (membership == squad_members_.end()) {
       queue_social(state, localized_notice("Chat/SquadChannelNotInSquad"));
+      return;
+    }
+    if (state.world && !state.playing && !is_admin) {
+      queue_social(state, localized_notice("Chat/CommandError/MustHaveFlower"));
       return;
     }
     for (const auto& identity : squads_.at(membership->second).members) {
@@ -1000,6 +1122,26 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
            (channel == ChatChannel::map && recipient->world == state.world) ||
            (channel == ChatChannel::local && nearby(state, *recipient)))) {
         recipients.push_back(std::move(recipient));
+      }
+    }
+  }
+  if ((channel == ChatChannel::local || channel == ChatChannel::whisper) && !is_admin &&
+      !guests_.has_credentials(state.identity)) {
+    const auto sender_level = guests_.level(state.identity);
+    const bool has_other_recipient = std::any_of(
+        recipients.begin(), recipients.end(),
+        [&](const auto& recipient) { return recipient && recipient.get() != &state; });
+    if (has_other_recipient) {
+      if (sender_level < 4) {
+        queue_social(state, localized_notice("Chat/GuestTooChatty", {4}));
+        return;
+      }
+      if (!state.chat_gameplay_verified) {
+        state.chat_gameplay_verified = guests_.has_gameplay_progress(state.identity);
+        if (!state.chat_gameplay_verified) {
+          social_notice(state, "Defeat at least one mob before chatting with other players as a guest.");
+          return;
+        }
       }
     }
   }

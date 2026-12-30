@@ -410,6 +410,7 @@ void channel_delivery(const std::filesystem::path& path) {
   auto alice = named(sessions, guests, "Alice");
   auto bob = named(sessions, guests, "Bobby");
   auto eve = named(sessions, guests, "Evelyn");
+  enter(world, {alice.get(), bob.get(), eve.get()});
   clear({alice.get(), bob.get(), eve.get()});
   alice->chat("你好🌻 literal {#not-a-format}");
   drain({alice.get(), bob.get(), eve.get()});
@@ -496,9 +497,11 @@ void slash_text_and_native_channels(const std::filesystem::path& path) {
   const auto remote_account = eve->session.account();
   require(router.select_start_map(remote_account, "desert"), "Cannot select the remote map");
   eve->poll();
+  alice->control(client_command::ready, {1});
+  bob->control(client_command::ready, {1});
   eve->control(client_command::ready, {1});
   router.step(0.05);
-  eve->poll();
+  drain({alice.get(), bob.get(), eve.get()});
   const auto* remote = eve->session.active_world();
   const auto* player = remote ? remote->players().find_account(remote_account) : nullptr;
   require(remote && remote->map().map_id() == "desert" && player &&
@@ -887,12 +890,14 @@ void validation_and_flood(const std::filesystem::path& path) {
   app::Sessions sessions(guests, &world);
   auto alice = named(sessions, guests, "Alice");
   auto bob = named(sessions, guests, "Bobby");
+  enter(world, {alice.get(), bob.get()});
+  clear({alice.get(), bob.get()});
   alice->chat(std::string("bad-") + char(0xc0) + char(0xaf));
   alice->chat(std::string(201, 'x'));
   alice->chat("invalid-channel", 99);
   drain({alice.get(), bob.get()});
   require(!bob->consumer.has("bad-") && !bob->consumer.has(std::string(20, 'x')) &&
-              !bob->consumer.has("invalid-channel") && alice->consumer.ack == 3,
+              !bob->consumer.has("invalid-channel") && alice->consumer.ack == alice->sequence,
           "Invalid text/channel reached another player or stopped following requests");
   alice->chat("valid-after-invalid");
   drain({bob.get()});
@@ -909,6 +914,7 @@ void pooled_handoff(const std::filesystem::path& path) {
     auto world = florr::test::empty_world();
     app::Sessions sessions(guests, &world);
     auto primary = named(sessions, guests, "Alice");
+    enter(world, {primary.get()});
     if (!confirm_baseline) {
       // Fresh identity without a receipt exercises the rebuild path after the
       // first chat, while a confirmed identity uses retained-tick replay.
@@ -922,11 +928,15 @@ void pooled_handoff(const std::filesystem::path& path) {
       require(token.u8() == transport::connection_token, "Missing fresh pooled fixture token");
       replacement->connection_token = token.cstring();
       primary = std::move(replacement);
+      primary->control(client_command::ready, {1});
+      world.step(.05);
+      primary->poll(false);
     }
     Client pooled(sessions);
     pooled.identity = primary->identity;
     pooled.resume(primary->connection_token);
     pooled.consumer.tick = primary->consumer.tick;
+    pooled.sequence = primary->sequence;
     require(pooled.session.tick().frames.empty(), "Secondary physical socket published its own social stream");
     pooled.chat("handoff-message");
     primary->poll(false);
@@ -953,8 +963,11 @@ void replaced_document(const std::filesystem::path& path) {
   app::Sessions sessions(guests, &world);
   auto old_document = named(sessions, guests, "Alice");
   auto peer = named(sessions, guests, "Bobby");
+  enter(world, {old_document.get(), peer.get()});
   Client current_document(sessions);
   current_document.identify(old_document->identity);
+  enter(world, {&current_document});
+  clear({old_document.get(), &current_document, peer.get()});
   old_document->chat("superseded-document-message");
   current_document.chat("current-document-message");
   drain({old_document.get(), &current_document, peer.get()});
@@ -1718,11 +1731,12 @@ void distant_squad_and_transfer_replay(const std::filesystem::path& path) {
   // A map change retires the old world projection while a pooled successor
   // still needs any unread social effect, under the effect's original tick.
   auto primary = named(sessions, guests, "Traveler");
-  primary->poll();
+  enter(garden, {primary.get()});
   Client pooled(sessions);
   pooled.identity = primary->identity;
   pooled.resume(primary->connection_token);
   pooled.consumer.tick = primary->consumer.tick;
+  pooled.sequence = primary->sequence;
   primary->chat("transfer-unconfirmed-chat");
   primary->poll(false);
   Consumer already_read = primary->consumer;
@@ -2944,6 +2958,107 @@ void multilingual_loot_status_and_revive_buttons(const std::filesystem::path& pa
   require(extended,
           "Held Invert Attack button must survive death and Yggdrasil revival despite pre-ACK death input");
 }
+void local_chat_anti_spam(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  auto world = florr::test::empty_world();
+  app::Sessions sessions(guests, &world);
+  auto victim = named(sessions, guests, "Victim");
+  enter(world, {victim.get()});
+
+  // 1. Unspawned (title-screen) client cannot broadcast Local chat or Whisper spam.
+  auto unspawned = named(sessions, guests, "GhostBot");
+  clear({victim.get(), unspawned.get()});
+  unspawned->chat("invisible-spam-1");
+  unspawned->chat("invisible-whisper-1", 3, "Victim");
+  drain({victim.get(), unspawned.get()});
+  require(!victim->consumer.has("invisible-spam-1") &&
+              !victim->consumer.has("invisible-whisper-1") &&
+              unspawned->consumer.localized("Chat/CommandError/MustHaveFlower"),
+          "Unspawned title-screen accounts must not broadcast Local chat or Whispers");
+
+  // 2. Fresh Level 1 guest cannot spam Local chat or Whispers near other players.
+  auto lv1_guest = named(sessions, guests, "FreshGuest", 0);
+  enter(world, {lv1_guest.get()});
+  clear({victim.get(), lv1_guest.get()});
+  lv1_guest->chat("guest-lv1-spam");
+  lv1_guest->chat("guest-lv1-whisper", 3, "Victim");
+  drain({victim.get(), lv1_guest.get()});
+  require(!victim->consumer.has("guest-lv1-spam") &&
+              !victim->consumer.has("guest-lv1-whisper") &&
+              lv1_guest->consumer.localized("Chat/GuestTooChatty", {"4"}),
+          "Level 1 guest must receive GuestTooChatty on Local and Whisper");
+
+  // 3. Even when initial_level is 120, a fresh 0-kill guest is blocked from Local, Whisper,
+  //    and Guild creation until defeating 1 mob.
+  {
+    sqlite3* db{};
+    require(sqlite3_open(path.string().c_str(), &db) == SQLITE_OK, "Cannot open anti-spam db");
+    const auto rc = sqlite3_exec(db, "UPDATE world_settings SET initial_level=120 WHERE id=1",
+                                 nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    require(rc == SQLITE_OK, "Cannot set initial_level=120");
+  }
+  auto lv120_guest = named(sessions, guests, "Fresh120", 0);
+  enter(world, {lv120_guest.get()});
+  clear({victim.get(), lv120_guest.get()});
+  lv120_guest->chat("guest-lv120-0kill");
+  lv120_guest->chat("guest-lv120-whisper", 3, "Victim");
+  drain({victim.get(), lv120_guest.get()});
+  require(!victim->consumer.has("guest-lv120-0kill") &&
+              !victim->consumer.has("guest-lv120-whisper") &&
+              lv120_guest->consumer.has("Defeat at least one mob"),
+          "Fresh 0-kill guest on initial_level=120 server must be blocked from Local/Whisper spam");
+  auto lv120_guild_bot = named(sessions, guests, "GuildBot120", 0);
+  enter(world, {lv120_guild_bot.get()});
+  clear({lv120_guild_bot.get()});
+  lv120_guild_bot->control(client_command::guild_create,
+                           wire::Writer{}.cstring("SpamGuild").cstring("SG").bytes);
+  drain({lv120_guild_bot.get()});
+  require(!guests.guild(lv120_guild_bot->identity) &&
+              lv120_guild_bot->consumer.has("Defeat at least one mob"),
+          "Fresh 0-kill account on initial_level=120 server must not mass-create guilds");
+  guests.record_mob_defeat(lv120_guest->identity, "first-kill-120", 1, 0, 10);
+  clear({victim.get(), lv120_guest.get()});
+  lv120_guest->chat("guest-lv120-after-kill");
+  drain({victim.get(), lv120_guest.get()});
+  require(victim->consumer.has("guest-lv120-after-kill"),
+          "Guest must unlock Local chat immediately after defeating 1 mob");
+
+  // 4. Fresh 0-kill password accounts sharing an IP share the strict low-trust IP bucket (<= 4),
+  //    while verified players sharing a proxy IP enjoy the generous shared-IP bucket (>= 12).
+  std::vector<std::unique_ptr<Client>> bot_swarm;
+  for (int i = 0; i < 4; ++i) {
+    const auto reg = guests.register_account("f000000000" + std::to_string(i), "SecretPass123!");
+    require(reg.success, "Cannot register fresh bot fixture");
+    auto bot = std::make_unique<Client>(sessions);
+    bot->session.set_client_ip("203.0.113.5");
+    bot->identify(reg.token);
+    enter(world, {bot.get()});
+    bot_swarm.push_back(std::move(bot));
+  }
+  clear({victim.get()});
+  for (auto& bot : bot_swarm) {
+    clear({bot.get()});
+    for (int k = 0; k < 3; ++k) bot->chat("swarm-msg");
+  }
+  drain({victim.get()});
+  require(victim->consumer.count("swarm-msg") <= 4,
+          "Fresh 0-kill accounts from the same IP must share the strict low-trust IP chat bucket");
+
+  auto proxy_a = named(sessions, guests, "ProxyPlayerA");
+  auto proxy_b = named(sessions, guests, "ProxyPlayerB");
+  proxy_a->session.set_client_ip("203.0.113.9");
+  proxy_b->session.set_client_ip("203.0.113.9");
+  enter(world, {proxy_a.get(), proxy_b.get()});
+  clear({victim.get(), proxy_a.get(), proxy_b.get()});
+  for (int k = 0; k < 6; ++k) {
+    proxy_a->chat("proxy-ok");
+    proxy_b->chat("proxy-ok");
+  }
+  drain({victim.get(), proxy_a.get(), proxy_b.get()});
+  require(victim->consumer.count("proxy-ok") == 12,
+          "Verified real players sharing a proxy IP must not be falsely throttled");
+}
 }  // namespace
 int main() {
   try {
@@ -2974,6 +3089,7 @@ int main() {
     dead_join_and_merge_squads(temporary.path / "dead-join-merge.sqlite");
     guild_officers_and_paging(temporary.path / "guild-officers-paging.sqlite");
     multilingual_loot_status_and_revive_buttons(temporary.path / "loot-revive.sqlite");
+    local_chat_anti_spam(temporary.path / "local-chat-anti-spam.sqlite");
     std::cout << "Social channels, membership, validation, duplicate requests and pooled replay passed\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
