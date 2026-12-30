@@ -29,6 +29,8 @@ export function createSpawnEditor({
   let lastSpawn = [];
   let lastSpawnAuditId = 0;
   let players = [];
+  let rareMobs = [];
+  const rareMarkerNodes = new Map();
   let zoneData = null;
   let selectedZoneId = '';
   let selectedZoneIds = new Set();
@@ -182,6 +184,13 @@ export function createSpawnEditor({
           span.textContent = txt;
           statsEl.append(span);
         }
+        if (area.blockedAttempts > 0 && area.population < area.capacity) {
+          const warn = document.createElement('span');
+          warn.className = 'zi-stat-pill warn';
+          warn.textContent = `物理空间受限（阻塞 ${area.blockedAttempts} 次）`;
+          warn.title = '当前区域怪物体型总面积已接近房间物理上限，继续拉高倍率只会增加碰撞重试开销并挤偏成更小的低稀有度怪';
+          statsEl.append(warn);
+        }
         const st = document.createElement('span');
         st.className = `zone-status-pill ${statusClass}`.trim();
         st.textContent = statusText;
@@ -325,7 +334,8 @@ export function createSpawnEditor({
         : zone.override?.capacityOverride != null
           ? ` · 定额 ${zone.override.capacityOverride}`
           : '';
-    hud.textContent = `${zone.id} · ${mobsText} · 难度 ${zone.effectiveDifficulty} · 存活 ${zone.population}/${zone.capacity}${multTag}`;
+    const blockedTag = zone.blockedAttempts > 0 && zone.population < zone.capacity ? ' · 空间受限' : '';
+    hud.textContent = `${zone.id} · ${mobsText} · 难度 ${zone.effectiveDifficulty} · 存活 ${zone.population}/${zone.capacity}${multTag}${blockedTag}`;
     hud.hidden = false;
   }
 
@@ -784,6 +794,106 @@ export function createSpawnEditor({
     updateSubmit();
     redraw();
   }
+  function placeRareMobMarkers(view) {
+    const layer = $('spawn-rare-markers');
+    if (!layer) return;
+    const visible = Boolean(map && $('map-show-rare-mobs')?.checked);
+    layer.hidden = !visible;
+    if (!visible || !view) return;
+    for (const { marker, position } of rareMarkerNodes.values()) {
+      marker.style.left = `${view.x + position.x * view.scale}px`;
+      marker.style.top = `${view.y + position.y * view.scale}px`;
+    }
+  }
+
+  function renderRareMobs() {
+    const layer = $('spawn-rare-markers');
+    const list = $('spawn-rare-mobs');
+    const toolbarBadge = $('map-rare-count');
+    const listBadge = $('spawn-rare-list-count');
+    if (toolbarBadge) {
+      toolbarBadge.textContent = String(rareMobs.length);
+      toolbarBadge.hidden = rareMobs.length === 0;
+    }
+    if (listBadge) listBadge.textContent = String(rareMobs.length);
+
+    if (layer) {
+      const currentIds = new Set(rareMobs.map((m) => m.id));
+      for (const [id, entry] of rareMarkerNodes) {
+        if (currentIds.has(id)) continue;
+        entry.marker.remove();
+        rareMarkerNodes.delete(id);
+      }
+      for (const mob of rareMobs) {
+        let entry = rareMarkerNodes.get(mob.id);
+        if (!entry) {
+          const marker = gameIcon('mobs', mob, mob);
+          marker.tabIndex = -1;
+          marker.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const current = rareMarkerNodes.get(mob.id);
+            if (!current) return;
+            const target = { x: current.position.x, y: current.position.y };
+            selectPoint(target);
+            focus(target);
+          });
+          layer.append(marker);
+          entry = { marker, position: mob.position };
+          rareMarkerNodes.set(mob.id, entry);
+        }
+        entry.position = mob.position;
+        const coords = `X ${Math.round(mob.position.x)} · Y ${Math.round(mob.position.y)}`;
+        entry.marker.title = `${rarities[mob.rarity] || `#${mob.rarity}`} ${mob.name} · ${coords}`;
+      }
+    }
+
+    if (list) {
+      if (!rareMobs.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = '当前地图暂无存活的 S+ 稀有怪';
+        list.replaceChildren(empty);
+      } else {
+        const sorted = [...rareMobs].sort((a, b) => (b.rarity - a.rarity) || a.name.localeCompare(b.name));
+        list.replaceChildren(
+          ...sorted.map((mob) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'spawn-player-btn spawn-rare-btn';
+            const main = document.createElement('span');
+            main.className = 'spawn-player-main';
+            const icon = gameIcon('mobs', mob, mob, { interactive: false });
+            icon.setAttribute('aria-hidden', 'true');
+            main.append(icon, `${rarities[mob.rarity] || `#${mob.rarity}`} ${mob.name}`);
+            const coords = document.createElement('span');
+            coords.className = 'spawn-player-coords';
+            coords.textContent = `${Math.round(mob.position.x)}, ${Math.round(mob.position.y)}`;
+            btn.append(main, coords);
+            btn.title = `定位到 ${rarities[mob.rarity] || ''} ${mob.name} 并填入坐标`;
+            btn.addEventListener('click', () => {
+              const target = { x: mob.position.x, y: mob.position.y };
+              selectPoint(target);
+              focus(target);
+            });
+            return btn;
+          }),
+        );
+      }
+    }
+    placeRareMobMarkers(viewport.view);
+  }
+
+  async function fetchRareMobsFallback(mapId) {
+    try {
+      const response = await fetch('/world/mobs/' + encodeURIComponent(mapId));
+      if (!response.ok) return [];
+      const data = await response.json();
+      return Array.isArray(data.mobs) ? data.mobs : [];
+    } catch {
+      return [];
+    }
+  }
+
   function renderPlayers() {
     const container = $('spawn-players');
     const countNode = $('spawn-players-count');
@@ -971,6 +1081,7 @@ export function createSpawnEditor({
         context.lineWidth = 2;
       }
     }
+    placeRareMobMarkers(view);
   }
   for (const id of ['spawn-x', 'spawn-y']) {
     $(id).addEventListener('input', () => {
@@ -1001,7 +1112,12 @@ export function createSpawnEditor({
       if (map?.id !== mapId) return;
       if (data.revision) map.revision = data.revision;
       players = Array.isArray(data.players) ? data.players : [];
+      rareMobs = Array.isArray(data.rareMobs)
+        ? data.rareMobs
+        : await fetchRareMobsFallback(mapId);
+      if (map?.id !== mapId) return;
       renderPlayers();
+      renderRareMobs();
       redraw();
     } catch {
       // Non-fatal background refresh; explicit loadMap reports hard errors.
@@ -1114,6 +1230,9 @@ export function createSpawnEditor({
     if (!$('map-show-zones').checked && $('map-hover-hud')) $('map-hover-hud').hidden = true;
     redraw();
   });
+  $('map-show-rare-mobs')?.addEventListener('change', () => {
+    placeRareMobMarkers(viewport.view);
+  });
   $('refresh-spawn-zones')?.addEventListener('click', loadZones);
   $('trim-map-spawn-zones')?.addEventListener('click', trimMapZones);
   $('reset-map-spawn-zones')?.addEventListener('click', () => {
@@ -1188,6 +1307,7 @@ export function createSpawnEditor({
     busy = true;
     map = null;
     players = [];
+    rareMobs = [];
     zoneData = null;
     selectedZoneId = '';
     selectedZoneIds.clear();
@@ -1196,6 +1316,7 @@ export function createSpawnEditor({
     if ($('zone-search')) $('zone-search').value = '';
     if ($('map-hover-hud')) $('map-hover-hud').hidden = true;
     renderPlayers();
+    renderRareMobs();
     renderZoneChips();
     renderZones();
     renderZoneInspector();
@@ -1216,7 +1337,12 @@ export function createSpawnEditor({
       if (current !== request) return;
       map = result;
       players = Array.isArray(result.players) ? result.players : [];
+      rareMobs = Array.isArray(result.rareMobs)
+        ? result.rareMobs
+        : await fetchRareMobsFallback(result.id);
+      if (current !== request) return;
       renderPlayers();
+      renderRareMobs();
       for (const [axis, minimum, maximum] of [
         ['x', map.bounds.minX, map.bounds.maxX],
         ['y', map.bounds.minY, map.bounds.maxY],
@@ -1312,6 +1438,7 @@ export function createSpawnEditor({
       toast?.(summary);
       onAuditChanged?.();
       redraw();
+      void refreshPlayers();
     } catch (error) {
       message(error.message, true);
     } finally {
@@ -1336,6 +1463,7 @@ export function createSpawnEditor({
       toast?.(summary);
       onAuditChanged?.();
       redraw();
+      void refreshPlayers();
     } catch (error) {
       message(error.message, true);
     } finally {

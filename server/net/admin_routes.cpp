@@ -397,8 +397,23 @@ std::string map_background(std::string_view id, const world::WorldInstance* inst
   return result + "]}";
 }
 
+std::string map_rare_mobs_json(const world::WorldInstance& instance,
+                               const world::WorldCatalog& catalog) {
+  std::string result = "[";
+  for (const auto& mob : instance.rare_mobs()) {
+    if (result.back() != '[') result += ',';
+    result += "{\"id\":\"" + std::to_string(mob.id.slot) + ":" +
+              std::to_string(mob.id.generation) +
+              "\",\"type\":" + std::to_string(world::client_mob(mob.kind)) +
+              ",\"name\":" + core::quote_json(catalog.mob(mob.kind).name) +
+              ",\"rarity\":" + std::to_string(world::client_rarity(mob.rarity)) +
+              ",\"position\":" + point_json(mob.position) + "}";
+  }
+  return result + "]";
+}
+
 std::string map_json(std::string_view id, const world::WorldInstance& instance,
-                     const app::Sessions& sessions) {
+                     const app::Sessions& sessions, const world::WorldCatalog& catalog) {
   const auto& map = instance.map();
   auto result = map_background(id, &instance, map);
   result.pop_back();
@@ -434,7 +449,8 @@ std::string map_json(std::string_view id, const world::WorldInstance& instance,
     result += value + ",\"map\":" + core::quote_json(warp.map) +
               ",\"name\":" + core::quote_json(warp.name) + "}";
   }
-  return result + "],\"players\":" + map_players_json(instance, sessions) + "}";
+  return result + "],\"players\":" + map_players_json(instance, sessions) +
+         ",\"rareMobs\":" + map_rare_mobs_json(instance, catalog) + "}";
 }
 
 std::string map_spawn_areas_json(std::string_view id, const world::WorldInstance& instance,
@@ -886,13 +902,14 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       if (players_only) {
         return {200, "{\"map\":" + core::quote_json(id) + ",\"revision\":" +
                          core::quote_json(map_revision(*instance)) + ",\"players\":" +
-                         map_players_json(*instance, sessions) + "}"};
+                         map_players_json(*instance, sessions) + ",\"rareMobs\":" +
+                         map_rare_mobs_json(*instance, catalog) + "}"};
       }
       if (spawn_areas_only) {
         const auto settings = guests.world_settings(false);
         return {200, map_spawn_areas_json(id, *instance, settings, catalog)};
       }
-      return {200, map_json(id, *instance, sessions)};
+      return {200, map_json(id, *instance, sessions, catalog)};
     }
     if (route == "/world/admin/settings") {
       const auto settings = guests.world_settings(true);

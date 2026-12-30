@@ -203,6 +203,33 @@ void balanced_supers(const std::shared_ptr<const w::WorldCatalog>& catalog) {
     check(std::abs(ultra_rate - (peak == 60 ? .05467 : .73057)) < .025,
           "Super balancing must preserve the original lower-tier distribution");
   }
+  // Extrapolation above difficulty 75 (e.g. admin difficulty_offset or Clover luck)
+  // reduces Mythic share toward Ultra while keeping Super frequency bounded.
+  {
+    const auto map = std::make_shared<const w::GardenMap>(fixture("fixture", "fly", 75));
+    std::size_t heads{}, ultras{}, mythics{}, supers{};
+    for (std::uint64_t seed = 1; seed <= 64; ++seed) {
+      w::WorldInstance world(core::WorldInstanceId(1), map, seed, catalog);
+      world.set_super_spawn_cooldowns(0, {});
+      auto tuning = world.gameplay_tuning();
+      tuning.spawn_zone_overrides[world.spawn_area_status().front().id].difficulty_offset = 10.0;
+      world.set_gameplay_tuning(tuning);
+      world.step(.05);
+      heads += world.spawn_area_status().front().population;
+      for (const auto& entity : world.visible_entities()) {
+        if (entity.rarity == w::Rarity::mythic) ++mythics;
+        if (entity.rarity == w::Rarity::ultra) ++ultras;
+        if (entity.rarity == w::Rarity::super) ++supers;
+      }
+    }
+    const double super_rate = static_cast<double>(supers) / heads;
+    const double ultra_rate = static_cast<double>(ultras) / (heads - supers);
+    const double mythic_rate = static_cast<double>(mythics) / (heads - supers);
+    check(super_rate > .005 && super_rate < .025,
+          "difficulty > 75 extrapolation must keep Super frequency bounded");
+    check(ultra_rate > .93 && mythic_rate < .07,
+          "difficulty > 75 extrapolation must raise Ultra share and reduce Mythic share");
+  }
 }
 
 double weight(const w::MapSpawnArea& area, w::Mob kind) {

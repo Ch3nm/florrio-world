@@ -5946,13 +5946,17 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
     require(mimic_stayed_mimic, "Mimic petal slot must remain active as Mimic");
   }
 
-  // 3. Equip both owned Roses on Part 0 (slots 1 & 2), then click Splitter (assign_secondary) ->
-  //    control switches to Part 1 while handles remain stable.
+  // 3. Equip both owned Roses on Part 0 (slots 1 & 2) and keep Mimic in slot 3, then click Splitter
+  //    (assign_secondary) -> control switches to Part 1 while handles remain stable AND Part 1's
+  //    projected profile inventory deducts Part 0's equipped Roses & Mimic (without double-deducting
+  //    the single shared primary Soul Splitter).
   player_a.send(requests({
       {seq_a++, client_command::equip_from_inventory,
        wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes},
       {seq_a++, client_command::equip_from_inventory,
        wire::Writer{}.u8(2).varuint(rose_type).u8(7).bytes},
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(3).varuint(mimic_type).u8(7).bytes},
       {seq_a++, client_command::assign_secondary,
        wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
   }));
@@ -5961,11 +5965,19 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
               player_a.entities.at(32770).split_entities.size() == 1 &&
               player_a.entities.at(32770).split_entities[0] == handle_part0,
           "Clicking equipped Splitter must switch view_follow to Part 1 and list only Part 0 in field 48");
+  require(player_a.inventory[wire::inventory_slot_index(mimic_type, 7)] == 0 &&
+              player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 0 &&
+              player_a.inventory[wire::inventory_slot_index(splitter_type, 7)] == 1,
+          "Part 1's profile inventory must hide petals worn by Part 0 (Mimic/Rose=0) while keeping shared Splitter=1");
 
-  // 4. Shared inventory pool: Part 1 cannot equip a 3rd Rose when only 2 are owned.
+  // 4. Shared inventory pool: Part 1 cannot equip a 3rd Rose or a 2nd Mimic when Part 0 wears them.
   player_a.notices.clear();
-  player_a.send(requests({{seq_a++, client_command::equip_from_inventory,
-                           wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes}}));
+  player_a.send(requests({
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes},
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(2).varuint(mimic_type).u8(7).bytes},
+  }));
   step_both();
   require(std::ranges::any_of(player_a.notices, [](const auto& m) {
             return m.find("item-not-available") != std::string::npos;
@@ -5997,18 +6009,40 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   require(player_a.entities.at(32770).follow == handle_part0,
           "Selecting Splitter again from inventory must cycle control back to Part 0");
 
-  // Free 1 Rose on Part 0, switch to Part 1, and equip 1 Rose on Part 1 -> succeeds!
+  // Free 1 Rose and Mimic on Part 0, switch to Part 1 -> Part 1's projected inventory immediately
+  // reflects the freed petals (Rose=1, Mimic=1) and Part 1 can equip both!
   player_a.send(requests({
       {seq_a++, client_command::unequip_to_inventory,
        wire::Writer{}.u8(2).varuint(rose_type).u8(7).bytes},
+      {seq_a++, client_command::unequip_to_inventory,
+       wire::Writer{}.u8(3).varuint(mimic_type).u8(7).bytes},
       {seq_a++, client_command::assign_secondary,
        wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
-      {seq_a++, client_command::equip_from_inventory,
-       wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes},
   }));
   step_both();
-  require(world.loadout(parts_2[1]) && (*world.loadout(parts_2[1]))[1].kind == w::Petal::rose,
-          "Part 1 must be able to equip a petal once shared inventory has a spare copy");
+  require(player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 1 &&
+              player_a.inventory[wire::inventory_slot_index(mimic_type, 7)] == 1,
+          "Unequipping petals on Part 0 must immediately restore them to Part 1's visible inventory");
+  player_a.send(requests({
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes},
+      {seq_a++, client_command::equip_from_inventory,
+       wire::Writer{}.u8(2).varuint(mimic_type).u8(7).bytes},
+  }));
+  step_both();
+  require(world.loadout(parts_2[1]) && (*world.loadout(parts_2[1]))[1].kind == w::Petal::rose &&
+              (*world.loadout(parts_2[1]))[2].kind == w::Petal::mimic,
+          "Part 1 must be able to equip freed petals from shared inventory");
+  // Switching back to Part 0 hides Mimic worn by Part 1, then switch back to Part 1 for tether test.
+  player_a.send(requests({{seq_a++, client_command::assign_secondary,
+                           wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
+  step_both();
+  require(player_a.inventory[wire::inventory_slot_index(mimic_type, 7)] == 0 &&
+              player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 1,
+          "Part 0's profile inventory must hide Mimic and 1 Rose currently worn by Part 1");
+  player_a.send(requests({{seq_a++, client_command::assign_secondary,
+                           wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
+  step_both();
 
   // 5. Tether auto-follow: pull Part 0 far away from active Part 1 (> 1200u) -> Part 0 follows.
   {
@@ -6151,6 +6185,8 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   require(world.split_parts(acc_a).empty() &&
               player_a.entities.at(32770).split_entities.empty() &&
               player_a.entities.at(32770).follow == h0 &&
+              player_a.inventory[wire::inventory_slot_index(mimic_type, 7)] == 1 &&
+              player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 2 &&
               player_a.entities.at(h0).flower_skin == 0,
           "Unequipping Soul Splitter must merge back to 1 flower, reset field 7 skin to 0, and clear view field 48");
 

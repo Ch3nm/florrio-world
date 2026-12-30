@@ -249,11 +249,44 @@ wire::GuestProfile stored_profile(store::Guests& guests, const LogicalSession& s
   }
   if (read_version) *read_version = cached->version;
   auto result = cached->profile;
-  if (state.is_split() && state.active_split_part > 0 &&
-      state.active_split_part < state.split_parts.size()) {
-    result.talents.fill(0);
-    for (const auto id : state.split_parts[state.active_split_part].talents) {
-      result.talents.at(id / 8) |= static_cast<std::uint8_t>(1u << (id % 8));
+  if (state.is_split()) {
+    if (state.active_split_part > 0 && state.active_split_part < state.split_parts.size()) {
+      result.talents.fill(0);
+      for (const auto id : state.split_parts[state.active_split_part].talents) {
+        result.talents.at(id / 8) |= static_cast<std::uint8_t>(1u << (id % 8));
+      }
+    }
+    // The client computes displayed bag counts as (profile.inventory - active flower's equipment).
+    // Subtract petals currently equipped on sibling split clones (excluding the single shared
+    // primary Soul Splitter) so clones cannot see sibling-worn petals as available in their bag.
+    const auto splitter_type = world::client_petal(world::Petal::splitter);
+    std::optional<std::uint8_t> shared_splitter_rarity;
+    const auto p0_slots = core::talent_effects(state.split_parts[0].talents).slots;
+    for (std::size_t s = 0; s < std::min(p0_slots, state.split_parts[0].equipment.size()); ++s) {
+      const auto& item = state.split_parts[0].equipment[s];
+      if (item.type == splitter_type &&
+          (!shared_splitter_rarity || item.rarity > *shared_splitter_rarity)) {
+        shared_splitter_rarity = item.rarity;
+      }
+    }
+    for (std::size_t p = 0; p < state.split_parts.size(); ++p) {
+      if (p == state.active_split_part) continue;
+      const auto& part = state.split_parts[p];
+      const auto p_slots = core::talent_effects(part.talents).slots;
+      bool shared_splitter_skipped = false;
+      for (std::size_t s = 0; s < part.equipment.size(); ++s) {
+        const auto& item = part.equipment[s];
+        if (!item.type) continue;
+        if (shared_splitter_rarity && item.type == splitter_type &&
+            item.rarity == *shared_splitter_rarity && s < p_slots && !shared_splitter_skipped) {
+          shared_splitter_skipped = true;
+          continue;
+        }
+        const auto slot_index = wire::inventory_slot_index(item.type, item.rarity);
+        if (result.inventory[slot_index] > 0) {
+          --result.inventory[slot_index];
+        }
+      }
     }
   }
   if (guests.transient()) result.experience = 0;
