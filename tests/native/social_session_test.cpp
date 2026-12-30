@@ -2917,6 +2917,62 @@ void multilingual_loot_status_and_revive_buttons(const std::filesystem::path& pa
               bob->consumer.has("1. Alice:") && bob->consumer.has("2. Bobby:"),
           "zh_CN client must receive Simplified Chinese loot status and ranked squad damage breakdown");
 
+  // 1b. Native client.wasm sends browser navigator.language (e.g. zh-CN on Chinese OS)
+  // inside client_environment on every WebSocket connect. Once authoritative in-game
+  // language ("en_US") is reported via set_session_language, client_environment must NEVER
+  // overwrite it — neither in the current session nor after reconnecting a fresh session.
+  const auto send_client_env = [](Client& client, const char* browser_lang) {
+    wire::Writer env;
+    env.u8(1).cstring("1280x720").cstring("Mozilla/5.0").cstring(browser_lang);
+    client.control(client_command::client_environment, env.bytes);
+  };
+  sessions.set_session_language(alice->identity, "en_US");
+  send_client_env(*alice, "zh-CN");
+  drain({alice.get()});
+  clear({alice.get(), bob.get()});
+  const auto boss2 =
+      garden.spawn_mob_from_catalog(world::Mob::spider, world::Rarity::super, pos + core::Vec2{520, 0});
+  const double boss2_hp = garden.profile(boss2)->max_health;
+  garden.profile(boss2)->damage = 0;
+  const auto p3 = garden.spawn_entity(world::EntityKind::projectile, "a-hit-2",
+                                      pos + core::Vec2{520, 0}, 5, 1000,
+                                      alice_rec->account, alice_rec->life);
+  garden.profile(p3)->damage = boss2_hp * 1.2;
+  garden.profile(p3)->lifetime = 1;
+  garden.step(0.05);
+  drain({alice.get(), bob.get()});
+  require(alice->consumer.has("Loot Received") &&
+              !alice->consumer.has("\xE5\xB7\xB2\xE8\x8E\xB7\xE5\xBE\x97\xE6\x8E\x89\xE8\x90\xBD"),
+          "Browser navigator.language in client_environment must not overwrite authoritative en_US");
+
+  // Reconnect Alice into a fresh logical session and immediately send browser zh-CN again;
+  // authoritative en_US cached in last_client_language_ must survive reconnect.
+  auto alice_reconnected = std::make_unique<Client>(sessions);
+  alice_reconnected->identify(alice->identity);
+  alice_reconnected->control(client_command::ready, {1});
+  send_client_env(*alice_reconnected, "zh-CN");
+  garden.step(0.05);
+  drain({alice_reconnected.get()});
+  clear({alice_reconnected.get(), bob.get()});
+  const auto* alice_rec2 = garden.players().find_account(alice_reconnected->session.account());
+  require(alice_rec2 != nullptr, "Reconnected Alice must be alive");
+  const auto pos2 = garden.bodies().find(alice_rec2->body)->position;
+  const auto boss3 =
+      garden.spawn_mob_from_catalog(world::Mob::spider, world::Rarity::super, pos2 + core::Vec2{520, 0});
+  const double boss3_hp = garden.profile(boss3)->max_health;
+  garden.profile(boss3)->damage = 0;
+  const auto p4 = garden.spawn_entity(world::EntityKind::projectile, "a-hit-3",
+                                      pos2 + core::Vec2{520, 0}, 5, 1000,
+                                      alice_rec2->account, alice_rec2->life);
+  garden.profile(p4)->damage = boss3_hp * 1.2;
+  garden.profile(p4)->lifetime = 1;
+  garden.step(0.05);
+  drain({alice_reconnected.get(), bob.get()});
+  require(alice_reconnected->consumer.has("Loot Received") &&
+              !alice_reconnected->consumer.has("\xE5\xB7\xB2\xE8\x8E\xB7\xE5\xBE\x97\xE6\x8E\x89\xE8\x90\xBD"),
+          "Reconnected English client must keep authoritative en_US even after client_environment(zh-CN)");
+  alice = std::move(alice_reconnected);
+
   // 2. Invert Attack / Invert Defend held buttons must survive death + Yggdrasil revival
   // even if a stale death-screen buttons=0 input arrives before the revive ACK.
   const auto send_input = [](Client& client, std::uint8_t buttons, float dist = 0.0f) {

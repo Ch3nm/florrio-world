@@ -63,6 +63,7 @@ std::shared_ptr<LogicalSession> Sessions::create(const std::string& account_toke
   if (const auto lang = last_client_language_.find(identity);
       lang != last_client_language_.end()) {
     state->language = lang->second;
+    state->language_authoritative = true;
   }
   do {
     state->connection_token = core::random_token();

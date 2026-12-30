@@ -1866,6 +1866,24 @@ LogicalSession::PendingProjection Sessions::project_social(
           // without ever crowding out another human squadmate.
           const std::size_t emit_count = std::min(parts.size(), 1 + extra_slots);
           extra_slots -= (emit_count - 1);
+          if (emit_count < parts.size()) {
+            // When truncated (e.g., 3-part Q splitter in a 4-player squad gets 2 slots),
+            // prioritize living parts and the actively controlled part, then preserve
+            // stable part_idx order in the HUD.
+            const auto active_part = player->active_split_part;
+            std::stable_sort(parts.begin(), parts.end(), [&](const auto& a, const auto& b) {
+              const bool a_alive = a.second->phase == sim::PlayerPhase::alive;
+              const bool b_alive = b.second->phase == sim::PlayerPhase::alive;
+              if (a_alive != b_alive) return a_alive;
+              const bool a_active = a.first == active_part;
+              const bool b_active = b.first == active_part;
+              if (a_active != b_active) return a_active;
+              return a.first < b.first;
+            });
+            parts.resize(emit_count);
+            std::sort(parts.begin(), parts.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+          }
           for (std::size_t k = 0; k < emit_count; ++k) {
             const auto [part_idx, rec] = parts[k];
             emit_slot(part_idx, rec, rec->phase == sim::PlayerPhase::alive);

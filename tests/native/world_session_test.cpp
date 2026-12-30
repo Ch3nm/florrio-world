@@ -6153,6 +6153,107 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
               player_a.entities.at(32770).follow == h0 &&
               player_a.entities.at(h0).flower_skin == 0,
           "Unequipping Soul Splitter must merge back to 1 flower, reset field 7 skin to 0, and clear view field 48");
+
+  // 9. Unique (rarity=9) Soul Splitter squad HUD projection across 2-, 3-, and 4-player squads:
+  //    - 2-player squad (A+B): B receives all 3 split flowers (skins 11, 12, 13) in SQUAD[4].
+  //    - 3-player squad (A+B+C): B receives all 3 of A's split flowers + C (4/4 slots).
+  //    - 4-player squad (A+B+C+D): B receives 2 of A's split flowers + C + D (4/4 slots),
+  //      and when Part 0 dies, living Parts 1 and 2 are prioritized instead of showing dead Part 0.
+  require(guests.pickup(player_a.identity, "splitter-q", splitter_type, 9, 1).committed,
+          "Grant Unique Soul Splitter");
+  player_a.send(requests({{seq_a++, client_command::equip_from_inventory,
+                           wire::Writer{}.u8(0).varuint(splitter_type).u8(9).bytes}}));
+  step_both();
+  step_both();
+  const auto parts_q = world.split_parts(acc_a);
+  require(parts_q.size() == 3, "Unique Soul Splitter must split into 3 parts");
+
+  auto count_squad_skins_for_b = [&](const Client& viewer) {
+    std::vector<std::uint8_t> skins;
+    for (const auto& [h, ent] : viewer.entities) {
+      (void)h;
+      for (const auto member_flower : ent.squad_flowers) {
+        if (!member_flower) continue;
+        if (const auto it = viewer.entities.find(member_flower);
+            it != viewer.entities.end() && it->second.flower_skin >= 11 &&
+            it->second.flower_skin <= 13) {
+          skins.push_back(it->second.flower_skin);
+        }
+      }
+    }
+    std::sort(skins.begin(), skins.end());
+    return skins;
+  };
+
+  // Form 2-player squad (A + B)
+  player_a.send(requests({{seq_a++, client_command::squad_invite,
+                           wire::Writer{}.cstring("SplitBeta").bytes}}));
+  player_b.send(requests({{seq_b++, client_command::squad_accept, {}}}));
+  step_both();
+  step_both();
+  require(count_squad_skins_for_b(player_b) == std::vector<std::uint8_t>({11, 12, 13}),
+          "In a 2-player squad, teammate must receive all 3 Unique Soul Splitter parts (skins 11, 12, 13) in SQUAD[4]");
+
+  {
+    Client player_c(sessions), player_d(sessions);
+    player_c.identify();
+    player_d.identify();
+    player_c.receipt(player_c.tick);
+    player_d.receipt(player_d.tick);
+    guests.record_mob_defeat(player_c.identity, "q-splitter-xp-c", 1, 0, 500000);
+    guests.record_mob_defeat(player_d.identity, "q-splitter-xp-d", 1, 0, 500000);
+    sessions.refresh_admin_profile(player_c.identity);
+    sessions.refresh_admin_profile(player_d.identity);
+    std::uint32_t seq_c = 1, seq_d = 1;
+    player_c.send(requests({
+        {seq_c++, client_command::nickname, wire::Writer{}.cstring("QGamma").bytes},
+        {seq_c++, client_command::ready, {1}},
+    }));
+    player_d.send(requests({
+        {seq_d++, client_command::nickname, wire::Writer{}.cstring("QDelta").bytes},
+        {seq_d++, client_command::ready, {1}},
+    }));
+    const auto step_q4 = [&] {
+      world.step(0.04);
+      player_a.publish();
+      player_b.publish();
+      player_c.publish();
+      player_d.publish();
+      player_a.receipt(player_a.tick);
+      player_b.receipt(player_b.tick);
+      player_c.receipt(player_c.tick);
+      player_d.receipt(player_d.tick);
+    };
+    step_q4();
+    // 3-player squad (A + B + C): B still sees all 3 of A + C = 4/4 slots.
+    player_a.send(requests({{seq_a++, client_command::squad_invite,
+                             wire::Writer{}.cstring("QGamma").bytes}}));
+    player_c.send(requests({{seq_c++, client_command::squad_accept, {}}}));
+    step_q4();
+    step_q4();
+    require(sessions.reward_squad(acc_a).size() == 3, "Q squad must now have 3 players");
+    require(count_squad_skins_for_b(player_b) == std::vector<std::uint8_t>({11, 12, 13}),
+            "In a 3-player squad with 1 split player, teammate must see all 3 Unique split parts + 1 teammate (4/4)");
+
+    // 4-player squad (A + B + C + D): 4 native slots hold 2 of A + C + D.
+    player_a.send(requests({{seq_a++, client_command::squad_invite,
+                             wire::Writer{}.cstring("QDelta").bytes}}));
+    player_d.send(requests({{seq_d++, client_command::squad_accept, {}}}));
+    step_q4();
+    step_q4();
+    require(sessions.reward_squad(acc_a).size() == 4, "Q squad must now have 4 players");
+    require(count_squad_skins_for_b(player_b).size() == 2,
+            "In a 4-player squad, native SQUAD[4] allocates 2 slots to the 3-part Q splitter plus 2 teammates");
+
+    // Kill Part 0 (skin 11) -> truncated 2-slot HUD must prioritize living Parts 1 and 2 (skins 12, 13)!
+    const auto* part0_rec = world.players().find_account(parts_q[0]);
+    require(part0_rec != nullptr, "Part 0 must exist");
+    world.enqueue_kill(part0_rec->life);
+    step_q4();
+    step_q4();
+    require(count_squad_skins_for_b(player_b) == std::vector<std::uint8_t>({12, 13}),
+            "When 3-part Q splitter is truncated to 2 SQUAD[4] slots and Part 0 dies, living Parts 1 & 2 must be prioritized");
+  }
 }
 }  // namespace
 

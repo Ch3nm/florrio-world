@@ -170,6 +170,7 @@ struct LogicalSession {
   std::uint8_t last_alive_buttons{};
   bool revive_input_pending{};
   std::string language{"en_US"};
+  bool language_authoritative{};
   std::optional<sim::PlayerInput> last_input;
   std::uint32_t base_player_handle{limits::first_player_entity_handle};
   [[nodiscard]] bool is_split() const { return split_parts.size() >= 2; }
@@ -519,6 +520,9 @@ class Sessions {
   bool set_ui_preferences(const std::string& identity, std::optional<bool> auto_switch_talents,
                           std::optional<bool> hide_low_rarity_drops);
   bool set_session_language(const std::string& identity, std::string_view language);
+  [[nodiscard]] bool has_authoritative_language(const std::string& identity) const {
+    return last_client_language_.contains(identity);
+  }
   [[nodiscard]] static std::string normalize_client_language(std::string_view raw);
   struct TalentPresetsState {
     bool ok{true};

@@ -126,11 +126,15 @@ void Session::prepare_world_input() {
       base_record->phase != sim::PlayerPhase::departed && base_record->body.valid()) {
     const auto slots = world->talent_stats(state_->account).slots;
     const auto splitter_type = world::client_petal(world::Petal::splitter);
+    std::optional<std::uint8_t> best_rarity;
     for (std::size_t s = 0; s < std::min<std::size_t>(slots, state_->equipment.size()); ++s) {
-      if (state_->equipment[s].type == splitter_type) {
-        begin_split(state_->equipment[s].rarity);
-        break;
+      if (state_->equipment[s].type == splitter_type &&
+          (!best_rarity || state_->equipment[s].rarity > *best_rarity)) {
+        best_rarity = state_->equipment[s].rarity;
       }
+    }
+    if (best_rarity) {
+      begin_split(*best_rarity);
     }
   }
   if (state_->is_split()) {
