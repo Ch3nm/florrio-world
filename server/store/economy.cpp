@@ -202,7 +202,18 @@ void ensure_shop(sqlite3* db, const core::ShopRules& rules, double now, bool for
     for (const auto& [type, petal] : rules) {
       if (petal.prices[tier] && petal.random_eligible[tier]) candidates.push_back(type);
     }
-    if (candidates.size() < static_cast<std::size_t>(count)) {
+    if (candidates.empty()) {
+      for (const auto& [type, petal] : rules) {
+        if (petal.prices[tier]) candidates.push_back(type);
+      }
+    }
+    if (candidates.empty()) {
+      for (const auto& [type, petal] : rules) {
+        (void)petal;
+        if (type >= 1) candidates.push_back(type);
+      }
+    }
+    if (candidates.empty()) {
       throw std::runtime_error("Not enough shoppable petals for shop rotation");
     }
     std::shuffle(candidates.begin(), candidates.end(), random);
@@ -211,7 +222,8 @@ void ensure_shop(sqlite3* db, const core::ShopRules& rules, double now, bool for
       // not exposed by the client: 90% full, 5% -10%, 4% -20%, 1% -50%.
       const auto roll = std::uniform_int_distribution<int>(0, 99)(random);
       const auto discount = static_cast<std::uint8_t>(roll < 90 ? 0 : roll < 95 ? 1 : roll < 99 ? 2 : 3);
-      offers.push_back({candidates[static_cast<std::size_t>(slot)], rarity, discount});
+      offers.push_back({candidates[static_cast<std::size_t>(slot) % candidates.size()], rarity,
+                        discount});
     }
   }
   execute(db, "DELETE FROM shop_offers");

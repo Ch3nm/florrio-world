@@ -209,9 +209,26 @@ inline std::vector<std::uint8_t> notice_command(
       .cstring(message).u8(color[0]).u8(color[1]).u8(color[2]).bytes;
 }
 
-// f4902 transport disconnect + reason. 4 is kProtocolError. Restrict to reasons which
+// f5145 / f2235 / f2277 native transport disconnect reason codes.
+// 0 and 1 invoke the client's version-reload branch; never send those here.
+// 3 (invalid_token) tells MultiStream (f2277) to clear its cached resume token
+// and shows UI/Disconnected/Reason/ConnectionLost instead of kProtocolError.
+namespace disconnect_reason {
+inline constexpr std::uint32_t server_full = 2;
+inline constexpr std::uint32_t invalid_token = 3;
+inline constexpr std::uint32_t protocol_error = 4;
+inline constexpr std::uint32_t shutting_down = 5;
+inline constexpr std::uint32_t too_many_connections = 6;
+inline constexpr std::uint32_t idle = 7;
+inline constexpr std::uint32_t banned = 8;
+inline constexpr std::uint32_t kicked = 9;
+inline constexpr std::uint32_t server_error = 10;
+}  // namespace disconnect_reason
+
+// f4902 / f5145 transport disconnect + reason. Restrict to reasons which
 // do not invoke the client's version-reload branch (0 and 1 do).
-inline std::vector<std::uint8_t> rejection_frame(std::uint32_t reason = 4) {
+inline std::vector<std::uint8_t> rejection_frame(
+    std::uint32_t reason = disconnect_reason::protocol_error) {
   if (reason < 2 || reason > 10) {
     throw std::runtime_error("Unsafe disconnect reason");
   }

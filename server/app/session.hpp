@@ -47,6 +47,13 @@ struct Result {
   bool close{};
   std::string reason;
   bool retry{};
+  bool normal_close{};
+};
+struct DisconnectError : std::runtime_error {
+  std::uint32_t code{wire::disconnect_reason::protocol_error};
+  bool send_frame{true};
+  DisconnectError(std::uint32_t reason_code, const std::string& message, bool notify = true)
+      : std::runtime_error(message), code(reason_code), send_frame(notify) {}
 };
 struct Publication {
   Session* session;
@@ -345,6 +352,7 @@ struct LogicalSession {
   std::uint64_t older_receipts{}, future_receipts{};
   std::uint64_t resync_count{}, full_resyncs{};
   std::chrono::steady_clock::time_point last_seen;
+  std::optional<std::chrono::steady_clock::time_point> expiry_deadline;
 };
 struct AdminMapPlayer {
   std::string id;
@@ -434,6 +442,9 @@ class Sessions {
   void set_stale_publisher_timeout(std::chrono::milliseconds timeout) {
     stale_publisher_timeout_ = timeout;
   }
+  void set_maximum_sessions(std::size_t limit) { maximum_sessions_ = limit; }
+  void invalidate_account_sessions(core::AccountId account);
+  void invalidate_session(Session& session);
   void prepare_squads();
   void publish(std::span<Publication> batch, const PublishOptions& options = {});
   [[nodiscard]] world::WorldRead read_world(const world::WorldInstance* instance) const {
@@ -604,6 +615,7 @@ class Sessions {
   const std::shared_ptr<const GuildRoster>& guild_roster(const store::Guild& guild);
   std::uint64_t next_connection_{1}, next_group_{1};
   std::chrono::milliseconds stale_publisher_timeout_{limits::stale_publisher_timeout};
+  std::size_t maximum_sessions_{limits::maximum_sessions};
   struct Squad {
     std::uint64_t id{};
     std::vector<std::string> members;
@@ -677,6 +689,10 @@ class Sessions {
                                                        const store::PublishProfiles& profiles);
   void prune();
   void prune_expired(std::chrono::steady_clock::time_point now);
+  void cancel_expiry(LogicalSession& state);
+  void schedule_expiry(LogicalSession& state);
+  void finalize_expired_session(const std::shared_ptr<LogicalSession>& state);
+  void erase_session(const std::string& connection_token);
   std::shared_ptr<LogicalSession> create(const std::string& account_token);
   void bind_identity(LogicalSession& state, const std::string& identity);
   std::shared_ptr<LogicalSession> resume(const std::string& connection_token);
@@ -693,6 +709,7 @@ class Session {
   bool publishes() const;
   bool evicted() const;
   Result notice(std::string message);
+  Result reject(std::uint32_t reason, std::string log_reason);
   void disconnect();
   void set_client_ip(std::string ip);
   std::string diagnostic() const;

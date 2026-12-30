@@ -337,7 +337,8 @@ struct Host {
     std::vector<florr::app::Publication> batch;
     for (const auto& connection : connections) {
       if (!connection->upgraded || connection->latency || connection->stopped ||
-          connection->closing || !connection->app.publishes()) {
+          connection->closing ||
+          (!connection->app.publishes() && !connection->app.evicted())) {
         continue;
       }
       publishers.push_back(connection);
@@ -354,7 +355,11 @@ struct Host {
         connection->deliver(std::move(batch[i].result));
       } catch (const std::exception& error) {
         ++projection_failures;
-        connection->deliver({{}, true, std::string("World projection failed: ") + error.what()});
+        auto rejection = connection->app.reject(
+            florr::wire::disconnect_reason::server_error,
+            std::string("World projection failed: ") + error.what());
+        sessions.invalidate_session(connection->app);
+        connection->deliver(std::move(rejection));
       }
     }
     const auto publish_end = std::chrono::steady_clock::now();
@@ -809,17 +814,28 @@ void Host::configure_server_lifecycle() {
   };
   hooks.kick_account = [this](florr::core::AccountId account, std::string_view reason) -> std::size_t {
     const auto snapshot = connections;
-    std::size_t closed_count = 0;
+    std::vector<std::shared_ptr<Connection>> targets;
+    std::shared_ptr<Connection> primary;
     for (const auto& connection : snapshot) {
       if (!connection->upgraded || connection->latency || connection->closing ||
           connection->stopped || connection->app.account() != account) {
         continue;
       }
-      connection->close_code = websocket::close_code::normal;
-      connection->deliver({{}, true, std::string(reason)});
-      ++closed_count;
+      if (!primary && connection->app.publishes()) primary = connection;
+      targets.push_back(connection);
     }
-    return closed_count;
+    if (!primary && !targets.empty()) primary = targets.front();
+    for (const auto& connection : targets) {
+      connection->close_code = websocket::close_code::normal;
+      if (connection == primary) {
+        connection->deliver(connection->app.reject(
+            florr::wire::disconnect_reason::kicked, std::string(reason)));
+      } else {
+        connection->deliver({{}, true, std::string(reason), false, true});
+      }
+    }
+    sessions.invalidate_account_sessions(account);
+    return targets.size();
   };
   sessions.set_server_lifecycle_hooks(std::move(hooks));
 }
@@ -1249,6 +1265,7 @@ void Connection::deliver(florr::app::Result result) {
   host.maximum_queued_bytes = std::max(host.maximum_queued_bytes, queued_bytes);
   host.maximum_queued_frames = std::max(host.maximum_queued_frames, outgoing.size());
   if (result.close) {
+    if (result.normal_close) close_code = websocket::close_code::normal;
     closing = true;
     timer.cancel();
   }

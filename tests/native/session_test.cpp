@@ -814,15 +814,17 @@ void physical_resume(florr::app::Sessions& sessions) {
   }
   Client sixth(sessions);
   const auto too_many = sixth.send(resume);
-  require(too_many.close &&
-              sixth.consume(too_many) == std::vector<Bytes>({{transport::disconnect, 4}}),
-          "More than five physical sockets joined one logical session");
+  require(too_many.close && too_many.frames.empty() && too_many.normal_close,
+          "More than five active physical sockets must close only the extra socket without op 0");
+  require(replacement.tick_ack() == 3,
+          "Rejecting an extra 6th socket must keep the live 5-socket pool healthy");
   Client unknown(sessions);
   const auto missing =
       unknown.send(wire::Writer{}.u8(transport::resume_hello).cstring("unknown-session").bytes);
-  require(missing.close &&
-              unknown.consume(missing) == std::vector<Bytes>({{transport::disconnect, 4}}),
-          "An unknown connection token created an independent logical world");
+  require(missing.close && missing.normal_close &&
+              unknown.consume(missing) ==
+                  std::vector<Bytes>({{transport::disconnect, wire::disconnect_reason::invalid_token}}),
+          "An unknown connection token must reject with kInvalidToken (3) to clear MultiStream cache");
 }
 void stale_publisher_recovery(const std::filesystem::path& path) {
   florr::store::Guests guests(path);
@@ -864,6 +866,100 @@ void stale_publisher_recovery(const std::filesystem::path& path) {
   const auto zombie_tick = zombie.session.tick();
   require(zombie_tick.close && zombie_tick.frames.empty(),
           "Evicted silent socket must close cleanly on the next publish tick");
+}
+void disconnect_reason_and_session_lifecycle(const std::filesystem::path& path) {
+  florr::store::Guests guests(path);
+  auto world = florr::test::empty_world();
+  florr::app::Sessions sessions(guests, &world);
+  sessions.set_stale_publisher_timeout(std::chrono::milliseconds(25));
+  sessions.set_maximum_sessions(2);
+
+  // 1. Disconnected sessions are reclaimed before hitting kServerFull; truly full sends kServerFull (2).
+  Client a(sessions), b(sessions);
+  const auto tok_a = a.identify();
+  const auto tok_b = b.identify();
+  (void)tok_b;
+  a.session.disconnect();
+  Client c(sessions);
+  const auto tok_c = c.identify();
+  (void)tok_c;
+  Client d(sessions);
+  const auto full = d.send(hello(""));
+  require(full.close && full.normal_close &&
+              d.consume(full) ==
+                  std::vector<Bytes>({{transport::disconnect, wire::disconnect_reason::server_full}}),
+          "Full active session capacity must reject with kServerFull (2)");
+  // Evicted disconnected A's resume token now returns kInvalidToken (3).
+  Client a_resume(sessions);
+  const auto a_expired =
+      a_resume.send(wire::Writer{}.u8(transport::resume_hello).cstring(a.connection_token).bytes);
+  require(a_expired.close && a_expired.normal_close &&
+              a_resume.consume(a_expired) ==
+                  std::vector<Bytes>({{transport::disconnect, wire::disconnect_reason::invalid_token}}),
+          "Evicted session resume token must return kInvalidToken (3)");
+
+  // 2. Replaced document keeps parked read-only socket undisturbed on extra pooled op49,
+  //    and immediately frees its session slot on disconnect (no 5-minute leak).
+  sessions.set_maximum_sessions(10);
+  Client e1(sessions);
+  e1.identify(tok_a);
+  Client e2(sessions);
+  e2.identify(tok_a);
+  Client e1_pool(sessions);
+  const auto replaced_pool =
+      e1_pool.send(wire::Writer{}.u8(transport::resume_hello).cstring(e1.connection_token).bytes);
+  require(replaced_pool.close && replaced_pool.frames.empty() && replaced_pool.normal_close,
+          "Replaced open document's extra pooled op49 must close quietly without op 0");
+  e1.session.disconnect();
+  Client e1_after_close(sessions);
+  const auto replaced_closed = e1_after_close.send(
+      wire::Writer{}.u8(transport::resume_hello).cstring(e1.connection_token).bytes);
+  require(replaced_closed.close && replaced_closed.normal_close &&
+              e1_after_close.consume(replaced_closed) ==
+                  std::vector<Bytes>({{transport::disconnect, wire::disconnect_reason::invalid_token}}),
+          "Disconnected replaced document must be purged immediately and return kInvalidToken (3)");
+
+  // 3. Live pooled socket traffic promotes publisher when current publisher goes silent,
+  //    and disconnect hands publishing to the most recently active socket (not the oldest).
+  Client p1(sessions);
+  p1.identify();
+  const auto p_resume = wire::Writer{}.u8(transport::resume_hello).cstring(p1.connection_token).bytes;
+  Client p2(sessions), p3(sessions);
+  require(!p2.send(p_resume).close && !p3.send(p_resume).close, "Pooled sockets must join");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  // Send a world receipt on p3 while p1 & p2 are silent -> p3 promotes immediately!
+  require(!p3.send(wire::Writer{}.u8(transport::client_world_receipt).varuint(0).varuint(1).bytes)
+               .close,
+          "Receipt on active pooled socket must succeed");
+  require(p3.session.publishes() && !p1.session.publishes() && !p2.session.publishes(),
+          "Active pooled socket must take over publishing when current publisher is silent");
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  // Touch p2 so p2 is more recently active than p1, then disconnect p3 -> p2 wins over oldest p1!
+  require(!p2.send(wire::Writer{}.u8(transport::client_world_receipt).varuint(0).varuint(1).bytes)
+               .close,
+          "Receipt on p2 must update activity timestamp");
+  p3.session.disconnect();
+  require(p2.session.publishes() && !p1.session.publishes(),
+          "Disconnecting publisher must hand publishing to the most recently active socket");
+
+  // 4. Explicit kick (reject + invalidate_account_sessions) emits kKicked (9) and blocks op49.
+  Client k1(sessions);
+  k1.identify();
+  const auto k_tok = k1.connection_token;
+  const auto k_acc = k1.session.account();
+  const auto kick_res = k1.session.reject(wire::disconnect_reason::kicked, "Admin kick");
+  sessions.invalidate_account_sessions(k_acc);
+  require(kick_res.close && kick_res.normal_close &&
+              k1.consume(kick_res) ==
+                  std::vector<Bytes>({{transport::disconnect, wire::disconnect_reason::kicked}}),
+          "Admin kick must emit native kKicked (9) disconnect frame");
+  Client k_resume(sessions);
+  const auto k_after =
+      k_resume.send(wire::Writer{}.u8(transport::resume_hello).cstring(k_tok).bytes);
+  require(k_after.close && k_after.normal_close &&
+              k_resume.consume(k_after) ==
+                  std::vector<Bytes>({{transport::disconnect, wire::disconnect_reason::invalid_token}}),
+          "Kicked session must not be resumable via op49");
 }
 void world_receipts(florr::app::Sessions& sessions) {
   Client client(sessions);
@@ -1040,6 +1136,7 @@ int main() {
     unsupported_passkey_session(sessions);
     physical_resume(sessions);
     stale_publisher_recovery(temporary.path / "stale-recovery.sqlite");
+    disconnect_reason_and_session_lifecycle(temporary.path / "disconnect-lifecycle.sqlite");
     world_receipts(sessions);
     rejected_identification(sessions);
     banned_session(temporary.path / "bans.sqlite");

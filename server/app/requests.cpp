@@ -217,7 +217,7 @@ Result Session::receive_reliable(const Bytes& frame) {
     if (!admission) return {.retry = true};
   }
   if (state_->access.revoked()) {
-    throw std::runtime_error("Account token was reset");
+    throw DisconnectError(wire::disconnect_reason::invalid_token, "Account token was reset");
   }
   Feedback feedback(*state_);
   for (const auto& request : batch.records) {
@@ -251,8 +251,10 @@ Result Session::receive_reliable(const Bytes& frame) {
           sessions_.record_social_activity(*state_, true, std::chrono::steady_clock::now());
         }
         if (strikes >= 3) {
-          disconnect();
-          return {{}, true, "Banned account continued sending requests"};
+          const auto result = reject(wire::disconnect_reason::banned,
+                                     "Banned account continued sending requests");
+          sessions_.invalidate_session(*this);
+          return result;
         }
       }
       ++state_->accepted_requests;
@@ -1076,6 +1078,7 @@ void Session::cycle_split_part() {
   state_->last_npc_interaction.clear();
   state_->last_equipment.erase(state_->body);
   state_->last_talents.erase(state_->body);
+  state_->profile_refresh_pending = true;
 }
 
 void Session::unsplit_session(bool preserve_active_position) {
@@ -1122,6 +1125,7 @@ void Session::unsplit_session(bool preserve_active_position) {
   state_->last_npc_interaction.clear();
   state_->last_equipment.erase(state_->body);
   state_->last_talents.erase(state_->body);
+  state_->profile_refresh_pending = true;
 }
 
 bool Session::handle_split_talents(const wire::ClientRequest& request,
@@ -1250,11 +1254,13 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
     if (request.command == client_command::assign_secondary && items[0].slot < active_slots &&
         state_->equipment[items[0].slot].type == splitter_type) {
       cycle_split_part();
+      feedback.profile_changed = true;
       return true;
     }
     if (request.command == client_command::equip_from_inventory &&
         items[0].slot < active_slots) {
       cycle_split_part();
+      feedback.profile_changed = true;
       return true;
     }
   }
@@ -1308,17 +1314,32 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
     set_slot(items[1].slot, items[0].type, items[0].rarity);
   } else if (op == store::equipment_operation::select_loadout) {
     after = {};
-    const auto owned = owned_inventory_counts(sessions_.guests_, state_->identity);
-    std::map<std::pair<std::uint32_t, int>, std::int64_t> spare_by_item;
+    auto available = owned_inventory_counts(sessions_.guests_, state_->identity);
+    for (std::size_t p = 0; p < state_->split_parts.size(); ++p) {
+      if (p == active_idx) continue;
+      const auto& eq = state_->split_parts[p].equipment;
+      const auto p_slots = split_slots_for(*state_, p);
+      bool shared_skipped = false;
+      for (std::size_t s = 0; s < eq.size(); ++s) {
+        const auto& item = eq[s];
+        if (!item.type) continue;
+        if (current_splitter && item.type == splitter_type &&
+            item.rarity == current_splitter->second && s < p_slots && !shared_skipped) {
+          shared_skipped = true;
+          continue;
+        }
+        if (const auto found = available.find({item.type, static_cast<int>(item.rarity)});
+            found != available.end() && found->second > 0) {
+          --found->second;
+        }
+      }
+    }
     for (const auto& [slot, item] : locked_items) {
       after[slot] = item;
-      const auto key_pair = std::pair{item.type, static_cast<int>(item.rarity)};
-      auto [it, inserted] = spare_by_item.emplace(key_pair, 0);
-      if (inserted) {
-        const auto found = owned.find(key_pair);
-        it->second = found == owned.end() ? 0 : found->second;
+      if (const auto found = available.find({item.type, static_cast<int>(item.rarity)});
+          found != available.end() && found->second > 0) {
+        --found->second;
       }
-      --it->second;
     }
     for (const auto& item : items) {
       if (std::ranges::any_of(locked_items, [&](const auto& entry) {
@@ -1326,9 +1347,9 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
           })) {
         continue;
       }
-      if (const auto found = spare_by_item.find({item.type, item.rarity});
-          found != spare_by_item.end()) {
-        if (found->second <= 0) continue;
+      if (item.type) {
+        const auto found = available.find({item.type, item.rarity});
+        if (found == available.end() || found->second <= 0) continue;
         --found->second;
       }
       set_slot(item.slot, item.type, item.rarity);
@@ -1361,6 +1382,7 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
           std::nullopt, std::span<const std::size_t>{p0_locked});
     }
     refresh_equipment();
+    feedback.profile_changed = true;
     if (!outcome.error.empty()) {
       feedback.reject(outcome.error);
     }
@@ -1451,6 +1473,7 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
       }
     }
     sync_split_world();
+    feedback.profile_changed = true;
     if (sessions_.allow_split_squads() && !sessions_.split_single_squad_slot()) {
       sessions_.reconcile_squads();
     }

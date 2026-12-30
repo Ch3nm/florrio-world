@@ -3136,14 +3136,20 @@ void local_chat_anti_spam(const std::filesystem::path& path) {
   const auto strike1 = banned_bot->send(banned_bot->chat_frame(++banned_bot->sequence, "still-spam-1"));
   const auto strike2 = banned_bot->send(banned_bot->chat_frame(++banned_bot->sequence, "still-spam-2"));
   const auto strike3 = banned_bot->send(banned_bot->chat_frame(++banned_bot->sequence, "still-spam-3"));
-  require(!strike1.close && !strike2.close && strike3.close,
-          "Banned account continuing to spam chat must be disconnected after 3 strikes");
+  require(!strike1.close && !strike2.close && strike3.close && !strike3.frames.empty() &&
+              banned_bot->codec.decode_server(strike3.frames.front()) ==
+                  wire::rejection_frame(wire::disconnect_reason::banned),
+          "Banned account continuing to spam chat must be disconnected with kBanned (8) after 3 strikes");
   Client reconnect_bot(sessions);
   const auto reconnect_res = reconnect_bot.send(wire::Writer{}
       .u8(transport::guest_hello).cstring(wire::identity_build).cstring(banned_bot->identity)
       .cstring(wire::identity_build).bytes);
-  require(reconnect_res.close,
-          "Banned account with recorded spam strikes must be rejected immediately on reconnect");
+  require(reconnect_res.close && !reconnect_res.frames.empty() &&
+              reconnect_bot.codec.decode_server(reconnect_res.frames.front()) ==
+                  wire::rejection_frame(wire::disconnect_reason::banned),
+          "Banned account with recorded spam strikes must be rejected immediately with kBanned (8)");
+  // Ensure session_expiries_ stays consistent with erased banned sessions.
+  sessions.expire_disconnected();
 }
 }  // namespace
 int main() {

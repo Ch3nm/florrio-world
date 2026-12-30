@@ -14,28 +14,109 @@ namespace florr::app {
 
 namespace server_command = wire::protocol::server_command;
 namespace transport = wire::protocol::transport;
+
+namespace {
+std::uint64_t most_recent_connection(const LogicalSession& state) {
+  std::uint64_t best{};
+  auto best_time = std::chrono::steady_clock::time_point::min();
+  for (const auto id : state.connections) {
+    const auto it = state.connection_activity.find(id);
+    const auto last = it != state.connection_activity.end() ? it->second : state.last_seen;
+    if (!best || last > best_time || (last == best_time && id > best)) {
+      best = id;
+      best_time = last;
+    }
+  }
+  return best;
+}
+}  // namespace
+
+void Sessions::cancel_expiry(LogicalSession& state) {
+  if (!state.expiry_deadline) return;
+  session_expiries_.erase({*state.expiry_deadline, state.connection_token});
+  state.expiry_deadline.reset();
+}
+
+void Sessions::schedule_expiry(LogicalSession& state) {
+  if (state.expiry_deadline || !sessions_.contains(state.connection_token)) return;
+  const auto deadline = state.last_seen + limits::session_expiry;
+  state.expiry_deadline = deadline;
+  session_expiries_.emplace(deadline, state.connection_token);
+}
+
+void Sessions::finalize_expired_session(const std::shared_ptr<LogicalSession>& state) {
+  if (!state) return;
+  auto* world = std::exchange(state->world, nullptr);
+  const auto identity = by_identity_.find(state->identity);
+  if (identity == by_identity_.end() || identity->second.lock() != state) return;
+  by_identity_.erase(identity);
+  if (router_) world = router_->world_for(state->account);
+  if (world && state->account.valid()) {
+    world->enqueue_expire(state->account);
+    for (std::size_t i = 1; i < state->split_parts.size(); ++i) {
+      if (state->split_parts[i].account.valid()) {
+        world->enqueue_expire(state->split_parts[i].account);
+      }
+    }
+  }
+  leave_squad(state->identity);
+  if (router_ && world && world->map().map_id() == "crystal_room") {
+    router_->reset_document(state->account, router_->persistent_map(state->account));
+  }
+}
+
+void Sessions::erase_session(const std::string& connection_token) {
+  const auto found = sessions_.find(connection_token);
+  if (found == sessions_.end()) return;
+  cancel_expiry(*found->second);
+  sessions_.erase(found);
+}
+
+void Sessions::invalidate_account_sessions(core::AccountId account) {
+  if (!account.valid()) return;
+  std::vector<std::shared_ptr<LogicalSession>> targets;
+  for (auto it = sessions_.begin(); it != sessions_.end();) {
+    if (it->second && it->second->account == account) {
+      cancel_expiry(*it->second);
+      targets.push_back(it->second);
+      it = sessions_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (const auto& state : targets) {
+    state->connections.clear();
+    state->connection_activity.clear();
+    state->active_publisher_connection = 0;
+    state->control_connection = 0;
+    finalize_expired_session(state);
+  }
+}
+
+void Sessions::invalidate_session(Session& session) {
+  if (!session.state_) return;
+  const auto state = session.state_;
+  erase_session(state->connection_token);
+  state->connections.clear();
+  state->connection_activity.clear();
+  state->active_publisher_connection = 0;
+  state->control_connection = 0;
+  finalize_expired_session(state);
+}
+
 void Sessions::prune_expired(std::chrono::steady_clock::time_point now) {
   std::vector<std::shared_ptr<LogicalSession>> expired;
   while (!session_expiries_.empty() && session_expiries_.begin()->first <= now) {
     const auto deadline = session_expiries_.begin();
     const auto session = sessions_.find(deadline->second);
+    session_expiries_.erase(deadline);
+    if (session == sessions_.end()) continue;
+    session->second->expiry_deadline.reset();
     expired.push_back(session->second);
     sessions_.erase(session);
-    session_expiries_.erase(deadline);
   }
   for (const auto& state : expired) {
-    auto* world = std::exchange(state->world, nullptr);
-    const auto identity = by_identity_.find(state->identity);
-    if (identity == by_identity_.end() || identity->second.lock() != state) continue;
-    by_identity_.erase(identity);
-    if (router_) world = router_->world_for(state->account);
-    if (world && state->account.valid()) {
-      world->enqueue_expire(state->account);
-    }
-    leave_squad(state->identity);
-    if (router_ && world && world->map().map_id() == "crystal_room") {
-      router_->reset_document(state->account, router_->persistent_map(state->account));
-    }
+    finalize_expired_session(state);
   }
 }
 
@@ -49,11 +130,29 @@ void Sessions::expire_disconnected() {
 
 std::shared_ptr<LogicalSession> Sessions::create(const std::string& account_token) {
   prune();
-  if (sessions_.size() >= limits::maximum_sessions) {
-    throw std::runtime_error("Local session capacity reached");
+  while (sessions_.size() >= maximum_sessions_ && !session_expiries_.empty()) {
+    // Reclaim the oldest disconnected session before rejecting a live login.
+    const auto oldest = session_expiries_.begin();
+    const auto session = sessions_.find(oldest->second);
+    session_expiries_.erase(oldest);
+    if (session == sessions_.end()) continue;
+    const auto evicted = session->second;
+    evicted->expiry_deadline.reset();
+    sessions_.erase(session);
+    finalize_expired_session(evicted);
+  }
+  if (sessions_.size() >= maximum_sessions_) {
+    throw DisconnectError(wire::disconnect_reason::server_full,
+                          "Local session capacity reached");
   }
   const auto identity =
       guests_.identify(account_token, guests_.cached_world_settings().value->allow_guests).token;
+  if (const auto existing = by_identity_.find(identity); existing != by_identity_.end()) {
+    if (const auto previous = existing->second.lock();
+        previous && previous->connections.empty()) {
+      erase_session(previous->connection_token);
+    }
+  }
   // A fresh hello is a new document/group with its own ACKs and projection.
   // Only op49 may share a logical group. The newest group owns account control.
   auto state = std::make_shared<LogicalSession>();
@@ -84,30 +183,53 @@ std::shared_ptr<LogicalSession> Sessions::resume(const std::string& connection_t
   prune();
   const auto found = sessions_.find(connection_token);
   if (found == sessions_.end()) {
-    throw std::runtime_error("Unknown or expired connection token");
+    throw DisconnectError(wire::disconnect_reason::invalid_token,
+                          "Unknown or expired connection token");
   }
   if (!current(found->second)) {
-    throw std::runtime_error("Account control was replaced by a newer document");
+    if (found->second->access.revoked()) {
+      throw DisconnectError(wire::disconnect_reason::invalid_token, "Account token was reset");
+    }
+    if (found->second->connections.empty()) {
+      erase_session(connection_token);
+      throw DisconnectError(wire::disconnect_reason::invalid_token,
+                            "Account control was replaced by a newer document");
+    }
+    // Keep the replaced tab quietly parked in read-only mode instead of
+    // sending op 0 on an extra pooled socket, which would surface a spurious
+    // disconnect modal and make clicking OK steal control back.
+    throw DisconnectError(wire::disconnect_reason::invalid_token,
+                          "Account control was replaced by a newer document", false);
   }
   auto& state = *found->second;
   if (state.connections.size() >= limits::maximum_physical_connections) {
     // Half-open mobile/background sockets can stay open until transport PING
     // closes them. Evict the stalest silent socket before rejecting a live
-    // reconnect, while still enforcing the 5-socket cap on active pools.
+    // reconnect, preferring stale non-publisher sockets first.
     const auto now = std::chrono::steady_clock::now();
-    std::uint64_t stalest{};
-    std::chrono::steady_clock::time_point oldest_activity = std::chrono::steady_clock::time_point::max();
+    std::uint64_t stalest_non_pub{}, stalest_any{};
+    auto oldest_non_pub = std::chrono::steady_clock::time_point::max();
+    auto oldest_any = std::chrono::steady_clock::time_point::max();
     for (const auto id : state.connections) {
       const auto activity_it = state.connection_activity.find(id);
       const auto last = activity_it != state.connection_activity.end() ? activity_it->second
                                                                        : state.last_seen;
-      if (now - last >= stale_publisher_timeout_ && last < oldest_activity) {
-        oldest_activity = last;
-        stalest = id;
+      if (now - last < stale_publisher_timeout_) continue;
+      if (last < oldest_any) {
+        oldest_any = last;
+        stalest_any = id;
+      }
+      if (id != state.active_publisher_connection && last < oldest_non_pub) {
+        oldest_non_pub = last;
+        stalest_non_pub = id;
       }
     }
+    const auto stalest = stalest_non_pub ? stalest_non_pub : stalest_any;
     if (!stalest) {
-      throw std::runtime_error("Too many physical session connections");
+      // Close only this extra socket without op 0 so a transient client-side
+      // TCP drop race cannot kill an otherwise healthy 5-socket MultiStream.
+      throw DisconnectError(wire::disconnect_reason::too_many_connections,
+                            "Too many physical session connections", false);
     }
     state.connections.erase(stalest);
     state.connection_activity.erase(stalest);
@@ -126,14 +248,16 @@ void Session::disconnect() {
     const bool was_member = state_->connections.erase(connection_) > 0;
     state_->connection_activity.erase(connection_);
     if (state_->active_publisher_connection == connection_) {
-      state_->active_publisher_connection =
-          state_->connections.empty() ? 0 : *state_->connections.begin();
+      state_->active_publisher_connection = most_recent_connection(*state_);
     }
     if (was_member) {
       state_->last_seen = std::chrono::steady_clock::now();
       if (state_->connections.empty()) {
-        sessions_.session_expiries_.emplace(state_->last_seen + limits::session_expiry,
-                                            state_->connection_token);
+        if (!current) {
+          sessions_.erase_session(state_->connection_token);
+        } else {
+          sessions_.schedule_expiry(*state_);
+        }
       }
       if (current && state_->account.valid()) {
         auto* world = sessions_.router_ ? sessions_.router_->world_for(state_->account) : state_->world;
@@ -141,7 +265,7 @@ void Session::disconnect() {
           world->enqueue_leave(core::ConnectionId(connection), sim::LeaveKind::disconnected);
           if (state_->playing && !state_->connections.empty() && !state_->access.revoked()) {
             if (state_->control_connection == connection) {
-              state_->control_connection = *state_->connections.begin();
+              state_->control_connection = most_recent_connection(*state_);
               world->enqueue_join(state_->account, core::ConnectionId(state_->control_connection));
             }
           }
@@ -254,13 +378,13 @@ Result Session::receive(std::span<const std::uint8_t> bytes) {
     if (evicted()) {
       connection_ = 0;
       closed_ = true;
-      return {{}, true, "Evicted stale session connection"};
+      return {{}, true, "Evicted stale session connection", false, true};
     }
     const auto now = std::chrono::steady_clock::now();
     state_->last_seen = now;
     state_->connection_activity[connection_] = now;
     if (state_->access.revoked()) {
-      throw std::runtime_error("Account token was reset");
+      throw DisconnectError(wire::disconnect_reason::invalid_token, "Account token was reset");
     }
     if (!sessions_.current(state_)) {
       // A replaced document keeps its socket open in a read-only state. Closing
@@ -269,6 +393,22 @@ Result Session::receive(std::span<const std::uint8_t> bytes) {
       // newest-wins policy would oscillate under ordinary old-page input.
       ++state_->stale_frames;
       return {};
+    }
+    if (state_->active_publisher_connection != connection_) {
+      if (state_->active_publisher_connection == 0 ||
+          !state_->connections.contains(state_->active_publisher_connection)) {
+        state_->active_publisher_connection = connection_;
+      } else {
+        // If the current publisher socket went silent (e.g., half-open TCP while
+        // other pooled sockets keep carrying live client traffic), promote this
+        // active socket immediately instead of stalling until transport ping timeout.
+        const auto pub_it = state_->connection_activity.find(state_->active_publisher_connection);
+        const auto pub_last =
+            pub_it != state_->connection_activity.end() ? pub_it->second : state_->last_seen;
+        if (now - pub_last >= sessions_.stale_publisher_timeout_) {
+          state_->active_publisher_connection = connection_;
+        }
+      }
     }
     switch (frame[0]) {
       case transport::client_reliable: {
@@ -283,6 +423,17 @@ Result Session::receive(std::span<const std::uint8_t> bytes) {
         return unsupported((std::uint64_t{1} << 32) + frame[0],
                            "Unsupported client frame " + std::to_string(frame[0]));
     }
+  } catch (const DisconnectError& error) {
+    disconnect();
+    if (!error.send_frame) {
+      return {{}, true, error.what(), false, true};
+    }
+    ++sent_;
+    return {{codec_.encode_server(wire::rejection_frame(error.code))},
+            true,
+            error.what(),
+            false,
+            error.code != wire::disconnect_reason::protocol_error};
   } catch (const std::exception& error) {
     disconnect();
     ++sent_;
@@ -316,10 +467,16 @@ Result Session::identify(const Bytes& frame) {
        state_->banned_request_strikes >= 3)) {
     const auto reject_token = state_->connection_token;
     if (state_->connections.empty()) {
-      sessions_.sessions_.erase(reject_token);
+      sessions_.erase_session(reject_token);
     }
     state_.reset();
-    return {{}, true, "Banned spammer account"};
+    closed_ = true;
+    ++sent_;
+    return {{codec_.encode_server(wire::rejection_frame(wire::disconnect_reason::banned))},
+            true,
+            "Banned spammer account",
+            false,
+            true};
   }
   const bool was_disconnected = resuming && state_->connections.empty();
   const auto now = std::chrono::steady_clock::now();
@@ -341,8 +498,7 @@ Result Session::identify(const Bytes& frame) {
     }
   }
   if (was_disconnected) {
-    sessions_.session_expiries_.erase(
-        {state_->last_seen + limits::session_expiry, state_->connection_token});
+    sessions_.cancel_expiry(*state_);
   }
   state_->last_seen = now;
   sync_world();
@@ -477,6 +633,20 @@ Result Session::notice(std::string message) {
   flush_reliable(result.frames);
   sent_ += result.frames.size();
   return result;
+}
+
+Result Session::reject(std::uint32_t reason, std::string log_reason) {
+  const bool orderly = reason != wire::disconnect_reason::protocol_error;
+  if (closed_) {
+    return {{}, true, std::move(log_reason), false, orderly};
+  }
+  disconnect();
+  ++sent_;
+  return {{codec_.encode_server(wire::rejection_frame(reason))},
+          true,
+          std::move(log_reason),
+          false,
+          orderly};
 }
 
 void Session::queue_reliable(std::span<const wire::ReliableCommand> commands) {

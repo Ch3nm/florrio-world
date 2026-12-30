@@ -298,12 +298,16 @@ export async function startWorldHost({
       socket.resume();
     });
     upstreamSockets.add(upstream);
-    upstream.on('close', () => {
+    upstream.on('close', (hadError) => {
       upstreamSockets.delete(upstream);
-      socket.destroy();
+      if (hadError) socket.destroy();
+      else socket.end();
     });
     upstream.on('error', () => upstream.destroy());
-    socket.on('close', () => upstream.destroy());
+    socket.on('close', (hadError) => {
+      if (hadError) upstream.destroy();
+      else upstream.end();
+    });
   });
   await new Promise((resolve, reject) => {
     server.once('error', reject);

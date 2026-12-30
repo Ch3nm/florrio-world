@@ -6,7 +6,7 @@
 
 namespace florr::app::limits {
 
-inline constexpr std::size_t maximum_sessions = 1024;
+inline constexpr std::size_t maximum_sessions = 4096;
 inline constexpr auto session_expiry = std::chrono::minutes(5);
 inline constexpr std::size_t maximum_reliable_commands = 1024;
 inline constexpr std::size_t maximum_reliable_bytes = 256 * 1024;

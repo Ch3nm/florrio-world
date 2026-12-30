@@ -499,8 +499,26 @@ Result Session::resume_world() {
     // ticks and in commit order. The native reader skips an already-read
     // tick, including when the previous publisher delivered it before its
     // receipt arrived. A new tick for an old record would apply it twice.
+    // Guard against replaying a backlog that would overflow the socket's
+    // outgoing queue and trap MultiStream in a 6-second reconnect loop.
     std::vector<Bytes> replay;
-    if (state_->last_confirmed_tick >= 1 && !state_->pending.empty()) {
+    bool replay_fits = state_->last_confirmed_tick >= 1 && !state_->pending.empty() &&
+                       reliable.size() + state_->pending.size() + 1 <=
+                           limits::maximum_outgoing_frames / 2;
+    if (replay_fits) {
+      std::size_t estimated_bytes = 0;
+      for (const auto& frame : reliable) estimated_bytes += frame.size();
+      for (const auto& entry : state_->pending) {
+        estimated_bytes += 32 + entry.deleted.size() * 4;
+        for (const auto& record : entry.records) estimated_bytes += record.size();
+        for (const auto& command : entry.commands) estimated_bytes += command.size();
+        if (estimated_bytes > limits::maximum_outgoing_queue_bytes / 2) {
+          replay_fits = false;
+          break;
+        }
+      }
+    }
+    if (replay_fits) {
       for (const auto& entry : state_->pending) {
         replay.push_back(wire::snapshot_frame(state_->epoch, entry.tick, state_->request_ack,
                                               entry.deleted, entry.records, entry.commands));
@@ -610,9 +628,7 @@ Result Session::tick_projection(const store::PublishProfiles& profiles, bool& ne
     return {};
   }
   if (state_->access.revoked()) {
-    disconnect();
-    ++sent_;
-    return {{codec_.encode_server(wire::rejection_frame())}, true, "Account token was reset"};
+    return reject(wire::disconnect_reason::invalid_token, "Account token was reset");
   }
   if (!sessions_.current(state_)) {
     // A replaced document stays connected but read-only. It still receives
@@ -734,7 +750,7 @@ void Sessions::publish(std::span<Publication> batch, const PublishOptions& optio
       if (session.evicted()) {
         session.connection_ = 0;
         session.closed_ = true;
-        item.result = {{}, true, "Evicted stale session connection"};
+        item.result = {{}, true, "Evicted stale session connection", false, true};
         continue;
       }
       if (session.identified_ && !session.closed_) session.update_ban();
