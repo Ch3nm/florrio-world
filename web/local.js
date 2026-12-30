@@ -2042,6 +2042,9 @@
         if (n) memberNameMap.set(n.toLowerCase(), n);
       }
       leaderNameLower = guildState.leaderName.toLowerCase();
+      window.__worldGuildOfficerCanLeave = Boolean(
+        guildState.inGuild && guildState.isOfficer && !guildState.isLeader,
+      );
     };
 
     async function refreshGuildState(force = false) {
@@ -2049,7 +2052,10 @@
       const now = performance.now();
       if (!force && now - lastFetchAt < 1500) return;
       const token = readToken();
-      if (!token) return;
+      if (!token) {
+        window.__worldGuildOfficerCanLeave = false;
+        return;
+      }
       lastFetchAt = now;
       fetchInFlight = true;
       try {
@@ -2065,6 +2071,17 @@
         fetchInFlight = false;
       }
     }
+    let lastLeavePredicateAt = -Infinity;
+    window.__worldGuildOfficerCanLeave = false;
+    window.__worldRefreshGuildState = (force = false) => {
+      const now = performance.now();
+      const justWoke = now - lastLeavePredicateAt > 500;
+      lastLeavePredicateAt = now;
+      const panelVisible = lastGuildHeader !== null && now - lastGuildHeader.time <= 500;
+      if (force || !guildStateLoaded || justWoke || panelVisible) {
+        void refreshGuildState(Boolean(force || justWoke));
+      }
+    };
 
     let pendingGuildPage = null;
     async function requestGuildPage(targetPage) {
@@ -2178,34 +2195,6 @@
       } catch {}
     }
 
-    let leavePostInFlight = false;
-    let officerLeaveConfirmUntil = 0;
-    async function requestLeaveGuild() {
-      if (leavePostInFlight || typeof window.fetch !== 'function') return;
-      const token = readToken();
-      if (!token) return;
-      leavePostInFlight = true;
-      officerLeaveConfirmUntil = 0;
-      try {
-        const resp = await window.fetch('/world/accounts/guild-ui', {
-          method: 'POST',
-          headers: {
-            Authorization: 'Bearer ' + token,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ action: 'leave' }),
-          cache: 'no-store',
-          credentials: 'omit',
-          referrerPolicy: 'no-referrer',
-        });
-        if (resp.ok) applyGuildState(await resp.json());
-      } catch {}
-      finally {
-        leavePostInFlight = false;
-        lastFetchAt = performance.now();
-      }
-    }
-
     let reentrant = false;
     let pointerX = -1;
     let pointerY = -1;
@@ -2213,7 +2202,6 @@
     let cursorForced = false;
     let prevBtnRect = null;
     let nextBtnRect = null;
-    let officerLeaveBtnRect = null;
     let officerBtnRects = [];
     let lastGuildHeader = null;
     let lastScrollBox = null;
@@ -2685,75 +2673,8 @@
       lastFooterHeader = lastGuildHeader;
       const overOfficer = drawOfficerToggleButtons(ctx, leaveBox, now);
       const overPager = drawPagerControls(ctx, lastGuildHeader.cx, leaveBox.cy, lastGuildHeader.fontSize, now, leaveBox.left);
-      let overOfficerLeave = false;
-      if (guildState.inGuild && guildState.isOfficer && !guildState.isLeader) {
-        const padX = Math.max(10 * u, leaveBox.height * 0.65);
-        const padY = Math.max(5 * u, leaveBox.height * 0.35);
-        const btnLeft = leaveBox.left - padX;
-        const btnTop = leaveBox.top - padY;
-        const btnW = Math.max(leaveBox.width + padX * 2, 54 * u);
-        const btnH = Math.max(leaveBox.height + padY * 2, 24 * u);
-        officerLeaveBtnRect = {
-          left: btnLeft,
-          top: btnTop,
-          right: btnLeft + btnW,
-          bottom: btnTop + btnH,
-          enabled: !leavePostInFlight,
-          time: now,
-        };
-        overOfficerLeave = pointerOnCanvas && officerLeaveBtnRect.enabled &&
-          pointerX >= officerLeaveBtnRect.left && pointerX <= officerLeaveBtnRect.right &&
-          pointerY >= officerLeaveBtnRect.top && pointerY <= officerLeaveBtnRect.bottom;
-        const confirming = officerLeaveConfirmUntil > now;
-        const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
-        if (alpha > 0.01) {
-          reentrant = true;
-          sharedCanvasPath.enterReentrant();
-          try {
-            ctx.save();
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.globalAlpha = alpha;
-            const btnR = Math.max(4, 5 * u);
-            drawRoundedPath(ctx, btnLeft, btnTop, btnW, btnH, btnR);
-            ctx.fillStyle = confirming
-              ? (overOfficerLeave ? '#ff5555' : '#e53e3e')
-              : (overOfficerLeave ? '#e06d6d' : '#c85a5a');
-            ctx.fill();
-            ctx.clip();
-            ctx.lineWidth = Math.max(4, 6 * u);
-            ctx.lineJoin = 'round';
-            ctx.strokeStyle = confirming ? '#a82222' : '#9c4040';
-            ctx.stroke();
-            ctx.restore();
-            ctx.save();
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.globalAlpha = alpha;
-            const fontSize = Math.max(10, Math.round(leaveBox.height * 0.88));
-            ctx.font = `700 ${fontSize}px Game, Ubuntu, Microsoft YaHei, sans-serif`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.lineJoin = 'round';
-            ctx.miterLimit = 2;
-            ctx.lineWidth = Math.max(1.8, fontSize * 0.22);
-            ctx.strokeStyle = '#000000';
-            ctx.fillStyle = '#ffffff';
-            const leaveText = confirming
-              ? (activeGuildLang === 'zh_CN' ? '确认退出?' : activeGuildLang === 'zh_TW' ? '確認退出?' : 'Confirm?')
-              : (activeGuildLang === 'zh_CN' ? '退出' : activeGuildLang === 'zh_TW' ? '離開' : 'Leave');
-            ctx.strokeText(leaveText, btnLeft + btnW / 2, btnTop + btnH / 2 + 0.5 * u);
-            ctx.fillText(leaveText, btnLeft + btnW / 2, btnTop + btnH / 2 + 0.5 * u);
-            ctx.restore();
-          } finally {
-            reentrant = false;
-            sharedCanvasPath.leaveReentrant();
-          }
-        }
-      } else {
-        officerLeaveBtnRect = null;
-        officerLeaveConfirmUntil = 0;
-      }
       if (ctx.canvas?.style) {
-        if (overOfficer || overPager || overOfficerLeave) {
+        if (overOfficer || overPager) {
           ctx.canvas.style.cursor = 'pointer';
           cursorForced = true;
         } else if (cursorForced) {
@@ -2948,7 +2869,7 @@
           const now = performance.now();
           canvasHooks.wakePanelHooks(now);
           activeGuildLang = headerMatch.lang;
-          void refreshGuildState();
+          void refreshGuildState(!lastGuildHeader || now - lastGuildHeader.time > 500);
           if (guildState.inGuild && guildState.totalMembers > 0) {
             const fontSize = parseFontSize(ctx.font);
             const box = measureBox(ctx, trimmed, x, y, fontSize);
@@ -3330,7 +3251,7 @@
         if (entry.kind === 'members-header') {
           canvasHooks.wakePanelHooks(now);
           activeGuildLang = entry.headerMatch.lang;
-          void refreshGuildState();
+          void refreshGuildState(!lastGuildHeader || now - lastGuildHeader.time > 500);
           if (guildState.inGuild && guildState.totalMembers > 0) {
             const replacement = entry.headerMatch.format(guildState.totalMembers, guildState.maxMembers);
             const drawn = drawStyledReplacement(
@@ -3419,11 +3340,8 @@
       const touch = event.type === 'touchstart' || event.type === 'touchend' || event.pointerType === 'touch';
       const hitPrev = hitBtn(prevBtnRect, pt.x, pt.y, touch);
       const hitNext = !hitPrev && hitBtn(nextBtnRect, pt.x, pt.y, touch);
-      const hitOfficerLeave = !hitPrev && !hitNext &&
-        guildState.inGuild && guildState.isOfficer && !guildState.isLeader &&
-        hitBtn(officerLeaveBtnRect, pt.x, pt.y, touch);
       let hitOfficer = null;
-      if (!hitPrev && !hitNext && !hitOfficerLeave && officerBtnRects.length > 0) {
+      if (!hitPrev && !hitNext && officerBtnRects.length > 0) {
         for (let i = 0; i < officerBtnRects.length; ++i) {
           if (hitBtn(officerBtnRects[i], pt.x, pt.y, touch)) {
             hitOfficer = officerBtnRects[i];
@@ -3431,7 +3349,7 @@
           }
         }
       }
-      if (!hitPrev && !hitNext && !hitOfficerLeave && !hitOfficer) return;
+      if (!hitPrev && !hitNext && !hitOfficer) return;
       const now = performance.now();
       let shouldTrigger = false;
       if (event.type === 'pointerdown') {
@@ -3444,13 +3362,6 @@
         lastPressAt = now;
         if (hitPrev && prevBtnRect?.enabled) void requestGuildPage(guildState.page - 1);
         else if (hitNext && nextBtnRect?.enabled) void requestGuildPage(guildState.page + 1);
-        else if (hitOfficerLeave && officerLeaveBtnRect?.enabled) {
-          if (officerLeaveConfirmUntil > now) {
-            void requestLeaveGuild();
-          } else {
-            officerLeaveConfirmUntil = now + 4000;
-          }
-        }
         else if (hitOfficer && hitOfficer.enabled) void requestSetOfficer(hitOfficer.name, !hitOfficer.isOfficer);
       }
       if (typeof event.preventDefault === 'function') event.preventDefault();
