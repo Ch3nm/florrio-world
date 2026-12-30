@@ -67,6 +67,10 @@ void WorldInstance::resolve_contacts(double dt, const TickTasks& tasks) {
       if (!second || !second->alive || second == first) return;
       const auto* target = profile(second->id);
       if (!target || (!player_side && target->kind == EntityKind::player)) return;
+      if ((first_profile->kind == EntityKind::player && is_admin_uncollidable(first_profile->owner)) ||
+          (target->kind == EntityKind::player && is_admin_uncollidable(target->owner))) {
+        return;
+      }
       // Summons can request a squad callback before the geometry test. Keep
       // that order even for a near miss. All other sweeps are read-only.
       if (source.deferred_sweep() ||

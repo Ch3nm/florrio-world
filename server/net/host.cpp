@@ -17,6 +17,7 @@
 #include <boost/beast.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -109,6 +110,7 @@ struct Host {
   asio::io_context io{1};
   tcp::acceptor listener;
   florr::store::Guests guests;
+  std::unique_ptr<florr::core::ActivityLog> activity_log;
   florr::world::WorldInstance world;
   florr::app::WorldRouter router;
   florr::app::Sessions sessions;
@@ -132,6 +134,11 @@ struct Host {
   florr::app::TimingWindow freeze_timings, control_timings, callback_wait_timings;
   florr::app::TimingWindow snapshot_release_timings;
   florr::app::TimingWindow boundary_wait_timings;
+  florr::app::TimingWindow social_finish_timings, boundary_drain_timings;
+  std::deque<florr::app::OverBudgetSpike> recent_spikes;
+  double last_drain_ms{}, last_max_boundary_wait_ms{};
+  std::size_t last_drain_actions{};
+  double last_publish_ms{}, last_control_ms{}, last_freeze_ms{};
   std::size_t boundary_queue_peak{};
   const florr::app::StartupIdentity& startup;
   florr::core::Intervals intervals;
@@ -175,6 +182,14 @@ struct Host {
         world_timer(io), cpu_timer(io), lifecycle_timer(io), startup(startup),
         intervals(startup.intervals), origin(std::move(origin)) {
     pipeline_enabled = pipeline;
+    if (!startup.rift && !database.empty() && database != ":memory:") {
+      florr::core::ActivityLog::Config log_cfg;
+      log_cfg.directory = database.parent_path() / "activity-logs";
+      log_cfg.retention_days = 14;
+      log_cfg.aggregation_window_ms = 10000;
+      activity_log = std::make_unique<florr::core::ActivityLog>(std::move(log_cfg));
+      sessions.set_activity_log(activity_log.get());
+    }
     if (startup.rift) {
       rift_signer = std::make_unique<florr::auth::RiftRewardSigner>(
           environment("WORLD_RIFT_PRIVATE_KEY"));
@@ -244,7 +259,10 @@ struct Host {
     }
     const auto queued = std::chrono::steady_clock::now();
     boundary_actions.emplace_back([this, queued, action = std::move(action)] {
-      boundary_wait_timings.record(std::chrono::steady_clock::now() - queued);
+      const auto waited = std::chrono::steady_clock::now() - queued;
+      boundary_wait_timings.record(waited);
+      const double wait_ms = std::chrono::duration<double, std::milli>(waited).count();
+      if (wait_ms > last_max_boundary_wait_ms) last_max_boundary_wait_ms = wait_ms;
       action();
     });
     boundary_queue_peak = std::max(boundary_queue_peak, boundary_actions.size());
@@ -259,11 +277,20 @@ struct Host {
     }
   }
   void drain_boundary() {
+    const auto drain_start = std::chrono::steady_clock::now();
+    last_max_boundary_wait_ms = 0;
+    const std::size_t action_count = boundary_actions.size() + pending_frames.size();
     retry_frames();
     while (!boundary_actions.empty()) {
       auto action = std::move(boundary_actions.front());
       boundary_actions.pop_front();
       action();
+    }
+    const auto drain_end = std::chrono::steady_clock::now();
+    last_drain_actions = action_count;
+    last_drain_ms = std::chrono::duration<double, std::milli>(drain_end - drain_start).count();
+    if (action_count > 0) {
+      boundary_drain_timings.record(drain_end - drain_start, drain_end);
     }
   }
   void finish() {
@@ -371,7 +398,11 @@ struct Host {
     encoding_timings.record(sessions.phases.encoding, publish_end);
     freeze_timings.record(sessions.phases.freeze, publish_end);
     snapshot_release_timings.record(sessions.phases.snapshot_release, publish_end);
+    social_finish_timings.record(sessions.phases.social_finish, publish_end);
     control_timings.record(sessions.phases.publish_control, publish_end);
+    last_publish_ms = std::chrono::duration<double, std::milli>(publish_end - publish_start).count();
+    last_control_ms = std::chrono::duration<double, std::milli>(sessions.phases.publish_control).count();
+    last_freeze_ms = std::chrono::duration<double, std::milli>(sessions.phases.freeze).count();
   }
   void launch_simulation(asio::steady_timer::time_point deadline) {
     if (finishing) return;
@@ -432,9 +463,66 @@ struct Host {
         }
       }});
     }
+    const auto cycle_end = std::chrono::steady_clock::now();
     loop_timings.record_pipeline_cycle({timing.started, timing.finished, timing.collected, tick_end,
-                                        drained, std::chrono::steady_clock::now(),
+                                        drained, cycle_end,
                                         timing.callback_wait, pending_frames.size()});
+    const double step_budget_ms = static_cast<double>(intervals.simulation_step) / 1e6;
+    const double cycle_ms = std::chrono::duration<double, std::milli>(cycle_end - timing.started).count();
+    const double tick_ms = std::chrono::duration<double, std::milli>(tick_end - timing.started).count();
+    if (cycle_ms > step_budget_ms || tick_ms > step_budget_ms ||
+        last_max_boundary_wait_ms > step_budget_ms || last_drain_ms > 8.0) {
+      florr::app::OverBudgetSpike spike;
+      spike.ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+      spike.trigger = tick_ms > step_budget_ms                     ? "tick"
+                      : last_max_boundary_wait_ms > step_budget_ms ? "boundary_wait"
+                      : last_drain_ms > 8.0                        ? "boundary_drain"
+                                                                   : "cycle";
+      spike.cycle_ms = cycle_ms;
+      spike.tick_ms = tick_ms;
+      spike.publish_ms = last_publish_ms;
+      spike.control_ms = last_control_ms;
+      spike.freeze_ms = last_freeze_ms;
+      spike.boundary_drain_ms = last_drain_ms;
+      spike.max_boundary_wait_ms = last_max_boundary_wait_ms;
+      spike.callback_wait_ms =
+          std::chrono::duration<double, std::milli>(timing.callback_wait).count();
+      spike.database_ms =
+          std::chrono::duration<double, std::milli>(sessions.phases.database).count();
+      spike.boundary_actions = last_drain_actions;
+      spike.deferred_frames = pending_frames.size();
+      spike.online_players = sessions.online_identities().size();
+      for (const auto& [route, instance] : router.worlds()) {
+        if (!instance) continue;
+        if (route.starts_with("mound-")) ++spike.active_mounds;
+        const auto& bd = instance->last_step_breakdown();
+        spike.total_entities += bd.entities;
+        spike.total_mobs += bd.wild_mobs;
+        spike.total_drops += bd.drops;
+        if (bd.total_ms > spike.slowest_map_ms) {
+          spike.slowest_map = route;
+          spike.slowest_map_ms = bd.total_ms;
+          const std::array<std::pair<const char*, double>, 7> sub{{
+              {"inputs", bd.inputs_ms},
+              {"petals", bd.petals_ms},
+              {"mobs", bd.mobs_ms},
+              {"projectiles", bd.projectiles_ms},
+              {"contacts", bd.contacts_ms},
+              {"drops", bd.drops_ms},
+              {"spawning", bd.spawning_ms},
+          }};
+          const auto best = std::max_element(
+              sub.begin(), sub.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+          spike.slowest_map_phase = best->first;
+          spike.slowest_map_phase_ms = best->second;
+        }
+      }
+      if (recent_spikes.size() >= 30) recent_spikes.pop_front();
+      recent_spikes.push_back(std::move(spike));
+    }
+    last_publish_ms = last_control_ms = last_freeze_ms = 0;
     sessions.phases = {};
     if (!scheduled) {
       if (manual_clock) schedule_world(std::max(next_deadline(), std::chrono::steady_clock::now()));
@@ -812,7 +900,8 @@ void Host::configure_server_lifecycle() {
     sessions.broadcast_notice("[系统] 计划中的服务器" + action + "已被管理员取消。", {100, 230, 120});
     return true;
   };
-  hooks.kick_account = [this](florr::core::AccountId account, std::string_view reason) -> std::size_t {
+  hooks.kick_account = [this](florr::core::AccountId account, std::string_view reason,
+                              std::uint32_t disconnect_code) -> std::size_t {
     const auto snapshot = connections;
     std::vector<std::shared_ptr<Connection>> targets;
     std::shared_ptr<Connection> primary;
@@ -828,8 +917,7 @@ void Host::configure_server_lifecycle() {
     for (const auto& connection : targets) {
       connection->close_code = websocket::close_code::normal;
       if (connection == primary) {
-        connection->deliver(connection->app.reject(
-            florr::wire::disconnect_reason::kicked, std::string(reason)));
+        connection->deliver(connection->app.reject(disconnect_code, std::string(reason)));
       } else {
         connection->deliver({{}, true, std::string(reason), false, true});
       }
@@ -862,8 +950,9 @@ void Connection::start() {
             (self->host.origin.empty() || request[http::field::origin] == self->host.origin)) {
           self->latency = latency;
           const auto client_ip = extract_client_ip(beast::get_lowest_layer(self->ws).socket(), request);
-          if (!latency && !client_ip.empty()) {
-            self->app.set_client_ip(client_ip);
+          const std::string client_ua(request[http::field::user_agent]);
+          if (!latency) {
+            self->app.set_client_meta(client_ip, client_ua);
           }
           beast::get_lowest_layer(self->ws).expires_never();
           // Enable WebSocket keepalive pings with a short idle timeout so
@@ -1085,12 +1174,24 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
             phases.publish_control = host.control_timings.summarize(publish, now);
             phases.freeze = host.freeze_timings.summarize(publish, now);
             phases.snapshot_release = host.snapshot_release_timings.summarize(publish, now);
+            phases.social_finish = host.social_finish_timings.summarize(publish, now);
+            phases.boundary_drain = host.boundary_drain_timings.summarize(step, now);
             phases.callback_wait = host.callback_wait_timings.summarize(step, now);
             phases.boundary_wait = host.boundary_wait_timings.summarize(step, now);
             phases.snapshot_worlds = host.sessions.snapshot_storage.worlds;
             phases.snapshot_entities = host.sessions.snapshot_storage.entities;
             phases.snapshot_bytes = host.sessions.snapshot_storage.bytes;
             phases.boundary_queue_peak = host.boundary_queue_peak;
+            for (const auto& [route, instance] : host.router.worlds()) {
+              if (!instance) continue;
+              if (route.starts_with("mound-")) ++phases.active_mounds;
+              const auto& bd = instance->last_step_breakdown();
+              phases.map_diagnostics.push_back(
+                  {route, bd.inputs_ms, bd.petals_ms, bd.mobs_ms, bd.projectiles_ms,
+                   bd.contacts_ms, bd.drops_ms, bd.spawning_ms, bd.total_ms, bd.players,
+                   bd.wild_mobs, bd.drops, bd.projectiles, bd.entities});
+            }
+            phases.recent_spikes.assign(host.recent_spikes.rbegin(), host.recent_spikes.rend());
             return florr::app::performance_record(
                 {host.router.simulation_threads(), host.router.worker_threads(),
                  host.cpu_usage.usage(), host.pipeline_enabled && !host.manual_clock},
@@ -1099,6 +1200,15 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
                 host.loop_timings.summarize(step, now), phases);
           });
       self->respond(result.status, std::move(result.body));
+      if (method != "GET" && method != "HEAD" && result.status < 400) {
+        const auto client_ip = extract_client_ip(beast::get_lowest_layer(self->ws).socket(), request);
+        const std::string_view client_ua = request[http::field::user_agent];
+        self->host.sessions.log_raw_activity(
+            "admin_api", {}, {}, client_ip, client_ua, {},
+            "{\"method\":" + florr::core::quote_json(method) +
+                ",\"path\":" + florr::core::quote_json(path) +
+                ",\"status\":" + std::to_string(result.status) + "}");
+      }
     } catch (const std::exception&) {
       self->respond(503, "{\"error\":\"admin-unavailable\"}");
     }
@@ -1110,8 +1220,12 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
       return;
     }
     ++self->host.account_requests;
+    const auto client_ip = extract_client_ip(beast::get_lowest_layer(self->ws).socket(), request);
+    const std::string client_ua(request[http::field::user_agent]);
+    const std::string route_copy(path);
     // Password derivation must never block world simulation or socket I/O.
-    asio::post(self->host.account_workers, [self, method, target, type]() {
+    asio::post(self->host.account_workers, [self, method, target, type, client_ip, client_ua,
+                                            route_copy]() {
       florr::net::AccountResponse result;
       try {
         auto& host = self->host;
@@ -1122,8 +1236,20 @@ void Connection::dispatch_request(std::chrono::steady_clock::time_point retry_un
       } catch (const std::exception&) {
         result = {503, "{\"error\":\"account-unavailable\"}"};
       }
-      asio::post(self->host.io, [self, result = std::move(result)]() mutable {
+      asio::post(self->host.io, [self, result = std::move(result), client_ip, client_ua,
+                                 route_copy]() mutable {
         --self->host.account_requests;
+        if (result.status < 400 &&
+            (route_copy == "/world/accounts/register" || route_copy == "/world/accounts/token" ||
+             route_copy == "/world/accounts/reset-password")) {
+          self->host.sessions.log_raw_activity(
+              route_copy == "/world/accounts/register"        ? "register"
+              : route_copy == "/world/accounts/token"         ? "account_login"
+                                                              : "reset_password",
+              {}, {}, client_ip, client_ua, {},
+              "{\"path\":" + florr::core::quote_json(route_copy) +
+                  ",\"status\":" + std::to_string(result.status) + "}");
+        }
         if (!self->stopped) {
           self->respond(result.status, std::move(result.body));
         }

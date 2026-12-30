@@ -551,6 +551,57 @@ SocialResult Guests::set_guild_motd(const std::string& actor, const std::string&
   });
 }
 
+GuildMergeResult Guests::merge_guilds(const std::string& target_leader,
+                                      const std::string& source_leader) {
+  GuildMergeResult result;
+  if (memory_) {
+    result.error = SocialError::not_in_guild;
+    return result;
+  }
+  if (target_leader == source_leader) {
+    result.error = SocialError::target_self;
+    return result;
+  }
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  const auto target = read_guild(db_, member_guild(db_, target_leader));
+  const auto source = read_guild(db_, member_guild(db_, source_leader));
+  if (!target || !source) {
+    result.error = SocialError::not_in_guild;
+    return result;
+  }
+  if (target->leader != target_leader || source->leader != source_leader) {
+    result.error = SocialError::must_be_leader;
+    return result;
+  }
+  if (target->id == source->id) {
+    result.error = SocialError::already_in_guild;
+    return result;
+  }
+  if (target->members.size() + source->members.size() > limits::maximum_guild_members) {
+    result.error = SocialError::guild_full;
+    return result;
+  }
+  result.target_guild_name = target->name;
+  result.target_guild_tag = target->tag;
+  result.source_guild_name = source->name;
+  result.source_guild_tag = source->tag;
+  result.migrated_accounts.reserve(source->members.size());
+  for (const auto& member : source->members) {
+    result.migrated_accounts.push_back(member.account);
+  }
+  // Remove source guild officers & pending invites first so foreign key constraints
+  // remain satisfied while migrating all source members into the target guild.
+  run(db_, "DELETE FROM guild_officers WHERE guild_id=?1", source->id);
+  run(db_, "DELETE FROM guild_invites WHERE guild_id=?1", source->id);
+  run(db_, "UPDATE guild_members SET guild_id=?1 WHERE guild_id=?2", target->id, source->id);
+  run(db_, "DELETE FROM guilds WHERE id=?1", source->id);
+  transaction.commit();
+  ++guild_revision_;
+  result.committed = true;
+  return result;
+}
+
 std::vector<std::string> Guests::blocked_accounts(const std::string& actor) const {
   if (memory_) return {};
   std::lock_guard lock(mutex_);

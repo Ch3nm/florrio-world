@@ -128,7 +128,7 @@ void Sessions::configure_rewards(world::WorldInstance& instance) {
   }
   instance.set_forged_unique_types(forged_unique_types_);
   instance.set_reward_batches(
-      [this, pending = std::shared_future<void>{}](auto defeats) mutable -> std::optional<bool> {
+      [this, &instance, pending = std::shared_future<void>{}](auto defeats) mutable -> std::optional<bool> {
         CallbackTimer timer{phases.database, "defeat", defeats.size()};
         try {
           if (!reward_executor_) {
@@ -145,26 +145,50 @@ void Sessions::configure_rewards(world::WorldInstance& instance) {
             std::exchange(pending, {}).get();
           }
           refresh_levels(defeats);
+          if (activity_log_ && activity_log_->enabled()) {
+            const auto& map_id = instance.map().map_id();
+            for (const auto& defeat : defeats) {
+              log_km_activity(defeat.account, map_id, world::client_mob(defeat.kind),
+                              static_cast<int>(world::client_rarity(defeat.rarity)),
+                              defeat.experience);
+            }
+          }
           return true;
         } catch (const std::exception&) {
           return false;
         }
       },
-      [this, pending = std::shared_future<std::vector<bool>>{}](auto pickups) mutable
+      [this, &instance, pending = std::shared_future<std::vector<bool>>{}](auto pickups) mutable
           -> std::optional<std::vector<bool>> {
         CallbackTimer timer{phases.database, "pickup", pickups.size()};
         if (rift_mode()) return rift_pickups(pickups);
-        if (!reward_executor_) return rewards_.claim_pickups(pickup_claims(pickups), rules_version_);
-        const bool submitted = !pending.valid();
-        if (submitted) {
-          pending = submit_reward(reward_executor_, "pickup", pickups.size(),
-                                  [claims = pickup_claims(pickups), rules = rules_version_](
-                                      store::Guests& writer) {
-                                    return writer.claim_pickups(claims, rules);
-                                  });
+        std::vector<bool> claimed;
+        if (!reward_executor_) {
+          claimed = rewards_.claim_pickups(pickup_claims(pickups), rules_version_);
+        } else {
+          const bool submitted = !pending.valid();
+          if (submitted) {
+            pending = submit_reward(reward_executor_, "pickup", pickups.size(),
+                                    [claims = pickup_claims(pickups), rules = rules_version_](
+                                        store::Guests& writer) {
+                                      return writer.claim_pickups(claims, rules);
+                                    });
+          }
+          if (!reward_ready(pending, timer, submitted)) return std::nullopt;
+          claimed = std::exchange(pending, {}).get();
         }
-        if (!reward_ready(pending, timer, submitted)) return std::nullopt;
-        return std::exchange(pending, {}).get();
+        if (activity_log_ && activity_log_->enabled()) {
+          const auto& map_id = instance.map().map_id();
+          const auto n = std::min(claimed.size(), pickups.size());
+          for (std::size_t i = 0; i < n; ++i) {
+            if (!claimed[i] || !pickups[i].drop) continue;
+            log_pickup_activity(pickups[i].account, map_id,
+                                world::client_petal(pickups[i].drop->kind),
+                                static_cast<int>(world::client_rarity(pickups[i].drop->rarity)),
+                                static_cast<std::int64_t>(pickups[i].drop->count));
+          }
+        }
+        return claimed;
       });
   instance.set_squad_snapshot_reader([this](core::AccountId account) {
     const auto& snapshot = std::as_const(squad_snapshot_);

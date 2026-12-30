@@ -1336,10 +1336,18 @@ for (const tickPublishPipeline of ['on', 'off']) {
       assert.ok(result.maps.garden.maxMs <= result.tick.maxMs);
       assert.equal(result.databaseCallbacks.samples - before.databaseCallbacks.samples, 10);
       for (const phase of ['aoi', 'snapshotEncoding', 'publishProfileRead', 'worldProjection', 'delivery',
-        'publishControl', 'snapshotFreeze', 'snapshotRelease']) {
+        'publishControl', 'snapshotFreeze', 'snapshotRelease', 'socialFinish']) {
         assert.equal(result[phase].samples - before[phase].samples, 4);
         assert.ok(result[phase].maxMs <= result.publish.maxMs);
       }
+      assert.ok(result.boundaryDrain && result.boundaryDrain.budgetMs === 20 &&
+        Number.isInteger(result.boundaryDrain.samples));
+      assert.equal(typeof result.pipeline.activeMounds, 'number');
+      assert.ok(Array.isArray(result.mapDiagnostics));
+      const gardenDiag = result.mapDiagnostics.find((m) => m.map === 'garden');
+      assert.ok(gardenDiag && Number.isFinite(gardenDiag.mobsMs) && Number.isFinite(gardenDiag.totalMs));
+      assert.ok(Number.isInteger(gardenDiag.entities) && Number.isInteger(gardenDiag.drops));
+      assert.ok(Array.isArray(result.recentSpikes));
       assert.equal(result.tickInterval.samples, before.tickInterval.samples);
       assert.equal(result.scheduleDelay.samples, before.scheduleDelay.samples);
       assert.equal(result.tickInterval.budgetMs, 20);
@@ -1454,6 +1462,7 @@ test('admin expanded ops: server lifecycle, map cleanup, player controls and aut
     // Unauthenticated (401) and non-admin (403) must be rejected on all new routes.
     for (const [route, method, body] of [
       ['server/status', 'GET', undefined],
+      ['activity?limit=20', 'GET', undefined],
       ['server/restart', 'POST', { delaySeconds: 30 }],
       ['server/shutdown', 'POST', { delaySeconds: 30 }],
       ['server/cancel-restart', 'POST', {}],
@@ -1491,6 +1500,18 @@ test('admin expanded ops: server lifecycle, map cleanup, player controls and aut
     assert.ok(status0.uptimeSeconds >= 0);
     assert.equal(status0.scheduled, null);
     assert.ok(status0.maps.some((m) => m.id === 'garden' && m.loaded));
+
+    // Activity log endpoint is enabled, returns retention/window stats and never leaks bearer tokens.
+    const activityRes = await req('activity?limit=50');
+    assert.equal(activityRes.status, 200);
+    const activityText = await activityRes.text();
+    assert.ok(!activityText.includes(admin.token) && !activityText.includes(player.token),
+      'activity log must never leak bearer tokens');
+    const activityJson = JSON.parse(activityText);
+    assert.equal(activityJson.enabled, true);
+    assert.equal(activityJson.stats.retentionDays, 14);
+    assert.equal(activityJson.stats.windowMs, 10000);
+    assert.ok(Array.isArray(activityJson.entries));
 
     // Schedule restart, inspect status, cancel, and verify 409 on duplicate cancel.
     assert.equal((await req('server/restart', { method: 'POST', body: { delaySeconds: 999 } })).status, 400);

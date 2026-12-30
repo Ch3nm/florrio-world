@@ -1960,7 +1960,8 @@
       'Покинуть',
       'Rời',
     ]);
-    const guildSlashCommandRe = /^\/(officer|officers|promote|demote|gkick|guild-page)(?:\s|$)/i;
+    const guildSlashCommandRe =
+      /^\/(officer|officers|promote|demote|gkick|guild-page|guild-leave|gleave|guild-merge|gmerge|guild-merge-accept|gmerge-accept|guild-merge-decline|gmerge-decline|guild-merge-cancel|gmerge-cancel)(?:\s|$)/i;
 
     const matchMembersHeader = (text) => {
       for (let i = 0; i < memberHeaderPatterns.length; ++i) {
@@ -2177,6 +2178,34 @@
       } catch {}
     }
 
+    let leavePostInFlight = false;
+    let officerLeaveConfirmUntil = 0;
+    async function requestLeaveGuild() {
+      if (leavePostInFlight || typeof window.fetch !== 'function') return;
+      const token = readToken();
+      if (!token) return;
+      leavePostInFlight = true;
+      officerLeaveConfirmUntil = 0;
+      try {
+        const resp = await window.fetch('/world/accounts/guild-ui', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ action: 'leave' }),
+          cache: 'no-store',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+        });
+        if (resp.ok) applyGuildState(await resp.json());
+      } catch {}
+      finally {
+        leavePostInFlight = false;
+        lastFetchAt = performance.now();
+      }
+    }
+
     let reentrant = false;
     let pointerX = -1;
     let pointerY = -1;
@@ -2184,6 +2213,7 @@
     let cursorForced = false;
     let prevBtnRect = null;
     let nextBtnRect = null;
+    let officerLeaveBtnRect = null;
     let officerBtnRects = [];
     let lastGuildHeader = null;
     let lastScrollBox = null;
@@ -2655,8 +2685,75 @@
       lastFooterHeader = lastGuildHeader;
       const overOfficer = drawOfficerToggleButtons(ctx, leaveBox, now);
       const overPager = drawPagerControls(ctx, lastGuildHeader.cx, leaveBox.cy, lastGuildHeader.fontSize, now, leaveBox.left);
+      let overOfficerLeave = false;
+      if (guildState.inGuild && guildState.isOfficer && !guildState.isLeader) {
+        const padX = Math.max(10 * u, leaveBox.height * 0.65);
+        const padY = Math.max(5 * u, leaveBox.height * 0.35);
+        const btnLeft = leaveBox.left - padX;
+        const btnTop = leaveBox.top - padY;
+        const btnW = Math.max(leaveBox.width + padX * 2, 54 * u);
+        const btnH = Math.max(leaveBox.height + padY * 2, 24 * u);
+        officerLeaveBtnRect = {
+          left: btnLeft,
+          top: btnTop,
+          right: btnLeft + btnW,
+          bottom: btnTop + btnH,
+          enabled: !leavePostInFlight,
+          time: now,
+        };
+        overOfficerLeave = pointerOnCanvas && officerLeaveBtnRect.enabled &&
+          pointerX >= officerLeaveBtnRect.left && pointerX <= officerLeaveBtnRect.right &&
+          pointerY >= officerLeaveBtnRect.top && pointerY <= officerLeaveBtnRect.bottom;
+        const confirming = officerLeaveConfirmUntil > now;
+        const alpha = Number.isFinite(ctx.globalAlpha) ? Math.max(0, Math.min(1, ctx.globalAlpha)) : 1;
+        if (alpha > 0.01) {
+          reentrant = true;
+          sharedCanvasPath.enterReentrant();
+          try {
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.globalAlpha = alpha;
+            const btnR = Math.max(4, 5 * u);
+            drawRoundedPath(ctx, btnLeft, btnTop, btnW, btnH, btnR);
+            ctx.fillStyle = confirming
+              ? (overOfficerLeave ? '#ff5555' : '#e53e3e')
+              : (overOfficerLeave ? '#e06d6d' : '#c85a5a');
+            ctx.fill();
+            ctx.clip();
+            ctx.lineWidth = Math.max(4, 6 * u);
+            ctx.lineJoin = 'round';
+            ctx.strokeStyle = confirming ? '#a82222' : '#9c4040';
+            ctx.stroke();
+            ctx.restore();
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.globalAlpha = alpha;
+            const fontSize = Math.max(10, Math.round(leaveBox.height * 0.88));
+            ctx.font = `700 ${fontSize}px Game, Ubuntu, Microsoft YaHei, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.lineJoin = 'round';
+            ctx.miterLimit = 2;
+            ctx.lineWidth = Math.max(1.8, fontSize * 0.22);
+            ctx.strokeStyle = '#000000';
+            ctx.fillStyle = '#ffffff';
+            const leaveText = confirming
+              ? (activeGuildLang === 'zh_CN' ? '确认退出?' : activeGuildLang === 'zh_TW' ? '確認退出?' : 'Confirm?')
+              : (activeGuildLang === 'zh_CN' ? '退出' : activeGuildLang === 'zh_TW' ? '離開' : 'Leave');
+            ctx.strokeText(leaveText, btnLeft + btnW / 2, btnTop + btnH / 2 + 0.5 * u);
+            ctx.fillText(leaveText, btnLeft + btnW / 2, btnTop + btnH / 2 + 0.5 * u);
+            ctx.restore();
+          } finally {
+            reentrant = false;
+            sharedCanvasPath.leaveReentrant();
+          }
+        }
+      } else {
+        officerLeaveBtnRect = null;
+        officerLeaveConfirmUntil = 0;
+      }
       if (ctx.canvas?.style) {
-        if (overOfficer || overPager) {
+        if (overOfficer || overPager || overOfficerLeave) {
           ctx.canvas.style.cursor = 'pointer';
           cursorForced = true;
         } else if (cursorForced) {
@@ -3322,8 +3419,11 @@
       const touch = event.type === 'touchstart' || event.type === 'touchend' || event.pointerType === 'touch';
       const hitPrev = hitBtn(prevBtnRect, pt.x, pt.y, touch);
       const hitNext = !hitPrev && hitBtn(nextBtnRect, pt.x, pt.y, touch);
+      const hitOfficerLeave = !hitPrev && !hitNext &&
+        guildState.inGuild && guildState.isOfficer && !guildState.isLeader &&
+        hitBtn(officerLeaveBtnRect, pt.x, pt.y, touch);
       let hitOfficer = null;
-      if (!hitPrev && !hitNext && officerBtnRects.length > 0) {
+      if (!hitPrev && !hitNext && !hitOfficerLeave && officerBtnRects.length > 0) {
         for (let i = 0; i < officerBtnRects.length; ++i) {
           if (hitBtn(officerBtnRects[i], pt.x, pt.y, touch)) {
             hitOfficer = officerBtnRects[i];
@@ -3331,7 +3431,7 @@
           }
         }
       }
-      if (!hitPrev && !hitNext && !hitOfficer) return;
+      if (!hitPrev && !hitNext && !hitOfficerLeave && !hitOfficer) return;
       const now = performance.now();
       let shouldTrigger = false;
       if (event.type === 'pointerdown') {
@@ -3344,6 +3444,13 @@
         lastPressAt = now;
         if (hitPrev && prevBtnRect?.enabled) void requestGuildPage(guildState.page - 1);
         else if (hitNext && nextBtnRect?.enabled) void requestGuildPage(guildState.page + 1);
+        else if (hitOfficerLeave && officerLeaveBtnRect?.enabled) {
+          if (officerLeaveConfirmUntil > now) {
+            void requestLeaveGuild();
+          } else {
+            officerLeaveConfirmUntil = now + 4000;
+          }
+        }
         else if (hitOfficer && hitOfficer.enabled) void requestSetOfficer(hitOfficer.name, !hitOfficer.isOfficer);
       }
       if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -5309,8 +5416,10 @@
     const WORLD_SINGLETON_PTR_ADDR = 5440336 + 1396;
     const SINGLETON_OFFERS_OFFSET = 20;
     const SINGLETON_OFFERS_LEN = 30;
-    const REFRESH_INTERVAL_MS = 120000;
-    const FOCUS_MIN_GAP_MS = 15000;
+    const REFRESH_INTERVAL_MS = 20000;
+    const FAILURE_BASE_RETRY_MS = 2000;
+    const FAILURE_MAX_RETRY_MS = 15000;
+    const FOCUS_MIN_GAP_MS = 5000;
     const DEFAULT_CRAFT_CHANCES = [0.64, 0.32, 0.16, 0.08, 0.04, 0.02, 0.01, 0.001];
 
     let originalBasePrices = null;
@@ -5321,9 +5430,13 @@
     let appliedBuffer = null;
     let inFlight = false;
     let disabled = false;
-    let lastFetchAt = 0;
+    let lastSuccessAt = 0;
+    let lastAttemptAt = 0;
+    let consecutiveFailures = 0;
     let lastOffersHash = 0;
     let hasOffersHash = false;
+    let prevWorldActive = 0;
+    let prevPriceInitFlag = 0;
 
     const snapshotOriginals = (floats, doubles) => {
       if (!originalBasePrices) {
@@ -5390,7 +5503,16 @@
       const { HEAPU8: bytes, HEAPF32: floats, HEAPF64: doubles } = runtime;
       if (!bytes || !floats || !doubles || !latestData) return;
       if (bytes.length <= PETAL_PRICE_INIT_FLAG || bytes[PETAL_PRICE_INIT_FLAG] === 0) return;
-      if (appliedVersion === latestData.version && appliedBuffer === bytes.buffer) return;
+      let needsReapply = appliedVersion !== latestData.version || appliedBuffer !== bytes.buffer;
+      if (!needsReapply && latestData.petalMultipliers &&
+          Object.prototype.hasOwnProperty.call(latestData.petalMultipliers, String(SACRIFICE_PETAL_TYPE))) {
+        const expectedSac = Math.fround(Number(latestData.petalMultipliers[String(SACRIFICE_PETAL_TYPE)]));
+        const actualSac = floats[(PETAL_PRICE_BASE_ADDR + SACRIFICE_PETAL_TYPE * PETAL_PRICE_STRIDE) >>> 2];
+        if (Number.isFinite(expectedSac) && expectedSac >= 0 && actualSac !== expectedSac) {
+          needsReapply = true;
+        }
+      }
+      if (!needsReapply) return;
       snapshotOriginals(floats, doubles);
       const bases =
         Array.isArray(latestData.rarityBasePrices) && latestData.rarityBasePrices.length === 4
@@ -5430,22 +5552,45 @@
       const now = typeof performance !== 'undefined' && typeof performance.now === 'function'
         ? performance.now()
         : Date.now();
-      if (minGap > 0 && lastFetchAt > 0 && now - lastFetchAt < minGap) return;
-      if (!force && lastFetchAt > 0 && now - lastFetchAt < REFRESH_INTERVAL_MS) return;
-      if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (minGap > 0 && lastAttemptAt > 0 && now - lastAttemptAt < minGap) return;
+      if (!force) {
+        if (!latestData) {
+          const retryGap = Math.min(
+            FAILURE_MAX_RETRY_MS,
+            FAILURE_BASE_RETRY_MS * Math.pow(2, Math.min(4, consecutiveFailures)),
+          );
+          if (lastAttemptAt > 0 && now - lastAttemptAt < retryGap) return;
+        } else if (lastSuccessAt > 0 && now - lastSuccessAt < REFRESH_INTERVAL_MS) {
+          return;
+        }
+      }
+      if (!force && latestData && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       inFlight = true;
-      lastFetchAt = now;
+      lastAttemptAt = now;
       fetchFn('/world/shop/pricing', { cache: 'no-store' })
-        .then((response) => {
+        .then(async (response) => {
           if (response.status === 404) {
-            disabled = true;
+            try {
+              const body = await response.json();
+              if (body && body.error === 'unknown-route') {
+                disabled = true;
+                return null;
+              }
+            } catch {}
             return null;
           }
           if (!response.ok) return null;
           return response.json();
         })
         .then((payload) => {
-          if (!payload || typeof payload !== 'object') return;
+          if (!payload || typeof payload !== 'object') {
+            consecutiveFailures += 1;
+            return;
+          }
+          consecutiveFailures = 0;
+          lastSuccessAt = typeof performance !== 'undefined' && typeof performance.now === 'function'
+            ? performance.now()
+            : Date.now();
           const version = String(payload.version ?? '') + '|' +
             JSON.stringify(payload.rarityBasePrices ?? []) + '|' +
             JSON.stringify(payload.craftChances ?? []) + '|' +
@@ -5459,7 +5604,9 @@
           applyIfReady();
           syncCraftChanceTable();
         })
-        .catch(() => {})
+        .catch(() => {
+          consecutiveFailures += 1;
+        })
         .finally(() => {
           inFlight = false;
         });
@@ -5503,9 +5650,16 @@
     return function tick() {
       syncCraftChanceTable();
       if (disabled) return;
+      const bytes = runtime.HEAPU8;
+      const active = bytes && bytes.length > WORLD_ACTIVE_ADDR ? bytes[WORLD_ACTIVE_ADDR] : 0;
+      const initFlag = bytes && bytes.length > PETAL_PRICE_INIT_FLAG ? bytes[PETAL_PRICE_INIT_FLAG] : 0;
+      const enteredWorld = active && !prevWorldActive;
+      const justInitialized = initFlag && !prevPriceInitFlag;
+      prevWorldActive = active;
+      prevPriceInitFlag = initFlag;
       applyIfReady();
-      if (pollOffersChanged()) {
-        fetchPricing(true);
+      if (pollOffersChanged() || enteredWorld || (justInitialized && !latestData)) {
+        fetchPricing(true, enteredWorld ? 1000 : 0);
       } else {
         fetchPricing(false);
       }

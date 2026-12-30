@@ -442,6 +442,11 @@ void WorldInstance::update_spawn_areas() {
         }
         auto& value = profiles_.at(entity);
         value.spawn_area = index;
+        if (definition && choice->kind == Mob::termite_mound) {
+          // Wild unentered mounds auto-burst after 5 minutes so unvisited mounds
+          // cannot pile up indefinitely and saturate jungle spawn areas.
+          value.lifetime = elapsed_ + 300.0;
+        }
         ++slot.population;
         ++slot.successful_spawns;
         if (rarity >= Rarity::ultra) {

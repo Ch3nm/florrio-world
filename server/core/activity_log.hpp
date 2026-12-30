@@ -1,0 +1,184 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace florr::core {
+
+struct ParsedUserAgent {
+  std::string browser;
+  std::string os;
+};
+
+[[nodiscard]] ParsedUserAgent parse_user_agent(std::string_view ua);
+[[nodiscard]] std::string format_utc8_iso(std::int64_t unix_ms);
+[[nodiscard]] std::string format_utc8_date(std::int64_t unix_ms);
+
+class ActivityLog {
+ public:
+  enum class Kind : std::uint8_t {
+    discrete,
+    craft,
+    km,
+    pickup,
+  };
+
+  struct Event {
+    std::int64_t ts_ms{};
+    Kind kind{Kind::discrete};
+    std::string event;
+    std::string account;
+    std::string name;
+    std::string ip;
+    std::string ua;
+    std::string map;
+    std::string detail_json;
+    std::uint32_t item_type{};
+    std::int32_t rarity{};
+    std::uint64_t attempts{};
+    std::uint64_t successes{};
+    std::uint64_t consumed{};
+    std::uint64_t produced{};
+    std::uint64_t count{};
+    std::uint64_t xp{};
+    bool force_immediate{};
+  };
+
+  struct Stats {
+    bool enabled{};
+    std::uint64_t written_lines{};
+    std::uint64_t aggregated_events{};
+    std::uint64_t dropped_events{};
+    std::size_t queued{};
+    std::uint32_t retention_days{};
+    std::uint32_t window_ms{};
+    std::string directory;
+    std::string active_file;
+  };
+
+  struct Config {
+    std::filesystem::path directory;
+    std::uint32_t retention_days{14};
+    std::uint32_t aggregation_window_ms{10000};
+    std::size_t max_queue{65536};
+    std::size_t recent_limit{500};
+    bool write_files{true};
+  };
+
+  explicit ActivityLog(Config config);
+  ~ActivityLog();
+
+  ActivityLog(const ActivityLog&) = delete;
+  ActivityLog& operator=(const ActivityLog&) = delete;
+
+  void record(Event event);
+  void flush(bool flush_aggregations = true);
+  [[nodiscard]] std::vector<std::string> recent(std::size_t limit = 100,
+                                                std::string_view account_filter = {},
+                                                std::string_view event_filter = {}) const;
+  [[nodiscard]] Stats stats() const;
+  [[nodiscard]] bool enabled() const { return enabled_; }
+
+ private:
+  struct RecentEntry {
+    std::int64_t ts_ms{};
+    std::string account;
+    std::string event;
+    std::string line;
+  };
+
+  struct CraftKey {
+    std::string account;
+    std::uint32_t type{};
+    std::int32_t rarity{};
+    auto operator<=>(const CraftKey&) const = default;
+  };
+
+  struct CraftAgg {
+    std::int64_t first_ts_ms{};
+    std::int64_t last_ts_ms{};
+    std::string name, ip, ua, map;
+    std::uint64_t attempts{};
+    std::uint64_t successes{};
+    std::uint64_t consumed{};
+    std::uint64_t produced{};
+  };
+
+  struct AccountMapKey {
+    std::string account;
+    std::string map;
+    auto operator<=>(const AccountMapKey&) const = default;
+  };
+
+  struct KmAgg {
+    std::int64_t first_ts_ms{};
+    std::int64_t last_ts_ms{};
+    std::string name, ip, ua;
+    std::uint64_t total_kills{};
+    std::uint64_t total_xp{};
+    std::map<std::pair<std::uint32_t, std::int32_t>, std::uint64_t> mobs;
+  };
+
+  struct PickupAgg {
+    std::int64_t first_ts_ms{};
+    std::int64_t last_ts_ms{};
+    std::string name, ip, ua;
+    std::uint64_t total_stacks{};
+    std::uint64_t total_count{};
+    std::map<std::pair<std::uint32_t, std::int32_t>, std::uint64_t> items;
+  };
+
+  void worker_loop();
+  void process_event(Event&& ev);
+  void flush_expired_aggregations(std::int64_t now_ms, bool force_all);
+  void emit_craft_bucket(const CraftKey& key, const CraftAgg& agg);
+  void emit_km_bucket(const AccountMapKey& key, const KmAgg& agg);
+  void emit_pickup_bucket(const AccountMapKey& key, const PickupAgg& agg);
+  void emit_line(std::int64_t ts_ms, std::string_view event_name, std::string_view account,
+                 std::string_view name, std::string_view ip, std::string_view ua,
+                 std::string_view map, std::string_view detail_json);
+  void ensure_file_for_date(const std::string& date_str, std::int64_t current_day);
+  void prune_old_files(std::int64_t current_day);
+
+  Config config_;
+  bool enabled_{};
+  mutable std::mutex queue_mutex_;
+  std::condition_variable queue_cv_;
+  std::condition_variable flush_cv_;
+  std::deque<Event> queue_;
+  bool stopping_{};
+  std::uint64_t flush_requested_{};
+  bool flush_aggregations_requested_{};
+  std::uint64_t flush_completed_{};
+
+  mutable std::mutex recent_mutex_;
+  std::deque<RecentEntry> recent_;
+  std::string active_file_name_;
+
+  std::atomic<std::uint64_t> written_lines_{0};
+  std::atomic<std::uint64_t> aggregated_events_{0};
+  std::atomic<std::uint64_t> dropped_events_{0};
+
+  std::map<CraftKey, CraftAgg> craft_buckets_;
+  std::map<AccountMapKey, KmAgg> km_buckets_;
+  std::map<AccountMapKey, PickupAgg> pickup_buckets_;
+
+  std::string open_date_;
+  std::ofstream file_;
+  std::thread worker_;
+};
+
+}  // namespace florr::core

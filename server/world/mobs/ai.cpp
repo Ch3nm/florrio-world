@@ -94,7 +94,8 @@ void WorldInstance::update_mobs(double dt, const TickTasks& tasks) {
   std::vector<core::EntityId> expired_summons;
   for (const auto& [entity, value] : profiles_) {
     if (value.kind == EntityKind::mob &&
-        (value.owner.valid() || (value.mob == Mob::tomb && value.health <= 0)) &&
+        (value.owner.valid() || value.mob == Mob::termite_mound ||
+         (value.mob == Mob::tomb && value.health <= 0)) &&
         value.lifetime > 0 &&
         elapsed_ + 1e-9 >= value.lifetime) {
       expired_summons.push_back(entity);

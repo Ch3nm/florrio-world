@@ -139,6 +139,10 @@ void WorldInstance::HealthPass::resolve_hit(Hit hit) {
       (victim.health <= 0 || victim.status.undead(world.elapsed_))) {
     return;
   }
+  if (victim.kind == EntityKind::player && change.amount < 0 &&
+      world.is_admin_invulnerable(victim.owner)) {
+    return;
+  }
   if (victim.kind == EntityKind::mob &&
       ((victim.mob == Mob::tomb && victim.health <= 0) ||
        (change.amount > 0 && (victim.status.undead(world.elapsed_) ||

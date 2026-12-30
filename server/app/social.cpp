@@ -1,6 +1,7 @@
 #include "app/session.hpp"
 #include "app/world_projection.hpp"
 #include "app/world_router.hpp"
+#include "core/json.hpp"
 #include "core/overload.hpp"
 #include "core/text.hpp"
 #include "wire/projection.hpp"
@@ -28,6 +29,12 @@ enum class ChatChannel : std::uint32_t {
 };
 
 using wire::localized_notice;
+
+namespace {
+bool is_zh_language(std::string_view lang) {
+  return lang.starts_with("zh");
+}
+}  // namespace
 namespace {
 // Local server policy. These bounds are independent of unverified official
 // level/range thresholds.
@@ -628,6 +635,37 @@ Sessions::GuildUiMutation Sessions::set_guild_officer_by_name(const std::string&
   }
 }
 
+Sessions::GuildUiMutation Sessions::leave_guild_ui(const std::string& identity) {
+  if (!consume_http_social_credit(identity)) {
+    return {false, 429, "too-many-requests", guild_ui_state(identity)};
+  }
+  const auto previous = guests_.guild(identity);
+  const auto outcome = guests_.leave_guild(identity);
+  if (outcome.committed) {
+    if (auto self = present(identity)) {
+      queue_social(*self, localized_notice("Chat/Guild/Left"));
+    }
+    if (previous) {
+      const auto leaving_name = guests_.name(identity);
+      const auto notice = localized_notice("Chat/Guild/PlayerLeft", {leaving_name});
+      for (const auto& member : previous->members) {
+        if (member.account != identity) {
+          if (auto player = present(member.account)) queue_social(*player, notice);
+        }
+      }
+    }
+    return {true, 200, {}, guild_ui_state(identity)};
+  }
+  switch (outcome.error) {
+    case store::SocialError::not_in_guild:
+      return {false, 403, "not-in-guild", guild_ui_state(identity)};
+    case store::SocialError::leader_cannot_leave:
+      return {false, 409, "leader-cannot-leave", guild_ui_state(identity)};
+    default:
+      return {false, 400, "invalid-request", guild_ui_state(identity)};
+  }
+}
+
 Sessions::GuildUiMutation Sessions::execute_guild_command(const std::string& identity,
                                                           std::string_view command) {
   if (!consume_http_social_credit(identity)) {
@@ -732,7 +770,9 @@ void Sessions::receive_social(LogicalSession& state, std::uint32_t command,
   const auto now = std::chrono::steady_clock::now();
   const auto* chat_post = std::get_if<ChatPost>(&*request);
   const bool is_admin = guests_.is_admin(state.identity);
-  const bool admin_command = chat_post && trim(chat_post->message).starts_with('!') && is_admin;
+  const bool admin_command =
+      chat_post && is_admin &&
+      (trim(chat_post->message).starts_with('!') || trim(chat_post->message).starts_with('/'));
   const bool outbound_social =
       (chat_post && !trim(chat_post->message).starts_with('/')) ||
       std::holds_alternative<SquadInviteRequest>(*request) ||
@@ -933,7 +973,16 @@ bool Sessions::handle_guild_chat_command(LogicalSession& state, std::string_view
   const bool is_officers_cmd = cmd == "/officers";
   const bool is_gkick_cmd = cmd == "/gkick";
   const bool is_guild_page_cmd = cmd == "/guild-page";
-  if (!is_officer_cmd && !is_officers_cmd && !is_gkick_cmd && !is_guild_page_cmd) return false;
+  const bool is_guild_leave_cmd = cmd == "/guild-leave" || cmd == "/gleave";
+  const bool is_guild_merge_cmd = cmd == "/guild-merge" || cmd == "/gmerge";
+  const bool is_guild_merge_accept_cmd = cmd == "/guild-merge-accept" || cmd == "/gmerge-accept";
+  const bool is_guild_merge_decline_cmd = cmd == "/guild-merge-decline" || cmd == "/gmerge-decline";
+  const bool is_guild_merge_cancel_cmd = cmd == "/guild-merge-cancel" || cmd == "/gmerge-cancel";
+  if (!is_officer_cmd && !is_officers_cmd && !is_gkick_cmd && !is_guild_page_cmd &&
+      !is_guild_leave_cmd && !is_guild_merge_cmd && !is_guild_merge_accept_cmd &&
+      !is_guild_merge_decline_cmd && !is_guild_merge_cancel_cmd) {
+    return false;
+  }
 
   const auto notify_guild_all = [&](const std::optional<store::Guild>& guild, const Bytes& notice) {
     if (!guild) return;
@@ -941,6 +990,214 @@ bool Sessions::handle_guild_chat_command(LogicalSession& state, std::string_view
       if (auto player = present(member.account)) queue_social(*player, notice);
     }
   };
+
+  if (is_guild_merge_cmd || is_guild_merge_accept_cmd || is_guild_merge_decline_cmd ||
+      is_guild_merge_cancel_cmd) {
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(guild_merge_requests_, [&](const auto& entry) {
+      return entry.second.expires <= now;
+    });
+    const bool zh = is_zh_language(state.language);
+    if (is_guild_merge_cancel_cmd) {
+      std::size_t cancelled = 0;
+      for (auto it = guild_merge_requests_.begin(); it != guild_merge_requests_.end();) {
+        if (it->second.initiator == state.identity) {
+          if (auto target_session = present(it->first)) {
+            const bool tzh = is_zh_language(target_session->language);
+            social_notice(*target_session,
+                          tzh ? "[公会合并] 对方会长已取消合并申请。"
+                              : "[Guild Merge] The initiating leader cancelled the merge request.");
+          }
+          it = guild_merge_requests_.erase(it);
+          ++cancelled;
+        } else {
+          ++it;
+        }
+      }
+      social_notice(state, cancelled > 0
+                               ? (zh ? "[公会合并] 已取消你发起的合并申请。"
+                                     : "[Guild Merge] Cancelled your pending guild merge request.")
+                               : (zh ? "[公会合并] 当前没有待处理的合并申请。"
+                                     : "[Guild Merge] You have no pending guild merge request."));
+      return true;
+    }
+    if (is_guild_merge_decline_cmd) {
+      const auto it = guild_merge_requests_.find(state.identity);
+      if (it == guild_merge_requests_.end()) {
+        social_notice(state, zh ? "[公会合并] 当前没有收到有效的合并申请。"
+                                : "[Guild Merge] No active guild merge request to decline.");
+        return true;
+      }
+      const auto initiator = it->second.initiator;
+      guild_merge_requests_.erase(it);
+      social_notice(state, zh ? "[公会合并] 已拒绝公会合并申请。"
+                              : "[Guild Merge] Declined the guild merge request.");
+      if (auto init_session = present(initiator)) {
+        const bool izh = is_zh_language(init_session->language);
+        social_notice(*init_session,
+                      izh ? "[公会合并] " + state.name + " 拒绝了你的公会合并申请。"
+                          : "[Guild Merge] " + state.name + " declined your guild merge request.");
+      }
+      return true;
+    }
+    if (is_guild_merge_accept_cmd) {
+      const auto it = guild_merge_requests_.find(state.identity);
+      if (it == guild_merge_requests_.end()) {
+        social_notice(state, zh ? "[公会合并] 当前没有收到有效的合并申请（可能已过期）。"
+                                : "[Guild Merge] No active guild merge request (it may have expired).");
+        return true;
+      }
+      const auto req = it->second;
+      const auto initiator_guild = guests_.guild(req.initiator);
+      const auto target_guild = guests_.guild(state.identity);
+      if (!initiator_guild || !target_guild || initiator_guild->id != req.initiator_guild_id ||
+          target_guild->id != req.target_guild_id || initiator_guild->leader != req.initiator ||
+          target_guild->leader != state.identity) {
+        guild_merge_requests_.erase(it);
+        social_notice(state, zh ? "[公会合并] 公会或会长信息已变动，合并申请已失效。"
+                                : "[Guild Merge] Guild or leadership changed; merge request expired.");
+        return true;
+      }
+      const auto merged = guests_.merge_guilds(req.initiator, state.identity);
+      if (!merged.committed) {
+        if (merged.error == store::SocialError::guild_full) {
+          social_notice(state,
+                        zh ? "[公会合并] 合并失败：两会总人数超过上限（" +
+                                 std::to_string(store::limits::maximum_guild_members) + " 人）。"
+                           : "[Guild Merge] Failed: combined members exceed the guild limit (" +
+                                 std::to_string(store::limits::maximum_guild_members) + ").");
+        } else {
+          queue_social(state, localized_notice(guild_error(GuildAction::other, merged.error)));
+        }
+        return true;
+      }
+      guild_merge_requests_.erase(it);
+      std::erase_if(guild_merge_requests_, [&](const auto& entry) {
+        return entry.first == req.initiator || entry.second.initiator == state.identity ||
+               entry.second.initiator == req.initiator;
+      });
+      const auto updated_guild = guests_.guild(req.initiator);
+      log_activity(state, "guild_merge",
+                   "{\"from\":" + core::quote_json(merged.source_guild_name) +
+                       ",\"to\":" + core::quote_json(merged.target_guild_name) +
+                       ",\"migrated\":" + std::to_string(merged.migrated_accounts.size()) + "}");
+      if (updated_guild) {
+        const auto migrated_count = merged.migrated_accounts.size();
+        for (const auto& member : updated_guild->members) {
+          if (auto player = present(member.account)) {
+            player->guild_page = 0;
+            const bool mzh = is_zh_language(player->language);
+            const auto msg =
+                mzh ? "[公会合并] 公会 [" + merged.source_guild_tag + "] " +
+                          merged.source_guild_name + " 的 " + std::to_string(migrated_count) +
+                          " 名成员已并入 [" + merged.target_guild_tag + "] " +
+                          merged.target_guild_name + "！"
+                    : "[Guild Merge] " + std::to_string(migrated_count) + " members from [" +
+                          merged.source_guild_tag + "] " + merged.source_guild_name +
+                          " merged into [" + merged.target_guild_tag + "] " +
+                          merged.target_guild_name + "!";
+            queue_social(*player, wire::notice_command(msg, {126, 239, 109}));
+          }
+        }
+      }
+      return true;
+    }
+    // /guild-merge <target_leader>
+    if (tokens.size() != 2) {
+      social_notice(state,
+                    zh ? "用法：/guild-merge <对方会长昵称>（同意：/guild-merge-accept，拒绝：/guild-merge-decline，取消：/guild-merge-cancel）"
+                       : "Usage: /guild-merge <target_leader> (accept: /guild-merge-accept, decline: /guild-merge-decline, cancel: /guild-merge-cancel)");
+      return true;
+    }
+    const auto my_guild = guests_.guild(state.identity);
+    if (!my_guild) {
+      queue_social(state, localized_notice("Chat/CommandError/NotInGuild"));
+      return true;
+    }
+    if (my_guild->leader != state.identity) {
+      queue_social(state, localized_notice("Chat/CommandError/MustBeLeaderToDoThat"));
+      return true;
+    }
+    const auto target = social_target(tokens[1]);
+    if (!target) {
+      queue_social(state, localized_notice("Chat/CommandError/TargetNotFound"));
+      return true;
+    }
+    if (*target == state.identity) {
+      queue_social(state, localized_notice("Chat/CommandError/TargetSelf"));
+      return true;
+    }
+    auto target_session = present(*target);
+    if (!target_session) {
+      social_notice(state, zh ? "[公会合并] 目标会长当前不在线。"
+                              : "[Guild Merge] Target leader is not online.");
+      return true;
+    }
+    const auto target_guild = guests_.guild(*target);
+    if (!target_guild || target_guild->leader != *target) {
+      social_notice(state, zh ? "[公会合并] 对方不是其他公会的会长。"
+                              : "[Guild Merge] Target player is not a guild leader.");
+      return true;
+    }
+    if (target_guild->id == my_guild->id) {
+      social_notice(state, zh ? "[公会合并] 你们已在同一个公会中。"
+                              : "[Guild Merge] You are already in the same guild.");
+      return true;
+    }
+    if (my_guild->members.size() + target_guild->members.size() >
+        store::limits::maximum_guild_members) {
+      social_notice(state,
+                    zh ? "[公会合并] 无法发起：两会合并后总人数（" +
+                             std::to_string(my_guild->members.size() + target_guild->members.size()) +
+                             "）超过上限 " + std::to_string(store::limits::maximum_guild_members) + " 人。"
+                       : "[Guild Merge] Cannot merge: combined size (" +
+                             std::to_string(my_guild->members.size() + target_guild->members.size()) +
+                             ") exceeds limit " +
+                             std::to_string(store::limits::maximum_guild_members) + ".");
+      return true;
+    }
+    guild_merge_requests_[*target] = GuildMergeRequest{
+        state.identity, my_guild->id, target_guild->id, now + std::chrono::minutes(5)};
+    social_notice(
+        state,
+        zh ? "[公会合并] 已向 [" + target_guild->tag + "] " + target_guild->name + " 会长 " +
+                 target_session->name + " 发送合并申请（5分钟内有效）。对方同意后将并入本公会。"
+           : "[Guild Merge] Sent merge request to leader " + target_session->name + " of [" +
+                 target_guild->tag + "] " + target_guild->name +
+                 " (valid for 5 min). Their members will join your guild if accepted.");
+    const bool tzh = is_zh_language(target_session->language);
+    queue_social(
+        *target_session,
+        wire::notice_command(
+            tzh ? "[公会合并] [" + my_guild->tag + "] " + my_guild->name + " 会长 " + state.name +
+                      " 申请合并公会（同意后你公会全员将迁移至对方公会，原公会解散）。输入 /guild-merge-accept 同意，或 /guild-merge-decline 拒绝（5分钟内有效）。"
+                : "[Guild Merge] Leader " + state.name + " of [" + my_guild->tag + "] " +
+                      my_guild->name +
+                      " requested to merge guilds (all your members will migrate to their guild and yours will disband). Type /guild-merge-accept to accept or /guild-merge-decline to decline (5 min).",
+            {255, 224, 102}));
+    return true;
+  }
+
+  if (is_guild_leave_cmd) {
+    const auto previous = guests_.guild(state.identity);
+    const auto outcome = guests_.leave_guild(state.identity);
+    if (outcome.committed) {
+      queue_social(state, localized_notice("Chat/Guild/Left"));
+      if (previous) {
+        const auto notice = localized_notice("Chat/Guild/PlayerLeft", {state.name});
+        for (const auto& member : previous->members) {
+          if (member.account != state.identity) {
+            if (auto player = present(member.account)) queue_social(*player, notice);
+          }
+        }
+      }
+    } else if (outcome.error == store::SocialError::leader_cannot_leave) {
+      queue_social(state, localized_notice("Chat/CommandError/GuildLeaderCannotLeave"));
+    } else {
+      queue_social(state, localized_notice(guild_error(GuildAction::other, outcome.error)));
+    }
+    return true;
+  }
 
   if (is_officers_cmd || is_guild_page_cmd) {
     const auto guild = guests_.guild(state.identity);
@@ -1110,6 +1367,9 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
   if (message.starts_with('/') && handle_guild_chat_command(state, message)) {
     return;
   }
+  if (message.starts_with('/') && handle_native_admin_slash_command(state, message)) {
+    return;
+  }
   const bool is_admin = guests_.is_admin(state.identity);
   if ((channel == ChatChannel::global || channel == ChatChannel::map) && !is_admin) {
     social_notice(state, channel == ChatChannel::global
@@ -1241,6 +1501,11 @@ void Sessions::chat_message(LogicalSession& state, std::string message, ChatChan
         "全服聊天（" + std::to_string(delivered) + " 人接收）：" + message,
         "Global", "全服频道", false, "");
   }
+  log_activity(state, "chat",
+               "{\"channel\":" + std::to_string(static_cast<std::uint32_t>(channel)) +
+                   ",\"delivered\":" + std::to_string(delivered) +
+                   (target.empty() ? std::string{} : ",\"target\":" + core::quote_json(target)) +
+                   ",\"msg\":" + core::quote_json(message) + "}");
   ++state.chat_messages;
 }
 

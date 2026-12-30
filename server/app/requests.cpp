@@ -3,6 +3,7 @@
 #include "app/world_router.hpp"
 #include "app/world_projection.hpp"
 #include "core/hash.hpp"
+#include "core/json.hpp"
 #include "core/level_stats.hpp"
 #include "core/npc_rules.hpp"
 #include "core/talents.hpp"
@@ -205,7 +206,6 @@ Result Session::receive_reliable(const Bytes& frame) {
                request.command != client_command::input &&
                request.command != client_command::renderer_state &&
                request.command != client_command::renderer_scale &&
-               request.command != client_command::chat_command &&
                request.command != client_command::ready;
       })) {
     // Bound retained feedback before accepting any new durable side effects.
@@ -380,6 +380,12 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
           rarity < static_cast<int>(wire::limits::rarity_slots))
         payouts[static_cast<std::size_t>(rarity)] = outcome.produced;
       feedback.send(wire::plinko_result_command(roll, outcome.plinko_path, payouts));
+      if (outcome.committed && !outcome.replayed) {
+        sessions_.log_activity(*state_, "plinko",
+                               "{\"type\":" + std::to_string(type) +
+                                   ",\"rarity\":" + std::to_string(rarity) +
+                                   ",\"produced\":" + std::to_string(outcome.produced) + "}");
+      }
       feedback.profile_changed = true;
       if (!outcome.committed) feedback.reject(outcome.error);
       break;
@@ -424,6 +430,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
         state_->playing = true;
         state_->spawn_pending = true;
         state_->control_connection = connection_;
+        sessions_.log_activity(*state_, "enter_map", "{}");
       }
       break;
     case client_command::continue_after_death:
@@ -452,6 +459,7 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
       break;
     case client_command::leave_run:
       if (state_->playing) {
+        sessions_.log_activity(*state_, "leave_run", "{}");
         leave_world();
       }
       break;
@@ -493,6 +501,10 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
         }
         outcome = sessions_.guests_.lock_shop(state_->identity, key, locked != 0,
                                                *shop_rules, sessions_.unix_seconds());
+        if (outcome.committed && !outcome.replayed) {
+          sessions_.log_activity(*state_, "shop_lock",
+                                 "{\"locked\":" + std::string(locked ? "true" : "false") + "}");
+        }
       } else {
         store::ShopOffer offer;
         offer.type = fields.varuint();
@@ -505,6 +517,12 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
         offer.discount = static_cast<std::uint8_t>(discount);
         outcome = sessions_.guests_.buy_shop_petal(state_->identity, key, offer,
                                                     *shop_rules, sessions_.unix_seconds());
+        if (outcome.committed && !outcome.replayed) {
+          sessions_.log_activity(*state_, "shop_buy",
+                                 "{\"petalType\":" + std::to_string(offer.type) +
+                                     ",\"rarity\":" + std::to_string(offer.rarity) +
+                                     ",\"discount\":" + std::to_string(offer.discount) + "}");
+        }
       }
       feedback.profile_changed = true;
       if (!outcome.committed) feedback.reject(outcome.error);
@@ -552,6 +570,15 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
           state_->identity, key, talent, request.command != client_command::refund_talent,
           locked_minimum_slots(locked));
       if (outcome.committed) {
+        if (!outcome.replayed) {
+          sessions_.log_activity(
+              *state_, "talents",
+              "{\"action\":" +
+                  core::quote_json(request.command == client_command::reset_talents ? "reset"
+                                   : request.command == client_command::refund_talent ? "refund"
+                                                                                      : "buy") +
+                  ",\"talent\":" + (talent ? std::to_string(*talent) : std::string("null")) + "}");
+        }
         state_->last_auto_saved_loadout.reset();
         if (state_->world) {
           state_->world->enqueue_talents(state_->account,
@@ -565,8 +592,13 @@ void Session::handle_request(const wire::ClientRequest& request, Feedback& feedb
       feedback.profile_changed = true;
       break;
     }
-    case client_command::chat_command:
-      break;  // Recognize the legacy record for sequencing only.
+    case client_command::chat_command: {
+      if (sessions_.rift_mode()) break;
+      wire::Reader reader(request.payload);
+      const auto raw = reader.cstring();
+      sessions_.receive_chat_command(*state_, raw);
+      break;
+    }
     default:
       if (sessions_.rift_mode()) return;
       sessions_.receive_social(*state_, request.command, request.payload);
@@ -861,8 +893,12 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
     }
     result.varuint(outcome.produced).varuint(outcome.consumed);
     feedback.send(result.bytes);
-    if (outcome.committed && !outcome.replayed && outcome.success && outcome.produced) {
-      sessions_.announce_craft(*state_, item.type, item.rarity + 1, outcome.produced);
+    if (outcome.committed && !outcome.replayed) {
+      sessions_.log_craft_activity(*state_, item.type, item.rarity, 1,
+                                   outcome.success ? 1u : 0u, outcome.consumed, outcome.produced);
+      if (outcome.success && outcome.produced) {
+        sessions_.announce_craft(*state_, item.type, item.rarity + 1, outcome.produced);
+      }
     }
   } else {
     std::vector<store::EquipmentEntry> items;
@@ -939,8 +975,17 @@ void Session::handle_equipment(const wire::ClientRequest& request, Feedback& fee
       } else {
         outcome.error = "invalid-equipment";
       }
-      if (outcome.committed && !outcome.replayed && loadout_index) {
-        state_->selected_loadout = static_cast<std::uint8_t>(*loadout_index);
+      if (outcome.committed && !outcome.replayed) {
+        if (loadout_index) {
+          state_->selected_loadout = static_cast<std::uint8_t>(*loadout_index);
+        }
+        sessions_.log_activity(
+            *state_, "equipment",
+            "{\"op\":" + std::to_string(equipment_operation(request.command)) +
+                ",\"items\":" + std::to_string(items.size()) +
+                (loadout_index ? ",\"loadout\":" + std::to_string(*loadout_index)
+                               : std::string{}) +
+                "}");
       }
       refresh_equipment();
       if (outcome.committed) {
@@ -1360,7 +1405,13 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
   }
   const auto next_splitter = find_primary_splitter(after, active_slots);
   const auto key = state_->operation_key(request.sequence);
+  const bool split_has_dead =
+      state_->playing && state_->world && state_->world->any_split_part_dead(state_->account);
   if (!next_splitter) {
+    if (split_has_dead) {
+      feedback.reject("petal-locked");
+      return true;
+    }
     // Removing Soul Splitter from primary slots merges the flower back into one.
     const auto p0_slots = split_slots_for(*state_, 0);
     const auto p0_splitter = find_primary_splitter(state_->split_parts[0].equipment, p0_slots);
@@ -1372,8 +1423,17 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
     if (active_idx == 0) {
       outcome = sessions_.guests_.change_equipment(state_->identity, key, op, items, loadout_index,
                                                    std::span<const std::size_t>{p0_locked});
-      if (outcome.committed && !outcome.replayed && loadout_index) {
-        state_->selected_loadout = static_cast<std::uint8_t>(*loadout_index);
+      if (outcome.committed && !outcome.replayed) {
+        if (loadout_index) {
+          state_->selected_loadout = static_cast<std::uint8_t>(*loadout_index);
+        }
+        sessions_.log_activity(
+            *state_, "equipment",
+            "{\"op\":" + std::to_string(equipment_operation(request.command)) +
+                ",\"items\":" + std::to_string(items.size()) +
+                (loadout_index ? ",\"loadout\":" + std::to_string(*loadout_index)
+                               : std::string{}) +
+                "}");
       }
     } else if (p0_splitter) {
       outcome = sessions_.guests_.change_equipment(
@@ -1390,6 +1450,10 @@ bool Session::handle_split_equipment(const wire::ClientRequest& request,
   }
   const auto next_rarity = next_splitter->second;
   const bool rarity_changed = !current_splitter || current_splitter->second != next_rarity;
+  if (rarity_changed && split_has_dead) {
+    feedback.reject("petal-locked");
+    return true;
+  }
   auto candidate_parts = state_->split_parts;
   if (rarity_changed) {
     for (std::size_t p = 0; p < candidate_parts.size(); ++p) {
@@ -1560,6 +1624,19 @@ void Session::handle_npc(const wire::ClientRequest& request, Feedback& feedback)
                                                outcome.success));
     }
   }
+  if (outcome.committed && !outcome.replayed) {
+    const char* npc_kind = request.command == client_command::trade        ? "trade"
+                           : request.command == client_command::oracle_craft ? "oracle"
+                           : request.command == client_command::forge        ? "forge"
+                           : request.command == client_command::absorb       ? "absorb"
+                                                                             : "assemble";
+    sessions_.log_activity(*state_, "npc",
+                           "{\"npc\":" + core::quote_json(npc_kind) +
+                               ",\"success\":" + std::string(outcome.success ? "true" : "false") +
+                               ",\"consumed\":" + std::to_string(outcome.consumed) +
+                               ",\"produced\":" + std::to_string(outcome.produced) +
+                               ",\"xp\":" + std::to_string(outcome.experience_gained) + "}");
+  }
   feedback.profile_changed = true;
   if (!outcome.error.empty()) feedback.reject(outcome.error);
 }
@@ -1581,6 +1658,12 @@ void Session::finish_forge() {
                                       sessions_.unix_seconds());
   }
   if (outcome.committed) {
+    if (!outcome.replayed) {
+      sessions_.log_activity(*state_, "npc",
+                             "{\"npc\":\"forge\",\"petalType\":" + std::to_string(attempt.type) +
+                                 ",\"success\":" + std::string(outcome.success ? "true" : "false") +
+                                 ",\"produced\":" + std::to_string(outcome.produced) + "}");
+    }
     if (outcome.success && !outcome.replayed) {
       sessions_.announce_craft(*state_, attempt.type, world::client_rarity(world::Rarity::unique),
                                outcome.produced);

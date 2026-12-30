@@ -49,6 +49,8 @@ void Sessions::finalize_expired_session(const std::shared_ptr<LogicalSession>& s
   auto* world = std::exchange(state->world, nullptr);
   const auto identity = by_identity_.find(state->identity);
   if (identity == by_identity_.end() || identity->second.lock() != state) return;
+  log_activity(*state, "logout",
+               "{\"playing\":" + std::string(state->playing ? "true" : "false") + "}");
   by_identity_.erase(identity);
   if (router_) world = router_->world_for(state->account);
   if (world && state->account.valid()) {
@@ -253,6 +255,9 @@ void Session::disconnect() {
     if (was_member) {
       state_->last_seen = std::chrono::steady_clock::now();
       if (state_->connections.empty()) {
+        sessions_.log_activity(*state_, "disconnect",
+                               "{\"playing\":" + std::string(state_->playing ? "true" : "false") +
+                                   "}");
         if (!current) {
           sessions_.erase_session(state_->connection_token);
         } else {
@@ -448,6 +453,131 @@ void Session::set_client_ip(std::string ip) {
   }
 }
 
+void Session::set_client_meta(std::string ip, std::string ua) {
+  client_ip_ = std::move(ip);
+  user_agent_ = std::move(ua);
+  if (state_) {
+    if (!client_ip_.empty()) state_->client_ip = client_ip_;
+    if (!user_agent_.empty()) state_->user_agent = user_agent_;
+  }
+}
+
+namespace {
+std::int64_t activity_now_ms(const core::WallClock* clock) {
+  const core::SystemWallClock system;
+  return (clock ? clock : &system)->unix_milliseconds();
+}
+}  // namespace
+
+void Sessions::log_activity(const LogicalSession& state, std::string_view event,
+                            std::string detail_json) const {
+  if (!activity_log_ || !activity_log_->enabled()) return;
+  core::ActivityLog::Event ev;
+  ev.ts_ms = activity_now_ms(clock_);
+  ev.kind = core::ActivityLog::Kind::discrete;
+  ev.event = std::string(event);
+  ev.account = state.public_id.empty() ? store::public_account_id(state.identity) : state.public_id;
+  ev.name = state.name;
+  ev.ip = state.client_ip;
+  ev.ua = state.user_agent;
+  ev.map = state.world ? state.world->map().map_id() : std::string{};
+  ev.detail_json = std::move(detail_json);
+  activity_log_->record(std::move(ev));
+}
+
+void Sessions::log_craft_activity(const LogicalSession& state, std::uint32_t petal_type, int rarity,
+                                  std::uint32_t attempts, std::uint32_t successes,
+                                  std::uint32_t consumed, std::uint32_t produced) const {
+  if (!activity_log_ || !activity_log_->enabled()) return;
+  core::ActivityLog::Event ev;
+  ev.ts_ms = activity_now_ms(clock_);
+  ev.kind = core::ActivityLog::Kind::craft;
+  ev.event = "craft";
+  ev.account = state.public_id.empty() ? store::public_account_id(state.identity) : state.public_id;
+  ev.name = state.name;
+  ev.ip = state.client_ip;
+  ev.ua = state.user_agent;
+  ev.map = state.world ? state.world->map().map_id() : std::string{};
+  ev.item_type = petal_type;
+  ev.rarity = rarity;
+  ev.attempts = attempts;
+  ev.successes = successes;
+  ev.consumed = consumed;
+  ev.produced = produced;
+  ev.force_immediate = rarity >= 7;
+  activity_log_->record(std::move(ev));
+}
+
+void Sessions::log_km_activity(core::AccountId account, std::string_view map_id,
+                               std::uint32_t mob_type, int rarity, std::uint32_t xp) const {
+  if (!activity_log_ || !activity_log_->enabled()) return;
+  const auto id_it = known_accounts_.find(account);
+  if (id_it == known_accounts_.end()) return;
+  core::ActivityLog::Event ev;
+  ev.ts_ms = activity_now_ms(clock_);
+  ev.kind = core::ActivityLog::Kind::km;
+  ev.event = "km";
+  ev.account = store::public_account_id(id_it->second);
+  ev.map = std::string(map_id);
+  ev.item_type = mob_type;
+  ev.rarity = rarity;
+  ev.count = 1;
+  ev.xp = xp;
+  ev.force_immediate = rarity >= 7;
+  if (const auto live = by_identity_.find(id_it->second); live != by_identity_.end()) {
+    if (const auto sess = live->second.lock()) {
+      ev.name = sess->name;
+      ev.ip = sess->client_ip;
+      ev.ua = sess->user_agent;
+      if (!sess->public_id.empty()) ev.account = sess->public_id;
+    }
+  }
+  activity_log_->record(std::move(ev));
+}
+
+void Sessions::log_pickup_activity(core::AccountId account, std::string_view map_id,
+                                   std::uint32_t petal_type, int rarity, std::int64_t count) const {
+  if (!activity_log_ || !activity_log_->enabled()) return;
+  const auto id_it = known_accounts_.find(account);
+  if (id_it == known_accounts_.end()) return;
+  core::ActivityLog::Event ev;
+  ev.ts_ms = activity_now_ms(clock_);
+  ev.kind = core::ActivityLog::Kind::pickup;
+  ev.event = "pickup";
+  ev.account = store::public_account_id(id_it->second);
+  ev.map = std::string(map_id);
+  ev.item_type = petal_type;
+  ev.rarity = rarity;
+  ev.count = count > 0 ? static_cast<std::uint64_t>(count) : 1;
+  ev.force_immediate = rarity >= 7;
+  if (const auto live = by_identity_.find(id_it->second); live != by_identity_.end()) {
+    if (const auto sess = live->second.lock()) {
+      ev.name = sess->name;
+      ev.ip = sess->client_ip;
+      ev.ua = sess->user_agent;
+      if (!sess->public_id.empty()) ev.account = sess->public_id;
+    }
+  }
+  activity_log_->record(std::move(ev));
+}
+
+void Sessions::log_raw_activity(std::string_view event, std::string_view account_pub,
+                                std::string_view name, std::string_view ip, std::string_view ua,
+                                std::string_view map, std::string detail_json) const {
+  if (!activity_log_ || !activity_log_->enabled()) return;
+  core::ActivityLog::Event ev;
+  ev.ts_ms = activity_now_ms(clock_);
+  ev.kind = core::ActivityLog::Kind::discrete;
+  ev.event = std::string(event);
+  ev.account = std::string(account_pub);
+  ev.name = std::string(name);
+  ev.ip = std::string(ip);
+  ev.ua = std::string(ua);
+  ev.map = std::string(map);
+  ev.detail_json = std::move(detail_json);
+  activity_log_->record(std::move(ev));
+}
+
 Result Session::identify(const Bytes& frame) {
   const bool resuming = frame[0] == transport::resume_hello;
   if (resuming) {
@@ -461,6 +591,9 @@ Result Session::identify(const Bytes& frame) {
   }
   if (!client_ip_.empty()) {
     state_->client_ip = client_ip_;
+  }
+  if (!user_agent_.empty()) {
+    state_->user_agent = user_agent_;
   }
   if (state_->ban_until && *state_->ban_until > sessions_.unix_seconds() &&
       (sessions_.chat_spam_summary(state_->identity).chat_spam_hits >= 3 ||
@@ -512,6 +645,12 @@ Result Session::identify(const Bytes& frame) {
     world->enqueue_join(state_->account, core::ConnectionId(connection_));
   }
   identified_ = true;
+  if (!resuming || was_disconnected) {
+    sessions_.log_activity(*state_, resuming ? "resume" : "login",
+                           "{\"resuming\":" + std::string(resuming ? "true" : "false") +
+                               ",\"admin\":" + std::string(state_->administrator ? "true" : "false") +
+                               "}");
+  }
   if (resuming) {
     if (!publishes()) {
       // This socket only joins the pool. A positive tick here could arrive

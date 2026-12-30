@@ -101,6 +101,38 @@ std::vector<std::size_t> WorldInstance::locked_equipment_slots(core::AccountId a
       }
     }
   }
+  if (any_split_part_dead(account)) {
+    // Prevent unequipping/replacing Soul Splitter while any split clone is dead,
+    // blocking the unsplit -> resplit infinite revive exploit.
+    auto lock_splitter_on = [&](core::AccountId target_account) {
+      const auto* player = players_.find_account(target_account);
+      if (player) {
+        for (const auto index : petal_indices(player->life)) {
+          const auto& slot = petal_slots_[index];
+          if (!slot.mimic && slot.kind == Petal::splitter &&
+              slot.loadout_slot < active_loadout_slots) {
+            slots.push_back(slot.loadout_slot);
+          }
+        }
+      }
+      if (const auto* saved = loadout(target_account)) {
+        for (std::size_t i = 0; i < active_loadout_slots && i < saved->size(); ++i) {
+          if ((*saved)[i].kind == Petal::splitter) {
+            slots.push_back(i);
+          }
+        }
+      }
+      if (const auto pending = pending_loadouts_.find(target_account);
+          pending != pending_loadouts_.end()) {
+        for (std::size_t i = 0; i < active_loadout_slots && i < pending->second.size(); ++i) {
+          if (pending->second[i].kind == Petal::splitter) {
+            slots.push_back(i);
+          }
+        }
+      }
+    };
+    lock_splitter_on(account);
+  }
   std::ranges::sort(slots);
   slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
   return slots;

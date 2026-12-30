@@ -258,6 +258,14 @@ AccountResponse handle_guild_ui_request(std::string_view method, std::string_vie
       }
       return {200, guild_ui_json(result.state)};
     }
+    if (action_name == "leave") {
+      if (input.size() != 1) return error(400, "invalid-request");
+      const auto result = sessions.leave_guild_ui(account);
+      if (!result.ok) {
+        return error(result.status, result.error);
+      }
+      return {200, guild_ui_json(result.state)};
+    }
     if (action_name == "command") {
       if (input.size() != 2) return error(400, "invalid-request");
       const auto* command = input.find("command");

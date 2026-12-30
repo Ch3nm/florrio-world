@@ -30,6 +30,7 @@ find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 # test enforces the include rule against server/core and server/sim).
 add_library(
   world_core STATIC
+  server/core/activity_log.cpp
   server/core/clock.cpp
   server/core/hash.cpp
   server/core/json.cpp
@@ -416,6 +417,13 @@ if(BUILD_TESTING)
   target_link_libraries(world_gameplay_fixes_test PRIVATE world_core)
   target_compile_definitions(world_gameplay_fixes_test PRIVATE WORLD_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME world_gameplay_fixes COMMAND world_gameplay_fixes_test)
+
+  add_executable(world_fixes_audit_stress_test tests/native/fixes_audit_stress_test.cpp)
+  target_link_libraries(world_fixes_audit_stress_test PRIVATE world_server)
+  target_compile_definitions(
+    world_fixes_audit_stress_test PRIVATE WORLD_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  add_test(NAME world_fixes_audit_stress COMMAND world_fixes_audit_stress_test)
 
   add_executable(world_behavior_test tests/native/behavior_test.cpp)
   target_link_libraries(world_behavior_test PRIVATE world_core)

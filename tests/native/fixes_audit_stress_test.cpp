@@ -1,0 +1,829 @@
+#include "app/performance.hpp"
+#include "app/session.hpp"
+#include "app/startup.hpp"
+#include "app/world_router.hpp"
+#include "core/activity_log.hpp"
+#include "core/json.hpp"
+#include "core/level_stats.hpp"
+#include "store/guests.hpp"
+#include "wire/codec.hpp"
+#include "wire/identity.hpp"
+#include "wire/projection.hpp"
+#include "wire/reader.hpp"
+#include "wire/reliable.hpp"
+#include "wire/writer.hpp"
+#include "world/garden_map.hpp"
+#include "world/world_catalog.hpp"
+#include "world/world_instance.hpp"
+#include "world/world_limits.hpp"
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+namespace app = florr::app;
+namespace core = florr::core;
+namespace store = florr::store;
+namespace wire = florr::wire;
+namespace world = florr::world;
+namespace client_command = wire::protocol::client_command;
+namespace transport = wire::protocol::transport;
+
+void require(bool condition, const std::string& message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+struct TempDir {
+  std::filesystem::path path;
+  TempDir() {
+    const auto stamp = std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    path = std::filesystem::temp_directory_path() / ("florrio-fixes-stress-" + stamp);
+    std::filesystem::create_directories(path);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+std::shared_ptr<const world::WorldCatalog> shared_catalog() {
+  static auto catalog = std::make_shared<const world::WorldCatalog>(
+      world::WorldCatalog::load(std::filesystem::path(WORLD_SOURCE_ROOT) /
+                                "data/catalog/catalog.json"));
+  return catalog;
+}
+
+world::GardenMap open_map(std::string_view id) {
+  return world::GardenMap::load_from_text(std::string(R"({
+    "schema":"world.compiled-map/1","mapId":")") + std::string(id) + R"(",
+    "source":{"sha256":"fixes-stress-map"},
+    "grid":{"width":128,"height":128,"tileWidth":64},
+    "bounds":{"minX":0,"minY":0,"maxX":8192,"maxY":8192},
+    "playableRegion":{"minX":0,"minY":0,"maxX":8192,"maxY":8192},
+    "spawn":[2000,2000],"collision":[],"spawnAreas":[],
+    "checkpoints":[],"warps":[],"respawnAreas":[]})");
+}
+
+void exec_sql(const std::filesystem::path& db_path, const std::string& sql) {
+  sqlite3* db{};
+  require(sqlite3_open(db_path.string().c_str(), &db) == SQLITE_OK, "Cannot open sqlite db");
+  char* err{};
+  const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err);
+  std::string msg = err ? err : "";
+  if (err) sqlite3_free(err);
+  sqlite3_close(db);
+  require(rc == SQLITE_OK, "SQL failed: " + msg);
+}
+
+struct MiniClient {
+  app::Session session;
+  wire::Codec codec;
+  std::string identity;
+  std::uint32_t seq{1};
+
+  explicit MiniClient(app::Sessions& sessions) : session(sessions) {}
+
+  void identify(const std::string& token = "") {
+    const auto hello = wire::Writer{}
+                           .u8(transport::guest_hello)
+                           .cstring(wire::identity_build)
+                           .cstring(token)
+                           .cstring(wire::identity_build)
+                           .bytes;
+    const auto res = session.receive(codec.encode_client(hello));
+    require(!res.close && !res.frames.empty(), "identify failed");
+    for (const auto& frame : res.frames) {
+      const auto decoded = codec.decode_server(frame);
+      if (decoded.empty() || decoded[0] != transport::server_reliable) continue;
+      wire::Reader r(decoded);
+      (void)r.u8();
+      (void)r.varuint();
+      const auto encoded = r.take(r.remaining());
+      app::Bytes body(encoded.begin(), encoded.end());
+      wire::transform_reliable_body(body);
+      wire::Reader c(body);
+      while (!c.empty()) {
+        (void)c.varuint();
+        const auto cmd = c.varuint();
+        if (cmd == wire::protocol::server_command::identity) {
+          identity = c.cstring();
+          break;
+        } else if (cmd == wire::protocol::server_command::profile ||
+                   cmd == wire::protocol::server_command::initialize ||
+                   cmd == wire::protocol::server_command::settings ||
+                   cmd == wire::protocol::server_command::passkey_challenge) {
+          (void)c.take(c.varuint());
+        } else {
+          break;
+        }
+      }
+    }
+    require(!identity.empty(), "missing identity");
+  }
+
+  app::Result send_cmd(std::uint32_t cmd, const app::Bytes& payload = {}) {
+    auto body = wire::Writer{}.varuint(seq++).varuint(cmd).append(payload).bytes;
+    wire::transform_reliable_body(body);
+    const auto frame = wire::Writer{}
+                           .u8(transport::client_reliable)
+                           .varuint(0)
+                           .append(body)
+                           .bytes;
+    return session.receive(codec.encode_client(frame));
+  }
+
+  app::Result send_chat_command(std::string_view cmd) {
+    return send_cmd(client_command::chat_command, wire::Writer{}.cstring(cmd).bytes);
+  }
+
+  app::Result send_local_chat(std::string_view msg) {
+    return send_cmd(client_command::chat,
+                    wire::Writer{}.cstring(msg).varuint(0).cstring("").bytes);
+  }
+
+  void poll() {
+    auto res = session.tick();
+    for (const auto& f : res.frames) (void)codec.decode_server(f);
+  }
+};
+
+void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
+  const auto db = dir / "guild.sqlite";
+  store::Guests guests(db);
+  world::WorldInstance garden(core::WorldInstanceId(1), open_map("garden"), 7, shared_catalog());
+  app::Sessions sessions(guests, &garden);
+
+  auto mk = [&](const std::string& name) {
+    auto c = std::make_unique<MiniClient>(sessions);
+    c->identify();
+    require(guests.set_name(c->identity, name).committed, "set_name " + name);
+    guests.record_mob_defeat(c->identity, "lvl:" + name, 1, 0,
+                             static_cast<std::uint32_t>(core::level_experience_thresholds[30]));
+    c->session.disconnect();
+    c = std::make_unique<MiniClient>(sessions);
+    c->identify(guests.account_by_name(name).value());
+    return c;
+  };
+
+  auto leader_a = mk("LeaderA");
+  auto officer_a = mk("OfficerA");
+  auto leader_b = mk("LeaderB");
+  auto officer_b = mk("OfficerB");
+  auto member_b = mk("MemberB");
+
+  require(guests.create_guild(leader_a->identity, "AlphaGuild", "AL").committed, "create A");
+  require(guests.invite_guild(leader_a->identity, officer_a->identity).committed &&
+              guests.accept_guild(officer_a->identity).committed,
+          "join officer A");
+  require(guests.set_guild_officer(leader_a->identity, officer_a->identity, true).committed,
+          "promote officer A");
+
+  // 1. Officer can leave via HTTP UI API AND via /guild-leave!
+  const auto leave_ui = sessions.leave_guild_ui(officer_a->identity);
+  require(leave_ui.ok && !guests.guild(officer_a->identity).has_value(),
+          "Officer must be able to leave guild via leave_guild_ui");
+  require(guests.invite_guild(leader_a->identity, officer_a->identity).committed &&
+              guests.accept_guild(officer_a->identity).committed &&
+              guests.set_guild_officer(leader_a->identity, officer_a->identity, true).committed,
+          "rejoin and re-promote officer A");
+  officer_a->send_local_chat("/guild-leave");
+  officer_a->poll();
+  require(!guests.guild(officer_a->identity).has_value(),
+          "Officer must be able to leave guild via /guild-leave");
+  // Leader still cannot leave while other members exist.
+  require(guests.invite_guild(leader_a->identity, officer_a->identity).committed &&
+              guests.accept_guild(officer_a->identity).committed,
+          "rejoin member A");
+  require(!sessions.leave_guild_ui(leader_a->identity).ok &&
+              guests.guild(leader_a->identity).has_value(),
+          "Leader must not leave non-empty guild");
+
+  // 2. Guild Merge (/guild-merge -> /guild-merge-accept, decline, cancel)
+  require(guests.create_guild(leader_b->identity, "BetaGuild", "BT").committed, "create B");
+  require(guests.invite_guild(leader_b->identity, officer_b->identity).committed &&
+              guests.accept_guild(officer_b->identity).committed &&
+              guests.set_guild_officer(leader_b->identity, officer_b->identity, true).committed,
+          "join officer B");
+  require(guests.invite_guild(leader_b->identity, member_b->identity).committed &&
+              guests.accept_guild(member_b->identity).committed,
+          "join member B");
+
+  // Non-leader cannot initiate merge.
+  officer_b->send_local_chat("/guild-merge LeaderA");
+  officer_b->poll();
+  leader_a->send_local_chat("/guild-merge-accept");
+  leader_a->poll();
+  require(guests.guild(leader_b->identity)->members.size() == 3,
+          "Non-leader must not initiate guild merge");
+
+  // Decline flow
+  leader_a->send_local_chat("/guild-merge LeaderB");
+  leader_a->poll();
+  leader_b->send_local_chat("/guild-merge-decline");
+  leader_b->poll();
+  require(guests.guild(leader_b->identity)->tag == "BT" &&
+              guests.guild(leader_a->identity)->members.size() == 2,
+          "Declining guild merge must leave both guilds unchanged");
+
+  // Cancel flow
+  leader_a->send_local_chat("/guild-merge LeaderB");
+  leader_a->poll();
+  leader_a->send_local_chat("/guild-merge-cancel");
+  leader_a->poll();
+  leader_b->send_local_chat("/guild-merge-accept");
+  leader_b->poll();
+  require(guests.guild(leader_b->identity)->tag == "BT",
+          "Cancelled guild merge must not be acceptable");
+
+  // Accept flow: all members of BetaGuild migrate into AlphaGuild, BetaGuild disbands.
+  leader_a->send_local_chat("/guild-merge LeaderB");
+  leader_a->poll();
+  leader_b->send_local_chat("/guild-merge-accept");
+  leader_b->poll();
+  const auto merged_a = guests.guild(leader_a->identity);
+  require(merged_a && merged_a->tag == "AL" && merged_a->members.size() == 5,
+          "Accepted /guild-merge must migrate all members into initiator guild");
+  require(guests.guild(leader_b->identity)->id == merged_a->id &&
+              guests.guild(officer_b->identity)->id == merged_a->id &&
+              guests.guild(member_b->identity)->id == merged_a->id,
+          "Every former member of BetaGuild must now belong to AlphaGuild");
+
+  // 3. Extreme capacity edge case: 199 + 2 = 201 (>200) must reject atomically!
+  auto leader_c = mk("LeaderC");
+  auto member_c = mk("MemberC");
+  require(guests.create_guild(leader_c->identity, "CapGuild", "CP").committed &&
+              guests.invite_guild(leader_c->identity, member_c->identity).committed &&
+              guests.accept_guild(member_c->identity).committed,
+          "create CapGuild");
+  for (int i = 0; i < 194; ++i) {
+    const auto tok = guests.identify("").token;
+    require(guests.set_name(tok, "FillMem" + std::to_string(i)).committed, "fill name");
+    require(guests.invite_guild(leader_a->identity, tok).committed &&
+                guests.accept_guild(tok).committed,
+            "fill guild A to 199");
+  }
+  require(guests.guild(leader_a->identity)->members.size() == 199, "A has 199 members");
+  const auto overflow = guests.merge_guilds(leader_a->identity, leader_c->identity);
+  require(!overflow.committed && overflow.error == store::SocialError::guild_full &&
+              guests.guild(leader_a->identity)->members.size() == 199 &&
+              guests.guild(leader_c->identity)->members.size() == 2,
+          "Merging 199 + 2 (>200) must reject atomically without mutating either guild");
+  // Remove 1 member from CapGuild -> 199 + 1 = 200 succeeds!
+  require(guests.leave_guild(member_c->identity).committed, "CapGuild down to 1");
+  const auto exact_cap = guests.merge_guilds(leader_a->identity, leader_c->identity);
+  require(exact_cap.committed && guests.guild(leader_a->identity)->members.size() == 200,
+          "Merging 199 + 1 (=200) must commit cleanly");
+}
+
+void test_crystal_debt_repair_and_migration(const std::filesystem::path& dir) {
+  const auto db = dir / "crystal.sqlite";
+  std::string admin_tok, stuck_tok;
+  {
+    store::Guests guests(db);
+    admin_tok = guests.identify("").token;
+    stuck_tok = guests.identify("").token;
+    require(guests.set_name(admin_tok, "AdminCrys").committed &&
+                guests.set_name(stuck_tok, "StuckCrys").committed,
+            "crystal names");
+    exec_sql(db, "UPDATE guests SET is_admin=1 WHERE token='" + admin_tok + "'");
+    // Give stuck_tok Lv.200 XP and huge crystal_debt, then downgrade to Lv.120 via admin API.
+    const auto lv200_xp = core::level_experience_thresholds[199];
+    const auto res_up = guests.admin_update_user(admin_tok, stuck_tok, guests.profile_version(stuck_tok),
+                                                 {}, 200u);
+    require(res_up.committed && guests.experience(stuck_tok) >= lv200_xp, "set lv200");
+    const auto huge_debt = lv200_xp / 21;
+    exec_sql(db, "INSERT INTO npc_accounts(account,crystal_debt,crystal_updated_at) VALUES('" +
+                     stuck_tok + "'," + std::to_string(huge_debt) + ",1000.0)");
+    // Admin downgrades user to Lv.120 -> crystal_debt must immediately clamp <= lv120_xp/21!
+    const auto res_down = guests.admin_broadcast_level(
+        admin_tok, store::LevelAdjustMode::set, 120.0,
+        std::vector<std::string>{stuck_tok}, "downgrade test", "test", false, false, 1000.0);
+    require(res_down.committed, "downgrade to lv120");
+    const auto status_now = guests.npc_status(stuck_tok, 1000.0);
+    const auto status_later = guests.npc_status(stuck_tok, 1000.0 + 3600.0);
+    require(status_later.crystal_energy > status_now.crystal_energy + 0.01,
+            "Crystal energy must immediately recharge after Lv.200 -> Lv.120 downgrade");
+  }
+  // Simulate pre-v51 stuck DB and reopen -> Schema v51 migration must repair it!
+  exec_sql(db, "UPDATE npc_accounts SET crystal_debt=999999999999, crystal_updated_at=1000.0 "
+               "WHERE account='" + stuck_tok + "';"
+               "DELETE FROM schema_migrations WHERE version=51; PRAGMA user_version=50;");
+  {
+    store::Guests migrated(db);
+    const auto st = migrated.npc_status(stuck_tok, 1000.0 + 3600.0);
+    require(st.crystal_debt <= migrated.experience(stuck_tok) / 21,
+            "Schema v51 migration must clamp stuck crystal_debt <= experience/21");
+    require(st.crystal_energy > 0.0,
+            "Repaired pre-v51 account must have recharging crystal energy");
+  }
+}
+
+void test_mound_timeout_and_drop_flood_stress() {
+  // 1. Wild unentered mound auto-bursts after 300s (lifetime).
+  {
+    world::WorldInstance inst(core::WorldInstanceId(10), open_map("desert"), 99, shared_catalog());
+    const auto mound = inst.spawn_mob_from_catalog(world::Mob::termite_mound, world::Rarity::ultra,
+                                                   {2000, 2000});
+    require(inst.profile(mound) != nullptr, "mound spawned");
+    inst.profile(mound)->lifetime = inst.elapsed() + 300.0;
+    for (int i = 0; i < 1495; ++i) inst.step(0.2);
+    require(inst.profile(mound) != nullptr, "mound stays alive before 300s");
+    for (int i = 0; i < 10; ++i) inst.step(0.2);
+    require(inst.profile(mound) == nullptr, "unentered mound must auto-burst after 300s");
+  }
+
+  // 2. Opened mound with all occupants dead auto-bursts after 20s!
+  {
+    auto ext_map = open_map("jungle");
+    world::WorldInstance outside(core::WorldInstanceId(11), std::move(ext_map), 101, shared_catalog());
+    app::WorldRouter router(outside, shared_catalog());
+    router.load_maps(std::filesystem::path(WORLD_SOURCE_ROOT) / "data/maps/index.json");
+    const core::AccountId acc(42);
+    const core::ConnectionId conn(42);
+    outside.enqueue_loadout(acc, {});
+    outside.enqueue_join(acc, conn);
+    outside.step(0.05);
+    router.remember(acc, outside);
+    const auto mound = outside.spawn_mob_from_catalog(world::Mob::termite_mound, world::Rarity::common,
+                                                      {2200, 2000});
+    const auto* p = outside.players().find_account(acc);
+    outside.bodies().find(p->body)->position = {2200, 2000};
+    if (auto* prof = outside.profile(p->body)) prof->status.invulnerable_until = 100000;
+    for (int i = 0; i < 30; ++i) {
+      router.step(0.05);
+      if (router.world_for(acc) != &outside) break;
+    }
+    auto* inside = router.world_for(acc);
+    require(inside != nullptr && inside != &outside, "player entered mound");
+    router.confirm_projection(acc, *inside);
+    // Kill sole occupant inside mound -> 0 living occupants -> auto-bursts after 20s!
+    inside->enqueue_kill(inside->players().find_account(acc)->life);
+    router.step(0.05);
+    require(inside->players().find_account(acc)->phase == florr::sim::PlayerPhase::dead,
+            "occupant dead inside mound");
+    for (int i = 0; i < 125; ++i) router.step(0.2);
+    require(router.world_for(acc) == &outside && outside.profile(mound) == nullptr,
+            "abandoned/all-dead mound must auto-burst within ~20s and clean up exterior entrance");
+  }
+
+  // 3. Drop-flood extreme stress test: 1 player floods 2,000+ drops while Super/Eternal/Unique stay protected!
+  {
+    world::WorldInstance inst(core::WorldInstanceId(12), open_map("garden"), 123, shared_catalog());
+    const core::AccountId flooder(777);
+    const core::ConnectionId conn(777);
+    inst.enqueue_join(flooder, conn);
+    inst.step(0.05);
+    // Protect rare drops first
+    for (int i = 0; i < 10; ++i) {
+      inst.spawn_drop(world::Petal::rose, world::Rarity::super,
+                      {2000.0 + i * 20.0, 2000.0}, flooder, 1);
+    }
+    for (int i = 0; i < 5; ++i) {
+      inst.spawn_drop(world::Petal::yggdrasil, world::Rarity::eternal,
+                      {2200.0 + i * 20.0, 2000.0}, flooder, 1);
+    }
+    // Now kill 600 mobs owned/killed by flooder at scattered positions so each spawns fresh drops!
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 600; ++i) {
+      const double x = 500.0 + static_cast<double>((i * 211) % 6000);
+      const double y = 500.0 + static_cast<double>((i * 317) % 6000);
+      const auto mob = inst.spawn_mob_from_catalog(world::Mob::ladybug, world::Rarity::mythic, {x, y});
+      if (!mob.valid()) continue;
+      // Directly kill via kill_wild_mobs_in_radius with drops enabled
+      inst.kill_wild_mobs_in_radius({x, y}, 50.0, true, flooder);
+      if ((i % 30) == 29) inst.step(0.05);
+    }
+    inst.step(0.05);
+    const double stress_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::uint64_t super_kept = 0, eternal_kept = 0;
+    for (const auto& d : inst.drops()) {
+      if (d.rarity == world::Rarity::super && d.kind == world::Petal::rose) super_kept += d.count;
+      if (d.rarity == world::Rarity::eternal && d.kind == world::Petal::yggdrasil) {
+        eternal_kept += d.count;
+      }
+    }
+    require(inst.drops().size() <= world::limits::maximum_drops,
+            "Total map drops must never exceed maximum_drops (8192)");
+    require(inst.drops().size() <= 350,
+            "Single flooder's active drop stacks must stay strictly capped near soft limit (got " +
+                std::to_string(inst.drops().size()) + ")");
+    require(super_kept == 10 && eternal_kept == 5,
+            "Drop eviction must NEVER evict Super or Eternal drops (super=" +
+                std::to_string(super_kept) + ", eternal=" + std::to_string(eternal_kept) + ")");
+    // Verify WorldStepBreakdown populated accurately
+    const auto& bd = inst.last_step_breakdown();
+    require(bd.total_ms >= 0.0 && bd.players == 1 && bd.drops == inst.drops().size() &&
+                bd.entities == inst.bodies().size(),
+            "WorldStepBreakdown must report accurate timings and live entity counts");
+    std::cout << "[stress] drop-flood 600 Mythic kills -> active stacks=" << inst.drops().size()
+              << ", super_rose=" << super_kept << ", eternal_ygg=" << eternal_kept
+              << ", elapsed=" << stress_ms << "ms\n";
+  }
+}
+
+void test_native_admin_slash_commands_and_split_lock(const std::filesystem::path& dir) {
+  const auto db = dir / "admin_cmd.sqlite";
+  store::Guests guests(db);
+  world::WorldInstance garden(core::WorldInstanceId(20), open_map("garden"), 55, shared_catalog());
+  app::Sessions sessions(guests, &garden);
+
+  core::AccountId last_kicked_acc{};
+  std::uint32_t last_kicked_code{};
+  app::ServerLifecycleHooks hooks;
+  hooks.kick_account = [&](core::AccountId acc, std::string_view, std::uint32_t code) -> std::size_t {
+    last_kicked_acc = acc;
+    last_kicked_code = code;
+    return 1;
+  };
+  sessions.set_server_lifecycle_hooks(std::move(hooks));
+
+  MiniClient admin(sessions), normal(sessions);
+  admin.identify();
+  normal.identify();
+  require(guests.set_name(admin.identity, "SuperAdmin").committed &&
+              guests.set_name(normal.identity, "NormalUser").committed,
+          "cmd names");
+  exec_sql(db, "UPDATE guests SET is_admin=1 WHERE token='" + admin.identity + "'");
+  admin.send_cmd(client_command::ready, {1});
+  normal.send_cmd(client_command::ready, {1});
+  garden.step(0.05);
+  admin.poll();
+  normal.poll();
+
+  // 1. Non-admin MUST be strictly blocked from every native / admin command!
+  const auto drops_before = garden.drops().size();
+  normal.send_chat_command("/create-drop basic:super 10");
+  normal.send_chat_command("/invulnerable");
+  normal.send_chat_command("/uncollidable");
+  normal.send_chat_command("/skin 9");
+  normal.send_chat_command("/kill SuperAdmin");
+  normal.send_chat_command("/disconnect 6 SuperAdmin");
+  normal.send_chat_command("/complete-gallery");
+  normal.send_chat_command("/one-of-everything super");
+  normal.send_chat_command("/levelup 50");
+  garden.step(0.05);
+  normal.poll();
+  require(garden.drops().size() == drops_before &&
+              !garden.is_admin_invulnerable(normal.session.account()) &&
+              !garden.is_admin_uncollidable(normal.session.account()) &&
+              garden.flower_skin(normal.session.account()) == 0 &&
+              !last_kicked_acc.valid() &&
+              guests.mob_defeats(normal.identity).empty() &&
+              guests.level(normal.identity) == 1,
+          "Non-admin must be completely rejected from all native / admin commands");
+
+  // 2. Admin executes native / commands via chat_command (51)!
+  admin.send_chat_command("/create-drop basic:super 7");
+  require(garden.drops().size() == drops_before + 1 &&
+              garden.drops().back().rarity == world::Rarity::super &&
+              garden.drops().back().count == 7,
+          "/create-drop must spawn exact drop");
+
+  admin.send_chat_command("/spawn-mob rock:super 2");
+  admin.send_chat_command("/spawn-sacrifice ladybug:super");
+  require(garden.admin_entity_counts().mobs >= 3,
+          "/spawn-mob and /spawn-sacrifice must spawn mobs");
+
+  admin.send_chat_command("/invulnerable");
+  admin.send_chat_command("/uncollidable");
+  admin.send_chat_command("/skin 14");
+  require(garden.is_admin_invulnerable(admin.session.account()) &&
+              garden.is_admin_uncollidable(admin.session.account()) &&
+              garden.flower_skin(admin.session.account()) == 14,
+          "/invulnerable, /uncollidable, /skin must apply live world state");
+
+  admin.send_chat_command("/tap NormalUser");
+  const auto* norm_rec = garden.players().find_account(normal.session.account());
+  require(norm_rec && garden.profile(norm_rec->body)->health == 1.0,
+          "/tap must reduce target HP to 1");
+
+  // Poison & slow NormalUser then /dispell
+  auto* norm_prof = garden.profile(norm_rec->body);
+  norm_prof->status.poison_until = garden.elapsed() + 30.0;
+  norm_prof->status.slow_until = garden.elapsed() + 30.0;
+  norm_prof->status.slow_factor = 0.2;
+  admin.send_chat_command("/dispell NormalUser");
+  require(norm_prof->status.poison_until == 0.0 && norm_prof->status.slow_until == 0.0 &&
+              norm_prof->health == norm_prof->max_health,
+          "/dispell must clear negative statuses and heal target to full");
+
+  admin.send_chat_command("/complete-gallery NormalUser");
+  require(guests.mob_defeats(normal.identity).size() > 50,
+          "/complete-gallery must populate mob_defeats");
+
+  admin.send_chat_command("/levelup 50 NormalUser");
+  require(guests.level(normal.identity) == 51, "/levelup must increase target level");
+
+  admin.send_chat_command("/reset-crystal NormalUser");
+  admin.send_chat_command("/reset-coin-delay NormalUser");
+  admin.send_chat_command("/one-of-everything super NormalUser");
+  require(guests.inventory(normal.identity).size() > 40,
+          "/one-of-everything must grant Super petals");
+
+  admin.send_chat_command("/change-name NormalUser RenamedGuy");
+  require(guests.name(normal.identity) == "RenamedGuy",
+          "/change-name must update player nickname");
+
+  admin.send_chat_command("/kill-mobs 0 nodrops");
+  require(garden.admin_entity_counts().mobs == 0, "/kill-mobs must remove wild mobs");
+
+  admin.send_chat_command("/disconnect 6 RenamedGuy");
+  require(last_kicked_acc == normal.session.account() &&
+              last_kicked_code == wire::disconnect_reason::too_many_connections,
+          "/disconnect must pass exact native disconnect code to kick_account");
+
+  admin.send_chat_command("/flush");
+
+  // 3. Soul Splitter infinite-revive prevention: dead part locks Splitter unequip!
+  const auto splitter_id = world::client_petal(world::Petal::splitter);
+  require(guests.admin_bulk_grant_user(
+              admin.identity, admin.identity, std::nullopt,
+              {{splitter_id, 7, 1}, {splitter_id, 8, 1}}, store::BulkGrantMode::add)
+              .committed,
+          "grant splitters");
+  admin.send_cmd(client_command::equip_from_inventory,
+                 wire::Writer{}.u8(0).varuint(splitter_id).u8(7).bytes);
+  garden.step(0.05);
+  admin.poll();
+  garden.step(0.05);
+  admin.poll();
+  const auto parts = garden.split_parts(admin.session.account());
+  require(parts.size() == 2, "Super Soul Splitter splits into 2 parts");
+  // Verify split clone did NOT receive free respawn_protection invulnerability!
+  const auto* p1_rec = garden.players().find_account(parts[1]);
+  require(p1_rec && garden.profile(p1_rec->body)->status.invulnerable_until <= garden.elapsed(),
+          "Split clone must not receive free invulnerability");
+  // Turn off admin invulnerability and kill Part 1 -> Part 0 must NOT be able to unequip Splitter!
+  admin.send_chat_command("/invulnerable");
+  garden.enqueue_kill(p1_rec->life);
+  garden.step(0.05);
+  admin.poll();
+  require(garden.any_split_part_dead(admin.session.account()), "Part 1 must be dead");
+  // Try to unequip Splitter -> rejected, still split with dead Part 1!
+  admin.send_cmd(client_command::unequip_to_inventory,
+                 wire::Writer{}.u8(0).varuint(splitter_id).u8(7).bytes);
+  // Try to swap Super Splitter to Eternal Splitter -> rejected!
+  admin.send_cmd(client_command::equip_from_inventory,
+                 wire::Writer{}.u8(0).varuint(splitter_id).u8(8).bytes);
+  garden.step(0.05);
+  admin.poll();
+  require(garden.split_parts(admin.session.account()).size() == 2 &&
+              garden.players().find_account(parts[1])->phase == florr::sim::PlayerPhase::dead,
+          "Dead split clone must lock Soul Splitter unequip & rarity swap to prevent infinite revive");
+}
+
+void test_activity_log_extreme_burst_stress(const std::filesystem::path& dir) {
+  const auto log_dir = dir / "activity-logs";
+  std::filesystem::create_directories(log_dir);
+  // Plant an ancient log file older than 14 days to verify automatic retention cleanup!
+  const auto old_file = log_dir / "activity-2020-01-01.jsonl";
+  {
+    std::ofstream f(old_file);
+    f << "{\"old\":true}\n";
+  }
+  require(std::filesystem::exists(old_file), "old file planted");
+
+  // Verify UA parser
+  const auto ua1 = core::parse_user_agent(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0");
+  require(ua1.browser == "Edge" && ua1.os == "Windows", "Edge/Windows UA parse");
+  const auto ua2 = core::parse_user_agent(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1");
+  require(ua2.browser == "Safari" && ua2.os == "iOS", "Safari/iOS UA parse");
+
+  const std::int64_t base_ts =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  {
+    core::ActivityLog::Config cfg;
+    cfg.directory = log_dir;
+    cfg.retention_days = 14;
+    cfg.aggregation_window_ms = 10000;
+    cfg.max_queue = 131072;
+    cfg.recent_limit = 500;
+    core::ActivityLog log(std::move(cfg));
+
+    // Extreme burst: 50,000 rapid craft events + 10,000 ordinary km + 10,000 ordinary pickup
+    // + 30 Super/Eternal/Unique immediate events + 5 discrete events!
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 50000; ++i) {
+      core::ActivityLog::Event ev;
+      ev.ts_ms = base_ts + (i % 5000);  // within one 10s window
+      ev.kind = core::ActivityLog::Kind::craft;
+      ev.event = "craft";
+      ev.account = "acc_burst_1";
+      ev.name = "CraftManiac";
+      ev.ip = "198.51.100.42";
+      ev.ua = "Mozilla/5.0 (Windows NT 10.0) Chrome/125.0";
+      ev.map = "garden";
+      ev.item_type = 1;
+      ev.rarity = 4;  // Legendary (< 7 -> aggregated!)
+      ev.attempts = 1;
+      ev.successes = (i % 10 == 0) ? 1 : 0;
+      ev.consumed = 5;
+      ev.produced = (i % 10 == 0) ? 1 : 0;
+      log.record(std::move(ev));
+    }
+    for (int i = 0; i < 10000; ++i) {
+      core::ActivityLog::Event km;
+      km.ts_ms = base_ts + (i % 5000);
+      km.kind = core::ActivityLog::Kind::km;
+      km.event = "km";
+      km.account = "acc_burst_1";
+      km.name = "CraftManiac";
+      km.ip = "198.51.100.42";
+      km.map = "sewers";
+      km.item_type = 12;
+      km.rarity = 5;  // Mythic (< 7 -> aggregated!)
+      km.count = 1;
+      km.xp = 100;
+      log.record(std::move(km));
+
+      core::ActivityLog::Event pk;
+      pk.ts_ms = base_ts + (i % 5000);
+      pk.kind = core::ActivityLog::Kind::pickup;
+      pk.event = "pickup";
+      pk.account = "acc_burst_1";
+      pk.name = "CraftManiac";
+      pk.ip = "198.51.100.42";
+      pk.map = "sewers";
+      pk.item_type = 22;
+      pk.rarity = 6;  // Ultra (< 7 -> aggregated!)
+      pk.count = 2;
+      log.record(std::move(pk));
+    }
+    // 30 Super+ rare events (10 craft, 10 km, 10 pickup) must NOT be aggregated!
+    for (int i = 0; i < 10; ++i) {
+      core::ActivityLog::Event sc;
+      sc.ts_ms = base_ts + i;
+      sc.kind = core::ActivityLog::Kind::craft;
+      sc.event = "craft";
+      sc.account = "acc_burst_1";
+      sc.name = "CraftManiac";
+      sc.item_type = 108;
+      sc.rarity = 7;
+      sc.attempts = 1;
+      sc.successes = 1;
+      sc.consumed = 5;
+      sc.produced = 1;
+      sc.force_immediate = true;
+      log.record(std::move(sc));
+
+      core::ActivityLog::Event sk;
+      sk.ts_ms = base_ts + i;
+      sk.kind = core::ActivityLog::Kind::km;
+      sk.event = "km";
+      sk.account = "acc_burst_1";
+      sk.item_type = 20;
+      sk.rarity = 7;
+      sk.xp = 50000;
+      sk.force_immediate = true;
+      log.record(std::move(sk));
+
+      core::ActivityLog::Event sp;
+      sp.ts_ms = base_ts + i;
+      sp.kind = core::ActivityLog::Kind::pickup;
+      sp.event = "pickup";
+      sp.account = "acc_burst_1";
+      sp.item_type = 108;
+      sp.rarity = 8;
+      sp.count = 1;
+      sp.force_immediate = true;
+      log.record(std::move(sp));
+    }
+    const double enqueue_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    require(enqueue_ms < 2000.0, "70,030 activity enqueues must be fast and non-blocking");
+
+    log.flush(true);
+    const auto st = log.stats();
+    require(st.dropped_events == 0, "Zero events dropped when queue capacity sufficient");
+    require(st.aggregated_events == 70000,
+            "All 70,000 bursty ordinary craft/km/pickup events must be aggregated");
+    require(st.written_lines <= 50,
+            "70,030 burst events must compress into <= 50 JSONL lines (got " +
+                std::to_string(st.written_lines) + ")");
+    std::cout << "[stress] activity-log 70,030 burst enqueue=" << enqueue_ms
+              << "ms -> written_lines=" << st.written_lines
+              << ", aggregated=" << st.aggregated_events << "\n";
+  }
+
+  // Verify old log file was pruned automatically!
+  require(!std::filesystem::exists(old_file),
+          "Retention cleanup must remove activity log files older than 14 days");
+
+  // Parse every line from today's JSONL file and verify exact lossless totals!
+  const auto today_file = log_dir / ("activity-" + core::format_utc8_date(base_ts) + ".jsonl");
+  require(std::filesystem::exists(today_file), "Today's daily JSONL file must exist");
+  std::ifstream in(today_file);
+  std::string line;
+  std::uint64_t total_craft_attempts = 0, total_craft_consumed = 0, total_craft_produced = 0;
+  std::uint64_t total_km_kills = 0, total_km_xp = 0;
+  std::uint64_t total_pickup_stacks = 0, total_pickup_count = 0;
+  std::size_t super_craft_lines = 0, super_km_lines = 0, super_pickup_lines = 0, line_count = 0;
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    ++line_count;
+    const auto obj = core::parse_json(line);
+    const auto& ev = obj.at("event").as_string();
+    const auto& iso = obj.at("iso").as_string();
+    require(iso.ends_with("+08:00"), "ISO timestamp must include +08:00");
+    if (ev == "craft_agg") {
+      require(obj.at("browser").as_string() == "Chrome" && obj.at("os").as_string() == "Windows",
+              "craft_agg must preserve parsed browser & OS");
+      const auto& d = obj.at("detail");
+      total_craft_attempts += static_cast<std::uint64_t>(d.at("attempts").as_integer());
+      total_craft_consumed += static_cast<std::uint64_t>(d.at("consumed").as_integer());
+      total_craft_produced += static_cast<std::uint64_t>(d.at("produced").as_integer());
+    } else if (ev == "km_agg") {
+      const auto& d = obj.at("detail");
+      total_km_kills += static_cast<std::uint64_t>(d.at("kills").as_integer());
+      total_km_xp += static_cast<std::uint64_t>(d.at("xp").as_integer());
+    } else if (ev == "pickup_agg") {
+      const auto& d = obj.at("detail");
+      total_pickup_stacks += static_cast<std::uint64_t>(d.at("stacks").as_integer());
+      total_pickup_count += static_cast<std::uint64_t>(d.at("totalCount").as_integer());
+    } else if (ev == "craft") {
+      ++super_craft_lines;
+    } else if (ev == "km") {
+      ++super_km_lines;
+    } else if (ev == "pickup") {
+      ++super_pickup_lines;
+    }
+  }
+  require(total_craft_attempts == 50000 && total_craft_consumed == 250000 &&
+              total_craft_produced == 5000,
+          "Aggregated craft totals must be 100% lossless");
+  require(total_km_kills == 10000 && total_km_xp == 1000000,
+          "Aggregated km totals must be 100% lossless");
+  require(total_pickup_stacks == 10000 && total_pickup_count == 20000,
+          "Aggregated pickup totals must be 100% lossless");
+  require(super_craft_lines == 10 && super_km_lines == 10 && super_pickup_lines == 10,
+          "All 30 Super/Eternal/Unique events must be logged individually");
+  std::cout << "[stress] activity-log 70,030 burst events -> " << line_count
+            << " JSONL lines on disk (100% lossless totals, 14-day retention pruned)\n";
+}
+
+void test_performance_record_diagnostics() {
+  app::PhaseSummary phases;
+  phases.active_mounds = 3;
+  phases.map_diagnostics.push_back(
+      {"sewers", 1.2, 3.4, 15.6, 0.8, 4.1, 1.5, 0.4, 27.0, 12, 420, 88, 15, 700});
+  app::OverBudgetSpike spike;
+  spike.ts_ms = 1798646400000LL;
+  spike.trigger = "cycle";
+  spike.cycle_ms = 68.5;
+  spike.tick_ms = 41.2;
+  spike.publish_ms = 24.3;
+  spike.slowest_map = "sewers";
+  spike.slowest_map_ms = 32.1;
+  spike.slowest_map_phase = "mobs";
+  spike.slowest_map_phase_ms = 18.4;
+  spike.active_mounds = 3;
+  phases.recent_spikes.push_back(spike);
+
+  const auto json_str = app::performance_record({}, {}, {}, {}, phases);
+  const auto parsed = core::parse_json(json_str);
+  require(parsed.at("pipeline").at("activeMounds").as_integer() == 3, "activeMounds serialized");
+  require(parsed.at("mapDiagnostics").items().size() == 1 &&
+              parsed.at("mapDiagnostics").items()[0].at("map").as_string() == "sewers",
+          "mapDiagnostics serialized");
+  require(parsed.at("recentSpikes").items().size() == 1 &&
+              parsed.at("recentSpikes").items()[0].at("slowestMapPhase").as_string() == "mobs",
+          "recentSpikes serialized");
+}
+
+}  // namespace
+
+int main() {
+  try {
+    TempDir tmp;
+    test_officer_leave_and_guild_merge(tmp.path);
+    test_crystal_debt_repair_and_migration(tmp.path);
+    test_mound_timeout_and_drop_flood_stress();
+    test_native_admin_slash_commands_and_split_lock(tmp.path);
+    test_activity_log_extreme_burst_stress(tmp.path);
+    test_performance_record_diagnostics();
+    std::cout << "All fixes, guild merge, native admin commands, drop-flood stress, "
+                 "70k activity-log burst stress, and performance diagnostics passed!\n";
+    return 0;
+  } catch (const std::exception& error) {
+    std::cerr << "FAIL: " << error.what() << '\n';
+    return 1;
+  }
+}

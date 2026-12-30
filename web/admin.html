@@ -1692,6 +1692,68 @@
             </p>
           </section>
 
+          <section class="performance-section card" aria-labelledby="map-diag-title">
+            <div class="section-heading">
+              <div>
+                <h3 id="map-diag-title">各图 Tick 内部分阶段拆解与实时负载</h3>
+                <p class="muted">展示各活跃地图最近一帧 Tick 内部各模块耗时（ms）与实体规模，快速定位具体慢在哪一阶段。</p>
+              </div>
+              <span id="performance-mound-count" class="muted"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="performance-table">
+                <thead>
+                  <tr>
+                    <th>地图</th>
+                    <th class="number">玩家</th>
+                    <th class="number">野生怪</th>
+                    <th class="number">掉落</th>
+                    <th class="number">总实体</th>
+                    <th class="number">输入/状态</th>
+                    <th class="number">花瓣</th>
+                    <th class="number">怪物AI</th>
+                    <th class="number">弹幕</th>
+                    <th class="number">碰撞/伤害</th>
+                    <th class="number">掉落结算</th>
+                    <th class="number">刷怪</th>
+                    <th class="number">合计</th>
+                  </tr>
+                </thead>
+                <tbody id="performance-map-breakdown"></tbody>
+              </table>
+            </div>
+            <p id="performance-map-breakdown-empty" class="muted" hidden>暂无活跃地图分阶段采样</p>
+          </section>
+
+          <section class="performance-section card" aria-labelledby="spikes-title">
+            <div class="section-heading">
+              <div>
+                <h3 id="spikes-title">最近超预算尖峰诊断（最近 30 条）</h3>
+                <p class="muted">每当整轮、Tick、请求边界等待超预算或边界队列执行 &gt;8ms 时自动记录当时全服负载与最慢瓶颈。</p>
+              </div>
+              <span id="performance-spikes-summary" class="muted"></span>
+            </div>
+            <div class="table-scroll">
+              <table class="performance-table">
+                <thead>
+                  <tr>
+                    <th>时间 (UTC+8)</th>
+                    <th>触发原因</th>
+                    <th class="number">整轮</th>
+                    <th class="number">Tick</th>
+                    <th class="number">Publish</th>
+                    <th class="number">边界等待/执行</th>
+                    <th class="number">DB回调</th>
+                    <th>最慢地图 / 瓶颈阶段</th>
+                    <th class="number">负载 (人/怪/掉/蚁丘)</th>
+                  </tr>
+                </thead>
+                <tbody id="performance-spikes"></tbody>
+              </table>
+            </div>
+            <p id="performance-spikes-empty" class="muted">当前统计以来未捕获到超预算尖峰</p>
+          </section>
+
           <section class="performance-section card" aria-labelledby="cpu-title">
             <div class="section-heading cpu-heading">
               <div>

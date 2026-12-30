@@ -2,6 +2,7 @@
 
 #include "app/runtime_info.hpp"
 #include "catalog/build_info.hpp"
+#include "core/activity_log.hpp"
 #include "core/clock.hpp"
 #include "core/json.hpp"
 #include "core/hash.hpp"
@@ -275,6 +276,53 @@ std::string performance_record(const HealthMetrics& metrics, const TimingSummary
     }
     maps += core::quote_json(route) + ":" + timing_record(summary);
   }
+  std::string map_diags = "[";
+  for (const auto& d : phases.map_diagnostics) {
+    if (map_diags.size() > 1) map_diags += ',';
+    map_diags += "{\"map\":" + core::quote_json(d.map_id) +
+                 ",\"inputsMs\":" + number(d.inputs_ms) +
+                 ",\"petalsMs\":" + number(d.petals_ms) +
+                 ",\"mobsMs\":" + number(d.mobs_ms) +
+                 ",\"projectilesMs\":" + number(d.projectiles_ms) +
+                 ",\"contactsMs\":" + number(d.contacts_ms) +
+                 ",\"dropsMs\":" + number(d.drops_ms) +
+                 ",\"spawningMs\":" + number(d.spawning_ms) +
+                 ",\"totalMs\":" + number(d.total_ms) +
+                 ",\"players\":" + std::to_string(d.players) +
+                 ",\"wildMobs\":" + std::to_string(d.wild_mobs) +
+                 ",\"drops\":" + std::to_string(d.drops) +
+                 ",\"projectiles\":" + std::to_string(d.projectiles) +
+                 ",\"entities\":" + std::to_string(d.entities) + "}";
+  }
+  map_diags += ']';
+  std::string spikes_json = "[";
+  for (const auto& s : phases.recent_spikes) {
+    if (spikes_json.size() > 1) spikes_json += ',';
+    spikes_json += "{\"ts\":" + std::to_string(s.ts_ms) +
+                   ",\"iso\":" + core::quote_json(core::format_utc8_iso(s.ts_ms)) +
+                   ",\"trigger\":" + core::quote_json(s.trigger) +
+                   ",\"cycleMs\":" + number(s.cycle_ms) +
+                   ",\"tickMs\":" + number(s.tick_ms) +
+                   ",\"publishMs\":" + number(s.publish_ms) +
+                   ",\"controlMs\":" + number(s.control_ms) +
+                   ",\"freezeMs\":" + number(s.freeze_ms) +
+                   ",\"boundaryDrainMs\":" + number(s.boundary_drain_ms) +
+                   ",\"maxBoundaryWaitMs\":" + number(s.max_boundary_wait_ms) +
+                   ",\"callbackWaitMs\":" + number(s.callback_wait_ms) +
+                   ",\"databaseMs\":" + number(s.database_ms) +
+                   ",\"boundaryActions\":" + std::to_string(s.boundary_actions) +
+                   ",\"deferredFrames\":" + std::to_string(s.deferred_frames) +
+                   ",\"activeMounds\":" + std::to_string(s.active_mounds) +
+                   ",\"onlinePlayers\":" + std::to_string(s.online_players) +
+                   ",\"totalEntities\":" + std::to_string(s.total_entities) +
+                   ",\"totalMobs\":" + std::to_string(s.total_mobs) +
+                   ",\"totalDrops\":" + std::to_string(s.total_drops) +
+                   ",\"slowestMap\":" + core::quote_json(s.slowest_map) +
+                   ",\"slowestMapMs\":" + number(s.slowest_map_ms) +
+                   ",\"slowestMapPhase\":" + core::quote_json(s.slowest_map_phase) +
+                   ",\"slowestMapPhaseMs\":" + number(s.slowest_map_phase_ms) + "}";
+  }
+  spikes_json += ']';
   return "{\"windowMs\":" +
          std::to_string(
              std::chrono::duration_cast<std::chrono::milliseconds>(TimingWindow::window).count()) +
@@ -293,15 +341,20 @@ std::string performance_record(const HealthMetrics& metrics, const TimingSummary
          ",\"publishControl\":" + timing_record(phases.publish_control) +
          ",\"snapshotFreeze\":" + timing_record(phases.freeze) +
          ",\"snapshotRelease\":" + timing_record(phases.snapshot_release) +
+         ",\"socialFinish\":" + timing_record(phases.social_finish) +
+         ",\"boundaryDrain\":" + timing_record(phases.boundary_drain) +
          ",\"simulationCallbackWait\":" + timing_record(phases.callback_wait) +
          ",\"boundaryRequestWait\":" + timing_record(phases.boundary_wait) +
          ",\"pipeline\":{\"enabled\":" + (metrics.tick_publish_pipeline ? "true" : "false") +
          ",\"snapshotWorlds\":" + std::to_string(phases.snapshot_worlds) +
          ",\"snapshotEntities\":" + std::to_string(phases.snapshot_entities) +
          ",\"snapshotOwnedBytesEstimate\":" + std::to_string(phases.snapshot_bytes) +
-         ",\"boundaryQueuePeak\":" + std::to_string(phases.boundary_queue_peak) + "}" +
+         ",\"boundaryQueuePeak\":" + std::to_string(phases.boundary_queue_peak) +
+         ",\"activeMounds\":" + std::to_string(phases.active_mounds) + "}" +
          ",\"aoi\":" + timing_record(phases.aoi) +
-         ",\"snapshotEncoding\":" + timing_record(phases.encoding) + ",\"maps\":{" + maps + "}}";
+         ",\"snapshotEncoding\":" + timing_record(phases.encoding) +
+         ",\"mapDiagnostics\":" + map_diags +
+         ",\"recentSpikes\":" + spikes_json + ",\"maps\":{" + maps + "}}";
 }
 
 }  // namespace florr::app

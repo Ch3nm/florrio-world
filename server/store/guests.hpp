@@ -469,6 +469,13 @@ struct SocialResult {
   bool committed{};
   SocialError error{SocialError::none};
 };
+struct GuildMergeResult {
+  bool committed{};
+  SocialError error{SocialError::none};
+  std::string target_guild_name, target_guild_tag;
+  std::string source_guild_name, source_guild_tag;
+  std::vector<std::string> migrated_accounts;
+};
 
 struct OperationCache;
 struct TransientStore;
@@ -555,6 +562,15 @@ class Guests {
                                 bool move_to_garden, double now, bool in_hel = false);
   AdminResult admin_set_admin(const std::string& actor, const std::string& account, bool is_admin);
   AdminResult admin_reset_talents(const std::string& actor, const std::string& account);
+  AdminResult admin_reset_crystal(const std::string& actor, const std::string& account, double now);
+  AdminResult admin_reset_coin_delay(const std::string& actor, const std::string& account);
+  AdminResult admin_complete_gallery(const std::string& actor, const std::string& account,
+                                     const std::vector<std::pair<std::uint32_t, std::uint8_t>>& entries);
+  AdminResult admin_set_name(const std::string& actor, const std::string& account,
+                             const std::string& next_name);
+  AdminResult admin_lock_player_shop(const std::string& actor, const std::string& account,
+                                     const std::vector<ShopOffer>& offers);
+  AdminResult admin_flush(const std::string& actor);
   [[nodiscard]] StarterGrant starter_grant() const;
   struct CachedWorldSettings {
     std::uint64_t cache_id{};
@@ -772,6 +788,8 @@ class Guests {
   SocialResult transfer_guild(const std::string& actor, const std::string& target);
   SocialResult set_guild_officer(const std::string& actor, const std::string& target, bool officer);
   SocialResult set_guild_motd(const std::string& actor, const std::string& text);
+  GuildMergeResult merge_guilds(const std::string& target_leader,
+                                const std::string& source_leader);
   [[nodiscard]] std::vector<std::string> blocked_accounts(const std::string& actor) const;
   SocialResult set_blocked(const std::string& actor, const std::string& target, bool blocked);
   std::size_t clear_blocks(const std::string& actor);
