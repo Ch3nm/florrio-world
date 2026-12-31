@@ -5617,6 +5617,165 @@
     };
   })();
 
+  // Build 52618cae. Native chat autocomplete (f1962) and command dispatch (f1961)
+  // iterate over the 45-entry Table-2 descriptor array at 5311984 (stride 80):
+  //   +0  u32 name_ptr, +4 u32 name_len, +8 u8 admin_only,
+  //   +12 f32 cached_width, +16 u8 width_valid,
+  //   +32 libc++ std::string display_text (12 bytes),
+  //   +60 libc++ std::string initials (12 bytes, SSO),
+  //   +72 u32 command_id (40..84).
+  // Repurpose 10 disabled/sandbox dev slots into public (admin_only=0) guild
+  // slash commands so typing /guild-merge, /guild-unmerge, /officer, etc. shows
+  // native yellow autocomplete hints and Tab completion in all client locales.
+  const syncGuildSlashCommands = (() => {
+    const TABLE_BASE = 5311984;
+    const ENTRY_STRIDE = 80;
+    const LANG_STR_ADDR = 5989556;
+    const LANG_READY_ADDR = 5989568;
+    const ENTRIES = [
+      {
+        slot: 0, // was print-players
+        name: 'guild-merge',
+        initials: 'gm',
+        en: '/guild-merge <leader> - Invite guild as sub-guild',
+        zh: '/guild-merge <对方会长> - 邀请对方公会成为附属公会',
+      },
+      {
+        slot: 1, // was disable-save
+        name: 'guild-merge-accept',
+        initials: 'gma',
+        en: '/guild-merge-accept - Accept guild merge',
+        zh: '/guild-merge-accept - 同意公会合并申请',
+      },
+      {
+        slot: 4, // was wipe
+        name: 'guild-merge-decline',
+        initials: 'gmd',
+        en: '/guild-merge-decline - Decline guild merge',
+        zh: '/guild-merge-decline - 拒绝公会合并申请',
+      },
+      {
+        slot: 6, // was force-team
+        name: 'guild-merge-cancel',
+        initials: 'gmc',
+        en: '/guild-merge-cancel - Cancel guild merge',
+        zh: '/guild-merge-cancel - 取消公会合并申请',
+      },
+      {
+        slot: 13, // was lock-loadout
+        name: 'guild-unmerge',
+        initials: 'gu',
+        en: '/guild-unmerge [name] - Detach affiliated guild',
+        zh: '/guild-unmerge [公会名] - 解除公会隶属关系',
+      },
+      {
+        slot: 15, // was isolate
+        name: 'guild-leave',
+        initials: 'gl',
+        en: '/guild-leave - Leave your guild',
+        zh: '/guild-leave - 退出当前公会',
+      },
+      {
+        slot: 16, // was unisolate
+        name: 'guild-page',
+        initials: 'gp',
+        en: '/guild-page <page> - Switch guild roster page',
+        zh: '/guild-page <页码> - 切换公会列表页码',
+      },
+      {
+        slot: 18, // was dev-boss
+        name: 'officer',
+        initials: 'o',
+        en: '/officer <add|remove> <name> - Manage officers',
+        zh: '/officer <add|remove> <昵称> - 设置或取消官员',
+      },
+      {
+        slot: 19, // was afk-check
+        name: 'officers',
+        initials: 'of',
+        en: '/officers - Show officers & affiliates',
+        zh: '/officers - 查看公会官员与附属公会',
+      },
+      {
+        slot: 20, // was bot-finder
+        name: 'gkick',
+        initials: 'gk',
+        en: '/gkick <name> - Kick a guild member',
+        zh: '/gkick <昵称> - 踢出本公会成员',
+      },
+    ];
+    let appliedBuffer = null;
+    let appliedLocale = '';
+    const allocCache = new Map();
+    const readLocale = (bytes, words) => {
+      let raw = '';
+      if (bytes.length > LANG_READY_ADDR && bytes[LANG_READY_ADDR] !== 0) {
+        const flag = bytes[LANG_STR_ADDR + 11];
+        const start = (flag & 0x80) ? words[LANG_STR_ADDR >>> 2] : LANG_STR_ADDR;
+        const len = (flag & 0x80) ? words[(LANG_STR_ADDR + 4) >>> 2] : flag;
+        if (len >= 2 && len <= 32 && start && start + len <= bytes.length) {
+          for (let i = 0; i < len; ++i) raw += String.fromCharCode(bytes[start + i]);
+        }
+      }
+      if (!raw) raw = String(document?.documentElement?.lang || navigator?.language || '');
+      return raw.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+    };
+    const allocString = (allocate, key, text) => {
+      const cached = allocCache.get(key);
+      if (cached) return cached;
+      const encoded = encodeUtf8(text);
+      const cap = Math.max(16, (encoded.length + 16) & ~15);
+      const ptr = allocate(cap);
+      if (!ptr) return null;
+      const bytes = runtime.HEAPU8;
+      bytes.set(encoded, ptr);
+      bytes[ptr + encoded.length] = 0;
+      const rec = { ptr, len: encoded.length, cap };
+      allocCache.set(key, rec);
+      return rec;
+    };
+    return function tick() {
+      const bytes = runtime.HEAPU8;
+      const words = runtime.HEAPU32;
+      const allocate = runtime.asm?.Qf;
+      if (!bytes || !words || typeof allocate !== 'function') return;
+      if (bytes.length <= TABLE_BASE + 45 * ENTRY_STRIDE) return;
+      if (words[(TABLE_BASE + 72) >>> 2] !== 40 || words[TABLE_BASE >>> 2] === 0) return;
+      const locale = readLocale(bytes, words);
+      if (appliedBuffer === bytes.buffer && appliedLocale === locale) return;
+      if (appliedBuffer !== bytes.buffer) {
+        const curNamePtr = words[TABLE_BASE >>> 2];
+        const firstCached = allocCache.get('name:0');
+        if (!firstCached || curNamePtr !== firstCached.ptr) {
+          allocCache.clear();
+        }
+      }
+      for (const item of ENTRIES) {
+        const nameRec = allocString(allocate, `name:${item.slot}`, item.name);
+        const textRec = allocString(allocate, `text:${item.slot}:${locale}`, item[locale]);
+        if (!nameRec || !textRec) return;
+        const curBytes = runtime.HEAPU8;
+        const curWords = runtime.HEAPU32;
+        const entry = TABLE_BASE + item.slot * ENTRY_STRIDE;
+        curWords[entry >>> 2] = nameRec.ptr;
+        curWords[(entry + 4) >>> 2] = nameRec.len;
+        curBytes[entry + 8] = 0;
+        curBytes[entry + 16] = 0;
+        curWords[(entry + 32) >>> 2] = textRec.ptr;
+        curWords[(entry + 36) >>> 2] = textRec.len;
+        curWords[(entry + 40) >>> 2] = (textRec.cap | 0x80000000) >>> 0;
+        const initBytes = encodeUtf8(item.initials);
+        const initLen = Math.min(11, initBytes.length);
+        for (let i = 0; i < 11; ++i) {
+          curBytes[entry + 60 + i] = i < initLen ? initBytes[i] : 0;
+        }
+        curBytes[entry + 71] = initLen;
+      }
+      appliedBuffer = runtime.HEAPU8.buffer;
+      appliedLocale = locale;
+    };
+  })();
+
   // Build 52618cae. Native f2242 only stores one flower handle per guild/squad member,
   // so a split teammate's minimap dot is cut in half (skin 9 left semicircle) with no
   // sibling half(ves). Precompute missing sibling dots once per frame in preMainLoop
@@ -5973,6 +6132,7 @@
     canvasHooks.syncFrame(worldActive, performance.now(), wantMinimap);
     syncPassiveMimics();
     syncShopPricing();
+    syncGuildSlashCommands();
     syncSuperCraftChatEntries();
     return preMainLoop?.apply(this, args);
   };

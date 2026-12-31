@@ -281,10 +281,10 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
   require(ui_a.total_members == 5 && ui_a.own_members == 2 && ui_a.member_names.size() == 2 &&
               ui_b.total_members == 5 && ui_b.own_members == 3 && ui_b.member_names.size() == 3,
           "guild_ui_state must report shared alliance total and own manageable members separately");
-  require(ui_b.leader_name == "LeaderB (BetaGuild)" &&
-              std::ranges::find(ui_a.leader_names, "LeaderB (BetaGuild)") != ui_a.leader_names.end() &&
-              std::ranges::find(ui_a.officer_names, "OfficerB (BetaGuild)") != ui_a.officer_names.end(),
-          "Sub-guild members must show with (SubGuildName) suffix in shared guild roster");
+  require(ui_b.leader_name == "LeaderB (BT)" &&
+              std::ranges::find(ui_a.leader_names, "LeaderB (BT)") != ui_a.leader_names.end() &&
+              std::ranges::find(ui_a.officer_names, "OfficerB (BT)") != ui_a.officer_names.end(),
+          "Sub-guild members must show with (SubGuildTag) suffix in shared guild roster");
   // Management isolation: Main leader cannot kick or demote sub-guild members, and vice versa.
   require(!guests.kick_guild(leader_a->identity, member_b->identity).committed &&
               !guests.set_guild_officer(leader_a->identity, member_b->identity, true).committed &&
@@ -353,7 +353,7 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
           "Mismatched sub-guild suffix must not resolve target");
 
   officer_a->send_cmd(client_command::squad_invite,
-                      wire::Writer{}.cstring("MemberB (BetaGuild)").bytes);
+                      wire::Writer{}.cstring("MemberB (BT)").bytes);
   member_b->send_cmd(client_command::squad_accept, {});
   officer_a->poll();
   member_b->poll();
@@ -361,7 +361,7 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
   require(cross_squad.size() == 2 &&
               std::ranges::find(cross_squad, officer_a->session.account()) != cross_squad.end() &&
               std::ranges::find(cross_squad, member_b->session.account()) != cross_squad.end(),
-          "Main guild clicking Guild panel Squad on 'MemberB (BetaGuild)' must directly form squad");
+          "Main guild clicking Guild panel Squad on 'MemberB (BT)' must directly form squad");
   member_b->send_cmd(client_command::squad_leave, {});
   officer_a->poll();
   member_b->poll();
@@ -418,7 +418,7 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
   member_b->poll();
   leader_c->poll();
   member_b->send_cmd(client_command::squad_invite,
-                     wire::Writer{}.cstring("LeaderC (CapGuild)").bytes);
+                     wire::Writer{}.cstring("LeaderC (CP)").bytes);
   leader_c->send_cmd(client_command::squad_accept, {});
   member_b->poll();
   leader_c->poll();
@@ -428,7 +428,7 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
                   sub_to_sub_squad.end() &&
               std::ranges::find(sub_to_sub_squad, leader_c->session.account()) !=
                   sub_to_sub_squad.end(),
-          "Sub-guild 1 clicking Guild panel Squad on Sub-guild 2 ('LeaderC (CapGuild)') must form squad");
+          "Sub-guild 1 clicking Guild panel Squad on Sub-guild 2 ('LeaderC (CP)') must form squad");
   leader_c->send_cmd(client_command::squad_leave, {});
   member_b->poll();
   leader_c->poll();
