@@ -5965,10 +5965,13 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
               player_a.entities.at(32770).split_entities.size() == 1 &&
               player_a.entities.at(32770).split_entities[0] == handle_part0,
           "Clicking equipped Splitter must switch view_follow to Part 1 and list only Part 0 in field 48");
+  // Part 0 is projected in view field 48 wearing [Splitter, Rose, Rose, Mimic->Rose], so native
+  // f581 subtracts 2 Splitters (Part 0 + Part 1), 3 Roses (2 Roses + Mimic-as-Rose), and 0 Mimics.
+  // Profile sends Splitter=2 (1+1), Rose=3 (2+1 Mimic compensation), Mimic=0 (1-1) so f721 shows 0 free!
   require(player_a.inventory[wire::inventory_slot_index(mimic_type, 7)] == 0 &&
-              player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 0 &&
-              player_a.inventory[wire::inventory_slot_index(splitter_type, 7)] == 1,
-          "Part 1's profile inventory must hide petals worn by Part 0 (Mimic/Rose=0) while keeping shared Splitter=1");
+              player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 3 &&
+              player_a.inventory[wire::inventory_slot_index(splitter_type, 7)] == 2,
+          "Part 1's profile inventory must compensate Part 0's projected Splitter/Mimic for native f581");
 
   // 4. Shared inventory pool: Part 1 cannot equip a 3rd Rose or a 2nd Mimic when Part 0 wears them.
   player_a.notices.clear();
@@ -6020,9 +6023,12 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
        wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes},
   }));
   step_both();
-  require(player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 1 &&
+  // Part 0 is a projected sibling in view field 48 wearing 1 Rose, so native f581 subtracts
+  // Part 0's 1 Rose on the client; profile sends the full 2 owned Roses (2 - 1 = 1 visible)
+  // and 1 Mimic (not worn by Part 0 -> 1 visible).
+  require(player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 2 &&
               player_a.inventory[wire::inventory_slot_index(mimic_type, 7)] == 1,
-          "Unequipping petals on Part 0 must immediately restore them to Part 1's visible inventory");
+          "Unequipping petals on Part 0 must avoid double-subtracting Part 0's projected Rose in Part 1's profile");
   player_a.send(requests({
       {seq_a++, client_command::equip_from_inventory,
        wire::Writer{}.u8(1).varuint(rose_type).u8(7).bytes},
@@ -6033,13 +6039,15 @@ void soul_splitter_mechanics(const std::filesystem::path& database) {
   require(world.loadout(parts_2[1]) && (*world.loadout(parts_2[1]))[1].kind == w::Petal::rose &&
               (*world.loadout(parts_2[1]))[2].kind == w::Petal::mimic,
           "Part 1 must be able to equip freed petals from shared inventory");
-  // Switching back to Part 0 hides Mimic worn by Part 1, then switch back to Part 1 for tether test.
+  // Switching back to Part 0: Part 1 wears [Splitter, Rose, Mimic] where Mimic projects as Rose
+  // over wire. Profile hides Mimic (0) and adds +1 to Rose (2 owned + 1 Mimic compensation = 3)
+  // so client f581 computes 3 - 1 (Part 0 Rose) - 2 (Part 1 Rose+Mimic) = 0 available Roses!
   player_a.send(requests({{seq_a++, client_command::assign_secondary,
                            wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
   step_both();
   require(player_a.inventory[wire::inventory_slot_index(mimic_type, 7)] == 0 &&
-              player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 1,
-          "Part 0's profile inventory must hide Mimic and 1 Rose currently worn by Part 1");
+              player_a.inventory[wire::inventory_slot_index(rose_type, 7)] == 3,
+          "Part 0's profile inventory must hide Part 1's Mimic and compensate +1 for the mimicked Rose so f581 shows exact free counts");
   player_a.send(requests({{seq_a++, client_command::assign_secondary,
                            wire::Writer{}.u8(0).varuint(splitter_type).u8(7).bytes}}));
   step_both();

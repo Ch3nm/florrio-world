@@ -17,8 +17,9 @@ namespace {
 // the exact owner, item and distance checks remain authoritative.
 class MergeIndex {
  public:
-  explicit MergeIndex(std::span<const DroppedItem> drops)
-      : heads_(std::bit_ceil(drops.size()), end), next_(drops.size()) {
+  explicit MergeIndex(std::span<const DroppedItem> drops, double radius = limits::drop_merge_radius)
+      : radius_(radius), heads_(std::bit_ceil(std::max<std::size_t>(1, drops.size())), end),
+        next_(drops.size()) {
     for (std::uint32_t i = 0; i < drops.size(); ++i) {
       const auto& drop = drops[i];
       if (drop.pickup_attempted) continue;
@@ -31,10 +32,10 @@ class MergeIndex {
   template <typename Visit>
   void nearby(const DroppedItem& drop, Visit visit) const {
     // A diameter-wide search touches at most two cells on either axis.
-    const auto x0 = cell(drop.position.x - limits::drop_merge_radius);
-    const auto x1 = cell(drop.position.x + limits::drop_merge_radius);
-    const auto y0 = cell(drop.position.y - limits::drop_merge_radius);
-    const auto y1 = cell(drop.position.y + limits::drop_merge_radius);
+    const auto x0 = cell(drop.position.x - radius_);
+    const auto x1 = cell(drop.position.x + radius_);
+    const auto y0 = cell(drop.position.y - radius_);
+    const auto y1 = cell(drop.position.y + radius_);
     std::array bins{bucket(drop, x0, y0), bucket(drop, x1, y0),
                     bucket(drop, x0, y1), bucket(drop, x1, y1)};
     std::sort(bins.begin(), bins.end());
@@ -46,9 +47,9 @@ class MergeIndex {
 
  private:
   static constexpr auto end = std::numeric_limits<std::uint32_t>::max();
-  static std::uint32_t cell(double position) {
+  std::uint32_t cell(double position) const {
     // External moves can put a drop outside the map, including negative cells.
-    const auto n = std::floor(position / (3 * limits::drop_merge_radius));
+    const auto n = std::floor(position / (3 * radius_));
     using Range = std::numeric_limits<std::int32_t>;
     const auto bounded = std::clamp<double>(n, Range::min(), Range::max());
     return static_cast<std::uint32_t>(static_cast<std::int32_t>(bounded));
@@ -60,6 +61,7 @@ class MergeIndex {
                      (static_cast<unsigned>(drop.rarity) * 2654435761u);
     return key & (heads_.size() - 1);
   }
+  double radius_;
   std::vector<std::uint32_t> heads_, next_;
 };
 }  // namespace
@@ -152,11 +154,26 @@ void WorldInstance::update_drops(double dt, const TickTasks& tasks) {
     drop.position = map_->resolve_move(drop.position, movement, 35);
     body->position = drop.position;
   });
+  const bool crowded = drops_.size() >= limits::drop_compact_threshold;
+  const double merge_radius =
+      crowded ? limits::drop_wide_merge_radius : limits::drop_merge_radius;
+  const double merge_radius_sq = merge_radius * merge_radius;
+  if (crowded) {
+    const double cap_lifetime = elapsed_ + limits::drop_crowded_low_rarity_lifetime;
+    for (const auto& drop : drops_) {
+      if (drop.rarity <= Rarity::rare && !drop.pickup_attempted) {
+        if (auto* prof = profile(drop.entity);
+            prof && !prof->map_pickup && !prof->pickup_reserved && prof->lifetime > cap_lifetime) {
+          prof->lifetime = cap_lifetime;
+        }
+      }
+    }
+  }
   if (std::ranges::all_of(due, [](const auto& block) { return block.empty(); })) return;
   std::vector<core::EntityId> merged;
   std::vector<std::uint8_t> retired(drops_.size());
   Indices candidates;
-  const MergeIndex stacks(drops_);
+  const MergeIndex stacks(drops_, merge_radius);
   const auto eligible = [&](const EntityProfile* value) {
     return value && !value->map_pickup && !(value->lifetime > 0 && elapsed_ >= value->lifetime);
   };
@@ -165,8 +182,10 @@ void WorldInstance::update_drops(double dt, const TickTasks& tasks) {
     auto* target = &drops_[index];
     auto* target_profile = profile(target->entity);
     if (!eligible(target_profile)) return;
-    target->next_merge_time = elapsed_ + limits::drop_retry_seconds;
-    if (target->count == std::numeric_limits<std::uint32_t>::max()) return;
+    if (target->count == std::numeric_limits<std::uint32_t>::max()) {
+      target->next_merge_time = elapsed_ + limits::drop_idle_retry_seconds;
+      return;
+    }
     // A kill can leave many owners' items in one cell. Sort only compatible
     // stacks, retaining oldest-first order for overflow and chained merges.
     candidates.clear();
@@ -175,10 +194,17 @@ void WorldInstance::update_drops(double dt, const TickTasks& tasks) {
       const auto& source = drops_[i];
       if (source.owner == target->owner && source.kind == target->kind &&
           source.rarity == target->rarity &&
-          (source.position - target->position).length() <= limits::drop_merge_radius) {
+          (source.position - target->position).squared_length() <= merge_radius_sq) {
         candidates.push_back(i);
       }
     });
+    if (candidates.empty()) {
+      const bool settled = (target->position - target->destination).squared_length() <= 1.0;
+      target->next_merge_time =
+          elapsed_ + (settled ? limits::drop_idle_retry_seconds : limits::drop_retry_seconds);
+      return;
+    }
+    target->next_merge_time = elapsed_ + limits::drop_retry_seconds;
     std::sort(candidates.begin(), candidates.end());
     for (const auto i : candidates) {
       const auto& source = drops_[i];
@@ -190,9 +216,12 @@ void WorldInstance::update_drops(double dt, const TickTasks& tasks) {
       target->count += source.count;
       target_profile->drop_count = static_cast<std::uint32_t>(target->count);
       if (target_profile->lifetime > 0) {
-        target_profile->lifetime = source_profile->lifetime > 0 ? std::max(target_profile->lifetime,
-                                                                           source_profile->lifetime)
-                                                                : 0;
+        const double merged_lifetime =
+            source_profile->lifetime > 0
+                ? std::max(target_profile->lifetime, source_profile->lifetime)
+                : 0;
+        target_profile->lifetime =
+            merged_lifetime > 0 ? std::min(merged_lifetime, elapsed_ + mob_drop_lifetime) : 0;
       }
       record(event::DropMerged{source.count, target->entity, source.owner, target->key},
              source.entity, {}, target->position);
@@ -443,7 +472,72 @@ core::EntityId WorldInstance::spawn_drop(Petal kind, Rarity rarity, core::Vec2 p
       drop_epoch_ + ":" + std::to_string(id_.value()) + ":drop:" + std::to_string(++drop_sequence_);
   drops_.push_back({entity, rarity, position, owner, key, kind, count, position,
                     elapsed_ + limits::drop_retry_seconds});
+  if (owner.valid()) {
+    ++owner_drop_counts_[owner];
+  }
   return entity;
+}
+
+bool WorldInstance::try_merge_or_evict_owner_drop(Petal kind, Rarity rarity, core::Vec2 position,
+                                                  core::AccountId owner, std::uint64_t count,
+                                                  bool& skip_spawn) {
+  skip_spawn = false;
+  if (!owner.valid() || count == 0 || catalog_->rift_mode()) return false;
+  const auto count_it = owner_drop_counts_.find(owner);
+  const std::size_t owned_drops = count_it == owner_drop_counts_.end() ? 0 : count_it->second;
+  const bool crowded_world = drops_.size() >= limits::drop_compact_threshold;
+  const bool over_owner_limit = owned_drops >= limits::drop_owner_soft_limit;
+  if (!over_owner_limit && !crowded_world) return false;
+
+  const double radius =
+      over_owner_limit || crowded_world ? limits::drop_wide_merge_radius : limits::drop_merge_radius;
+  const double radius_sq = radius * radius;
+  for (auto it = drops_.rbegin(); it != drops_.rend(); ++it) {
+    auto& existing = *it;
+    if (existing.owner != owner || existing.kind != kind || existing.rarity != rarity ||
+        existing.pickup_attempted) {
+      continue;
+    }
+    if ((existing.position - position).squared_length() > radius_sq) continue;
+    auto* prof = profile(existing.entity);
+    if (!prof || prof->map_pickup || prof->pickup_reserved ||
+        (prof->lifetime > 0 && elapsed_ >= prof->lifetime)) {
+      continue;
+    }
+    if (count > std::numeric_limits<std::uint32_t>::max() - existing.count) continue;
+    existing.count += count;
+    prof->drop_count = static_cast<std::uint32_t>(existing.count);
+    return true;
+  }
+  if (!over_owner_limit) return false;
+
+  // Owner is at the per-map drop entity cap and no compatible stack exists nearby.
+  // Evict their lowest-rarity oldest unreserved drop (never Super/Eternal/Unique or
+  // higher rarity than the incoming drop) to make room without lagging the world.
+  core::EntityId victim;
+  Rarity victim_rarity = Rarity::unique;
+  for (const auto& existing : drops_) {
+    if (existing.owner != owner || existing.pickup_attempted) continue;
+    if (existing.rarity >= Rarity::super || existing.rarity > rarity) continue;
+    const auto* prof = profile(existing.entity);
+    if (!prof || prof->map_pickup || prof->pickup_reserved) continue;
+    if (!victim.valid() || existing.rarity < victim_rarity) {
+      victim = existing.entity;
+      victim_rarity = existing.rarity;
+      if (victim_rarity == Rarity::common) break;
+    }
+  }
+  if (victim.valid()) {
+    erase_entity(victim);
+    return false;
+  }
+  // All 256 active drops for this owner are already higher rarity (or Super+):
+  // suppress spawning low-rarity excess clutter instead of bypassing the cap.
+  if (rarity < Rarity::super) {
+    skip_spawn = true;
+    return true;
+  }
+  return false;
 }
 
 void WorldInstance::spread_drops(std::size_t first_drop, core::Vec2 center) {

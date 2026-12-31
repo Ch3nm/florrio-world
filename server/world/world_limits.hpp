@@ -19,16 +19,21 @@ inline constexpr double orbit_acceleration = 0.007;
 inline constexpr std::size_t maximum_event_log = 2048;
 inline constexpr std::size_t maximum_pending_feedback = 65536;
 inline constexpr std::size_t maximum_reward_batch = 128;
-inline constexpr std::size_t maximum_drops = 102400;
+inline constexpr std::size_t maximum_drops = 8192;
+inline constexpr std::size_t drop_owner_soft_limit = 256;
+inline constexpr std::size_t drop_compact_threshold = 2048;
 inline constexpr std::size_t maximum_entities = 819200;
 inline constexpr std::size_t maximum_ecology_mobs = 409600;
 inline constexpr std::size_t maximum_queue_entries = 1024;
 inline constexpr std::size_t active_loadout_slots = 10;
 inline constexpr unsigned maximum_petal_copies = 32;
 inline constexpr double mob_drop_lifetime = 90;
+inline constexpr double drop_crowded_low_rarity_lifetime = 30;
 inline constexpr double death_pickup_radius = 1000;
 inline constexpr double drop_merge_radius = 150;
+inline constexpr double drop_wide_merge_radius = 600;
 inline constexpr double drop_retry_seconds = 0.5;
+inline constexpr double drop_idle_retry_seconds = 4.0;
 inline constexpr double drop_action_cooldown_seconds = 0.3;
 
 // Pyramid lifecycle and lighting.

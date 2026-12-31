@@ -479,7 +479,7 @@ void WorldInstance::settle_deaths(const TickTasks& tasks) {
       if (catalog_->rift_mode() && account != ranked.front().first) continue;
       const auto* recipient = players_.find_account(account);
       const auto recipient_life = recipient ? recipient->life : core::LifeId{};
-      const auto first_drop = drops_.size();
+      auto first_drop = drops_.size();
       std::uint32_t multiplier = 1;
       if (account.valid()) {
         if (client_rarity(rarity) <= client_rarity(Rarity::ultra) && drop_multiplier_handler_) {
@@ -528,14 +528,23 @@ void WorldInstance::settle_deaths(const TickTasks& tasks) {
       for (const auto& reward : reward_order) {
         auto remaining = quantities.at(reward);
         while (remaining > 0) {
+          const auto count = std::min(
+              remaining, static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()));
+          const auto owner = catalog_->rift_mode() ? core::AccountId{} : account;
+          bool skip_spawn = false;
+          const auto before_drops = drops_.size();
+          if (try_merge_or_evict_owner_drop(reward.first, reward.second, position, owner, count,
+                                            skip_spawn)) {
+            if (drops_.size() < before_drops && first_drop > 0) --first_drop;
+            remaining -= count;
+            continue;
+          }
+          if (drops_.size() < before_drops && first_drop > 0) --first_drop;
           if (drops_.size() >= maximum_drops || store_.size() >= maximum_entities) {
             record(event::DropCapacity{}, id, life, position);
             capacity_reached = true;
             break;
           }
-          const auto count = std::min(
-              remaining, static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()));
-          const auto owner = catalog_->rift_mode() ? core::AccountId{} : account;
           const auto drop = spawn_drop(reward.first, reward.second, position, owner, count);
           record(event::DropCreated{count, id, owner}, drop, {}, position);
           remaining -= count;

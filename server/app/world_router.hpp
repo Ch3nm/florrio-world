@@ -168,6 +168,8 @@ class WorldRouter {
     double deadline{};
     double next_return_at{};
     double next_evacuate_at{};
+    double empty_since{};
+    bool occupied_once{};
     bool closed{}, cleared{}, rewarded{}, finished{};
     std::map<core::AccountId, double> contributions;
     std::map<core::LifeId, core::AccountId> participants;

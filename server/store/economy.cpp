@@ -122,6 +122,12 @@ NpcStatus read_npc_status(sqlite3* db, const std::string& token, double now) {
   Statement profile(db, "SELECT experience FROM profiles WHERE account=?1", token);
   const auto experience =
       profile.step() == SQLITE_ROW ? sqlite3_column_int64(profile.value, 0) : 0;
+  // Cap decayed debt at experience/21 (0% energy floor) so lowering an account's
+  // level/experience never traps Crystal energy at 0% for days/weeks.
+  const auto max_debt = std::max<std::int64_t>(0, experience / 21);
+  if (result.crystal_decayed_debt > max_debt) {
+    result.crystal_decayed_debt = max_debt;
+  }
   result.crystal_capacity = std::max<std::int64_t>(1, (experience - result.crystal_decayed_debt) / 20);
   result.crystal_energy = std::clamp(
       static_cast<double>(result.crystal_capacity - result.crystal_decayed_debt) /

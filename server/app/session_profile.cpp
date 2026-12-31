@@ -144,8 +144,14 @@ wire::GuestProfile load_profile(store::Guests& guests, const LogicalSession& sta
     result.oracle_used_at = npc.oracle_ready_at - core::oracle_cooldown;
   }
   if (npc.crystal_updated_at > 0) {
-    result.crystal_energy_at = npc.crystal_updated_at;
-    result.crystal_energy_spent = npc.crystal_debt;
+    const auto max_debt = std::max<std::int64_t>(0, result.experience / 21);
+    if (npc.crystal_debt > max_debt) {
+      result.crystal_energy_at = static_cast<double>(clock.unix_milliseconds()) / 1000;
+      result.crystal_energy_spent = std::min(npc.crystal_decayed_debt, max_debt);
+    } else {
+      result.crystal_energy_at = npc.crystal_updated_at;
+      result.crystal_energy_spent = npc.crystal_debt;
+    }
   }
   for (const auto id : guests.talents(state.identity)) {
     result.talents.at(id / 8) |= static_cast<std::uint8_t>(1u << (id % 8));
@@ -256,10 +262,18 @@ wire::GuestProfile stored_profile(store::Guests& guests, const LogicalSession& s
         result.talents.at(id / 8) |= static_cast<std::uint8_t>(1u << (id % 8));
       }
     }
-    // The client computes displayed bag counts as (profile.inventory - active flower's equipment).
-    // Subtract petals currently equipped on sibling split clones (excluding the single shared
-    // primary Soul Splitter) so clones cannot see sibling-worn petals as available in their bag.
+    // Native client.wasm f721 displays bag count = profile.inventory - f581(type, rarity).
+    // For every sibling split flower present in view field 48, native f581 ALREADY subtracts
+    // each petal in that sibling's equipment component — with two quirks:
+    //   1. It subtracts the sibling's shared primary Soul Splitter copy even though all clones
+    //      share one copy (compensate with +1).
+    //   2. For a primary-slot Mimic (s < p_slots), f581 resolves it to its left-neighbor petal
+    //      type (if mimickable, i.e. anything other than Mimic or Soul Splitter), so f581
+    //      subtracts 0 from Mimic and falsely subtracts 1 from (prev_type, mimic.rarity)
+    //      (compensate with -1 on Mimic and +1 on the left neighbor at mimic's rarity).
+    // Only siblings NOT yet projected in view field 48 need direct full subtraction.
     const auto splitter_type = world::client_petal(world::Petal::splitter);
+    const auto mimic_type = world::client_petal(world::Petal::mimic);
     std::optional<std::uint8_t> shared_splitter_rarity;
     const auto p0_slots = core::talent_effects(state.split_parts[0].talents).slots;
     for (std::size_t s = 0; s < std::min(p0_slots, state.split_parts[0].equipment.size()); ++s) {
@@ -269,22 +283,67 @@ wire::GuestProfile stored_profile(store::Guests& guests, const LogicalSession& s
         shared_splitter_rarity = item.rarity;
       }
     }
+    const auto add_inventory = [&](std::uint32_t type, std::uint8_t rarity, std::uint32_t delta) {
+      const auto slot_index = wire::inventory_slot_index(type, rarity);
+      const auto max_val = std::numeric_limits<std::uint32_t>::max();
+      result.inventory[slot_index] =
+          result.inventory[slot_index] > max_val - delta ? max_val : result.inventory[slot_index] + delta;
+    };
+    const auto sub_inventory = [&](std::uint32_t type, std::uint8_t rarity) {
+      const auto slot_index = wire::inventory_slot_index(type, rarity);
+      if (result.inventory[slot_index] > 0) --result.inventory[slot_index];
+    };
     for (std::size_t p = 0; p < state.split_parts.size(); ++p) {
       if (p == state.active_split_part) continue;
       const auto& part = state.split_parts[p];
       const auto p_slots = core::talent_effects(part.talents).slots;
-      bool shared_splitter_skipped = false;
-      for (std::size_t s = 0; s < part.equipment.size(); ++s) {
-        const auto& item = part.equipment[s];
-        if (!item.type) continue;
-        if (shared_splitter_rarity && item.type == splitter_type &&
-            item.rarity == *shared_splitter_rarity && s < p_slots && !shared_splitter_skipped) {
-          shared_splitter_skipped = true;
-          continue;
+      core::EntityId part_body = part.body;
+      if (const auto* w = state.world) {
+        if (const auto* rec = w->players().find_account(part.account); rec && rec->body.valid()) {
+          part_body = rec->body;
         }
-        const auto slot_index = wire::inventory_slot_index(item.type, item.rarity);
-        if (result.inventory[slot_index] > 0) {
-          --result.inventory[slot_index];
+      }
+      // Any sibling body already projected to the client (present in wire_handles and
+      // last_entities) is either already in view field 48 or moving from view_follow into
+      // view field 48 on this switch — in both cases native f581 subtracts its equipped petals.
+      const bool in_field_48 =
+          part_body.valid() && state.wire_handles.contains(part_body) &&
+          state.last_entities.contains(part_body);
+      bool shared_splitter_handled = false;
+      if (in_field_48) {
+        for (std::size_t s = 0; s < std::min(p_slots, part.equipment.size()); ++s) {
+          const auto& item = part.equipment[s];
+          if (!item.type) continue;
+          if (shared_splitter_rarity && item.type == splitter_type &&
+              item.rarity == *shared_splitter_rarity && !shared_splitter_handled) {
+            shared_splitter_handled = true;
+            add_inventory(item.type, item.rarity, 1);
+            continue;
+          }
+          if (item.type == mimic_type) {
+            sub_inventory(mimic_type, item.rarity);
+            if (p_slots > 0) {
+              const std::size_t prev_slot = s == 0 ? p_slots - 1 : s - 1;
+              if (prev_slot < part.equipment.size()) {
+                const auto prev_type = part.equipment[prev_slot].type;
+                if (prev_type >= 1 && prev_type <= 118 &&
+                    prev_type != mimic_type && prev_type != splitter_type) {
+                  add_inventory(prev_type, item.rarity, 1);
+                }
+              }
+            }
+          }
+        }
+      } else {
+        for (std::size_t s = 0; s < part.equipment.size(); ++s) {
+          const auto& item = part.equipment[s];
+          if (!item.type) continue;
+          if (shared_splitter_rarity && item.type == splitter_type &&
+              item.rarity == *shared_splitter_rarity && s < p_slots && !shared_splitter_handled) {
+            shared_splitter_handled = true;
+            continue;
+          }
+          sub_inventory(item.type, item.rarity);
         }
       }
     }
@@ -741,13 +800,15 @@ bool Sessions::cancel_server_lifecycle(std::string cancelled_by) {
 }
 
 Sessions::AdminActionOutcome Sessions::kick_admin_player(const std::string& identity,
-                                                         std::string_view reason) {
+                                                         std::string_view reason,
+                                                         std::uint32_t disconnect_code) {
   const auto account = account_from_token(identity);
   const auto found = by_identity_.find(identity);
   const auto state = found == by_identity_.end() ? nullptr : found->second.lock();
   std::size_t closed = 0;
   if (lifecycle_hooks_.kick_account) {
-    closed = lifecycle_hooks_.kick_account(account, reason.empty() ? "Kicked by administrator" : reason);
+    closed = lifecycle_hooks_.kick_account(
+        account, reason.empty() ? "Kicked by administrator" : reason, disconnect_code);
   }
   bool was_online = closed > 0;
   if (state) {

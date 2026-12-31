@@ -378,6 +378,7 @@ bool Sessions::handle_admin_chat_command(LogicalSession& state, std::string_view
   auto reply = [&](std::string_view text) {
     social_notice(state, text);
   };
+  log_activity(state, "admin_cmd", "{\"cmd\":" + core::quote_json(message) + "}");
 
   if (verb == "!help") {
     reply("[ADMIN 指令帮助]");
@@ -1442,6 +1443,1040 @@ bool Sessions::handle_admin_chat_command(LogicalSession& state, std::string_view
   }
 
   return false;
+}
+
+namespace {
+
+std::optional<std::uint32_t> parse_disconnect_code(std::string_view raw) {
+  if (const auto n = parse_i64(raw)) {
+    if (*n >= 2 && *n <= 10) return static_cast<std::uint32_t>(*n);
+    return std::nullopt;
+  }
+  const auto key = normalize_key(raw);
+  if (key == "serverfull" || key == "full") return wire::disconnect_reason::server_full;
+  if (key == "invalidtoken" || key == "token") return wire::disconnect_reason::invalid_token;
+  if (key == "protocolerror" || key == "protocol") return wire::disconnect_reason::protocol_error;
+  if (key == "shuttingdown" || key == "shutdown") return wire::disconnect_reason::shutting_down;
+  if (key == "toomanyconnections" || key == "toomany") {
+    return wire::disconnect_reason::too_many_connections;
+  }
+  if (key == "idle") return wire::disconnect_reason::idle;
+  if (key == "banned" || key == "ban") return wire::disconnect_reason::banned;
+  if (key == "kicked" || key == "kick") return wire::disconnect_reason::kicked;
+  if (key == "servererror" || key == "error") return wire::disconnect_reason::server_error;
+  return std::nullopt;
+}
+
+std::pair<std::string_view, std::optional<std::string_view>> split_colon_spec(std::string_view s) {
+  const auto pos = s.find(':');
+  if (pos == std::string_view::npos) return {s, std::nullopt};
+  return {s.substr(0, pos), s.substr(pos + 1)};
+}
+
+bool is_known_native_admin_command(std::string_view verb) {
+  static constexpr std::array<std::string_view, 46> commands{{
+      "/create-drop",     "/refresh-map",      "/spawn-sacrifice",
+      "/force-shop",      "/calculate-next-shop", "/dispell",
+      "/invulnerable",    "/uncollidable",     "/skin",
+      "/view-ghosts",     "/complete-gallery", "/reset-crystal",
+      "/reset-coin-delay","/force-open-rift",  "/tap",
+      "/make-extra-slot", "/disconnect",       "/spawn-mob",
+      "/warp",            "/goto",             "/bring",
+      "/kill",            "/kill-mobs",        "/revive",
+      "/levelup",         "/set-level",        "/reset-talents",
+      "/one-of-everything","/set-loadout",     "/lock-loadout",
+      "/lock-in-hel",     "/unlock-from-hel",  "/change-name",
+      "/flush",           "/wipe",             "/wipe-achievements",
+      "/disable-save",    "/force-team",       "/isolate",
+      "/unisolate",       "/afk-check",        "/bot-finder",
+      "/contagious-corruption", "/purge-contagious-corruption",
+      "/dev-boss",        "/fill-chat",
+  }};
+  return std::ranges::find(commands, verb) != commands.end() || verb == "/fake-achievements" ||
+         verb == "/admin-help";
+}
+
+}  // namespace
+
+void Sessions::receive_chat_command(LogicalSession& state, std::string_view raw) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+  if (raw.empty()) return;
+  std::string normalized(raw);
+  if (normalized.front() != '/' && normalized.front() != '!') {
+    normalized.insert(normalized.begin(), '/');
+  }
+  if (normalized.front() == '!') {
+    if (!handle_admin_chat_command(state, normalized)) {
+      social_notice(state, guests_.is_admin(state.identity)
+                               ? "[ADMIN] 未知管理员指令。"
+                               : "Only administrators can use this command.");
+    }
+    return;
+  }
+  if (handle_guild_chat_command(state, normalized)) {
+    return;
+  }
+  if (!handle_native_admin_slash_command(state, normalized)) {
+    social_notice(state, guests_.is_admin(state.identity)
+                             ? "[ADMIN] 未知指令：" + normalized
+                             : "Only administrators can use this command.");
+  }
+}
+
+bool Sessions::handle_native_admin_slash_command(LogicalSession& state, std::string_view message) {
+  const auto tokens = tokenize_args(message);
+  if (tokens.empty()) return false;
+  const auto verb = to_lower_ascii(tokens[0]);
+  if (!is_known_native_admin_command(verb)) {
+    return false;
+  }
+  auto reply = [&](std::string_view text) {
+    social_notice(state, text);
+  };
+  if (!guests_.is_admin(state.identity)) {
+    reply("仅管理员可使用该指令。 / Admin permission required.");
+    return true;
+  }
+  log_activity(state, "admin_cmd", "{\"cmd\":" + core::quote_json(message) + "}");
+
+  const auto* catalog = state.world && state.world->catalog()
+                            ? state.world->catalog()
+                            : (world_ ? world_->catalog() : nullptr);
+
+  const auto self_position = [&]() -> core::Vec2 {
+    core::Vec2 origin{state.entity_x, state.entity_y};
+    if (state.world) {
+      if (const auto* active_body =
+              state.body.valid() ? state.world->bodies().find(state.body) : nullptr) {
+        origin = active_body->position;
+      } else if (const auto* player = state.world->players().find_account(state.account)) {
+        if (const auto* body = state.world->bodies().find(player->body)) {
+          origin = body->position;
+        }
+      }
+    }
+    return origin;
+  };
+
+  const auto resolve_account = [&](std::string_view query) -> std::optional<std::string> {
+    const auto low = to_lower_ascii(query);
+    if (low.empty() || low == "self" || low == "@me" || low == "me") return state.identity;
+    return social_target(query);
+  };
+
+  const auto resolve_targets = [&](std::size_t start_index,
+                                   bool default_self) -> std::vector<std::string> {
+    std::vector<std::string> result;
+    if (start_index >= tokens.size()) {
+      if (default_self) result.push_back(state.identity);
+      return result;
+    }
+    for (std::size_t i = start_index; i < tokens.size(); ++i) {
+      const auto low = to_lower_ascii(tokens[i]);
+      if (low == "@all" || low == "all") {
+        for (const auto& id : online_identities()) {
+          if (std::ranges::find(result, id) == result.end()) result.push_back(id);
+        }
+      } else if (low == "@map" || low == "map") {
+        if (state.world) {
+          for (const auto& id : online_identities()) {
+            const auto sess = online(id);
+            if (sess && sess->world == state.world &&
+                std::ranges::find(result, id) == result.end()) {
+              result.push_back(id);
+            }
+          }
+        }
+      } else if (const auto acc = resolve_account(tokens[i])) {
+        if (std::ranges::find(result, *acc) == result.end()) result.push_back(*acc);
+      }
+    }
+    return result;
+  };
+
+  if (verb == "/admin-help") {
+    reply("[ADMIN 原生指令] /create-drop /spawn-mob /spawn-sacrifice /refresh-map /force-shop /calculate-next-shop");
+    reply("[ADMIN 状态控制] /dispell /invulnerable /uncollidable /skin /tap /kill /revive /kill-mobs");
+    reply("[ADMIN 玩家与进度] /warp /goto /bring /levelup /reset-talents /complete-gallery /reset-crystal /reset-coin-delay");
+    reply("[ADMIN 装备与系统] /one-of-everything /set-loadout /make-extra-slot /lock-in-hel /unlock-from-hel /change-name /disconnect /flush");
+    return true;
+  }
+
+  if (verb == "/create-drop") {
+    if (!state.playing || !state.world || !catalog) {
+      reply("[ADMIN] 请先进入地图后再使用 /create-drop。");
+      return true;
+    }
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：/create-drop <花瓣[:稀有度]> [稀有度] [数量=1]");
+      return true;
+    }
+    const auto [petal_part, colon_rarity] = split_colon_spec(tokens[1]);
+    const auto found = find_petal_definition(*catalog, petal_part);
+    if (!found.match) {
+      reply("[ADMIN] 未找到花瓣：" + std::string(petal_part));
+      return true;
+    }
+    std::optional<world::Rarity> rarity;
+    std::size_t next_idx = 2;
+    if (colon_rarity) {
+      rarity = parse_rarity(*colon_rarity);
+    } else if (tokens.size() >= 3) {
+      if (const auto parsed_r = parse_rarity(tokens[2])) {
+        rarity = parsed_r;
+        next_idx = 3;
+      }
+    }
+    if (!rarity) rarity = world::Rarity::super;
+    if (!found.match->rarities[*rarity]) {
+      reply("[ADMIN] 花瓣 " + found.match->name + " 不支持稀有度 " +
+            std::string(rarity_display(world::client_rarity(*rarity))) + "。");
+      return true;
+    }
+    std::uint64_t count = 1;
+    if (next_idx < tokens.size()) {
+      const auto parsed_c = parse_i64(tokens[next_idx]);
+      if (!parsed_c || *parsed_c < 1 || *parsed_c > 100000) {
+        reply("[ADMIN] 数量须为 1 ~ 100000。");
+        return true;
+      }
+      count = static_cast<std::uint64_t>(*parsed_c);
+    }
+    const auto origin = self_position();
+    const auto drop_id = state.world->spawn_drop(found.match->kind, *rarity,
+                                                 origin + core::Vec2{48.0, 0.0},
+                                                 state.account, count);
+    if (!drop_id.valid()) {
+      reply("[ADMIN] 当前地图掉落物或实体已满，生成失败。");
+      return true;
+    }
+    guests_.admin_record_audit(
+        state.identity, "create_drop",
+        "生成掉落 " + std::string(rarity_display(world::client_rarity(*rarity))) + " " +
+            found.match->name + " ×" + std::to_string(count),
+        state.world->map().map_id(), state.world->map().map_id(), false, "");
+    reply("[ADMIN] 已生成掉落：" + std::string(rarity_display(world::client_rarity(*rarity))) +
+          " " + found.match->name + " ×" + std::to_string(count) + "。");
+    return true;
+  }
+
+  if (verb == "/refresh-map") {
+    if (!state.world) {
+      reply("[ADMIN] 当前未绑定世界实例。");
+      return true;
+    }
+    const bool include_rare =
+        tokens.size() >= 2 &&
+        (to_lower_ascii(tokens[1]) == "all" || to_lower_ascii(tokens[1]) == "rare");
+    const auto map_id = state.world->map().map_id();
+    const auto cleared_mobs = state.world->clear_wild_mobs(include_rare);
+    const auto cleared_drops = state.world->clear_drops(false);
+    if (map_id == "pyramid" && !state.world->pyramid_changing()) {
+      state.world->begin_pyramid_shift();
+    }
+    guests_.admin_record_audit(
+        state.identity, "refresh_map",
+        "刷新地图 " + map_id + "（清理怪物 " + std::to_string(cleared_mobs) + "，掉落 " +
+            std::to_string(cleared_drops) + "）",
+        map_id, map_id, false, "");
+    reply("[ADMIN] 已刷新地图 " + map_id + "：清理怪物 " + std::to_string(cleared_mobs) +
+          " 只，清理掉落 " + std::to_string(cleared_drops) + " 项。");
+    return true;
+  }
+
+  if (verb == "/spawn-mob") {
+    if (!state.playing || !state.world || !catalog) {
+      reply("[ADMIN] 请先进入地图后再使用 /spawn-mob。");
+      return true;
+    }
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：/spawn-mob <怪物[:稀有度]> [稀有度] [数量=1]");
+      return true;
+    }
+    const auto [mob_part, colon_rarity] = split_colon_spec(tokens[1]);
+    std::optional<world::Rarity> rarity;
+    std::size_t next_idx = 2;
+    std::string mob_query(mob_part);
+    if (colon_rarity) {
+      rarity = parse_rarity(*colon_rarity);
+    } else if (tokens.size() >= 3) {
+      std::size_t end = tokens.size();
+      if (tokens.size() >= 4 && parse_i64(tokens.back())) --end;
+      if (const auto parsed_r = parse_rarity(tokens[end - 1])) {
+        rarity = parsed_r;
+        mob_query = join_tokens(tokens, 1, end - 1);
+        next_idx = end;
+      }
+    }
+    if (!rarity) rarity = world::Rarity::super;
+    std::int64_t count = 1;
+    if (next_idx < tokens.size()) {
+      const auto parsed_c = parse_i64(tokens[next_idx]);
+      if (!parsed_c || *parsed_c < 1 || *parsed_c > 100) {
+        reply("[ADMIN] 数量须为 1 ~ 100。");
+        return true;
+      }
+      count = *parsed_c;
+    }
+    const auto found = find_mob_definition(*catalog, mob_query);
+    if (!found.match) {
+      reply("[ADMIN] 未找到怪物：" + mob_query);
+      return true;
+    }
+    if (!found.match->rarities[*rarity]) {
+      reply("[ADMIN] 怪物 " + found.match->name + " 不支持稀有度 " +
+            std::string(rarity_display(world::client_rarity(*rarity))) + "。");
+      return true;
+    }
+    const double clearance =
+        world::radius_for_rarity(found.match->simulation_radius_max, *rarity);
+    const auto point = find_spawn_point(state.world->map(), self_position(), clearance);
+    if (!point) {
+      reply("[ADMIN] 当前位置空间不足，请移至空旷处。");
+      return true;
+    }
+    const auto batch = state.world->spawn_mobs_at_tracked(
+        found.match->kind, *rarity, *point, static_cast<std::size_t>(count));
+    if (batch.positions.empty()) {
+      reply("[ADMIN] 当前地图怪物数量已达上限。");
+      return true;
+    }
+    const auto map_id = state.world->map().map_id();
+    guests_.admin_record_audit(
+        state.identity, "spawn_mob",
+        "在 " + map_id + " 生成 " + std::to_string(batch.positions.size()) + " 只 " +
+            std::string(rarity_display(world::client_rarity(*rarity))) + " " + found.match->name,
+        map_id, map_id, false, "");
+    reply("[ADMIN] 已生成 " + std::to_string(batch.positions.size()) + " 只 " +
+          std::string(rarity_display(world::client_rarity(*rarity))) + " " + found.match->name + "。");
+    return true;
+  }
+
+  if (verb == "/spawn-sacrifice") {
+    if (!state.playing || !state.world || !catalog) {
+      reply("[ADMIN] 请先进入地图后再使用 /spawn-sacrifice。");
+      return true;
+    }
+    world::Mob kind = world::Mob::none;
+    world::Rarity rarity = world::Rarity::super;
+    const auto origin = self_position();
+    if (tokens.size() >= 2) {
+      const auto [mob_part, colon_rarity] = split_colon_spec(tokens[1]);
+      std::string mob_query(mob_part);
+      if (colon_rarity) {
+        if (const auto parsed_r = parse_rarity(*colon_rarity)) rarity = *parsed_r;
+      } else if (tokens.size() >= 3) {
+        if (const auto parsed_r = parse_rarity(tokens.back())) {
+          rarity = *parsed_r;
+          mob_query = join_tokens(tokens, 1, tokens.size() - 1);
+        }
+      }
+      if (const auto only_r = parse_rarity(tokens[1]); only_r && tokens.size() == 2) {
+        rarity = *only_r;
+      } else {
+        const auto found = find_mob_definition(*catalog, mob_query);
+        if (!found.match) {
+          reply("[ADMIN] 未找到怪物：" + mob_query);
+          return true;
+        }
+        kind = found.match->kind;
+      }
+    }
+    if (kind == world::Mob::none) {
+      const auto& areas = state.world->map().spawn_areas();
+      for (const auto& area : areas) {
+        if (!area.contains(origin)) continue;
+        for (const auto& m : area.mobs) {
+          if (m.kind != world::Mob::none && m.map_object == world::MapObjectKind::none &&
+              m.weight > 0) {
+            kind = m.kind;
+            break;
+          }
+        }
+        if (kind != world::Mob::none) break;
+      }
+      if (kind == world::Mob::none) {
+        for (const auto& area : areas) {
+          for (const auto& m : area.mobs) {
+            if (m.kind != world::Mob::none && m.map_object == world::MapObjectKind::none &&
+                m.weight > 0) {
+              kind = m.kind;
+              break;
+            }
+          }
+          if (kind != world::Mob::none) break;
+        }
+      }
+    }
+    if (kind == world::Mob::none) {
+      reply("[ADMIN] 当前地图没有可用的血祭怪物池，请指定怪物名称。");
+      return true;
+    }
+    const auto spawned = state.world->spawn_sacrifice_mob(kind, rarity, origin);
+    if (!spawned.valid()) {
+      reply("[ADMIN] 血祭怪物生成失败（位置受阻或实体上限已满）。");
+      return true;
+    }
+    const auto* def = catalog->find_mob(kind);
+    const std::string mob_name = def ? def->name : std::string(world::mob_sid(kind));
+    guests_.admin_record_audit(
+        state.identity, "spawn_sacrifice",
+        "血祭召唤 " + std::string(rarity_display(world::client_rarity(rarity))) + " " + mob_name,
+        state.world->map().map_id(), state.world->map().map_id(), false, "");
+    reply("[ADMIN] 已血祭召唤 " + std::string(rarity_display(world::client_rarity(rarity))) +
+          " " + mob_name + "。");
+    return true;
+  }
+
+  if (verb == "/force-shop") {
+    if (!catalog) {
+      reply("[ADMIN] 目录尚未就绪。");
+      return true;
+    }
+    const auto now = unix_seconds();
+    const auto cached_settings = guests_.cached_world_settings();
+    const auto shop_rules = catalog->cached_effective_shop_rules(
+        cached_settings.cache_id, cached_settings.value->gameplay_tuning);
+    if (tokens.size() == 1 || to_lower_ascii(tokens[1]) == "refresh") {
+      const auto res = guests_.admin_refresh_shop(state.identity, *shop_rules, now);
+      if (!res.committed) {
+        reply("[ADMIN] 刷新商店失败：" + res.error);
+        return true;
+      }
+      invalidate_shop_projection();
+      refresh_shop_projection(*catalog);
+      reply("[ADMIN] 已强制刷新全服商店货架。");
+      return true;
+    }
+    std::vector<store::ShopOffer> offers;
+    const auto current = guests_.shop(state.identity, *shop_rules, now);
+    for (std::size_t i = 1; i < tokens.size() && offers.size() < 10; ++i) {
+      const auto [petal_part, rarity_part] = split_colon_spec(tokens[i]);
+      const auto found = find_petal_definition(*catalog, petal_part);
+      if (!found.match) {
+        reply("[ADMIN] 未找到花瓣：" + std::string(petal_part));
+        return true;
+      }
+      const auto r = rarity_part ? parse_rarity(*rarity_part) : std::optional{world::Rarity::super};
+      if (!r || world::client_rarity(*r) < 4 || world::client_rarity(*r) > 7) {
+        reply("[ADMIN] 商店花瓣稀有度须为 Legendary(4) ~ Super(7)。");
+        return true;
+      }
+      offers.push_back({world::client_petal(found.match->kind),
+                        static_cast<int>(world::client_rarity(*r)), 0});
+    }
+    if (offers.empty()) {
+      reply("[ADMIN] 用法：/force-shop [refresh | <花瓣:稀有度> ...]");
+      return true;
+    }
+    std::size_t pad = 0;
+    while (offers.size() < 10) {
+      if (pad < current.offers.size()) offers.push_back(current.offers[pad++]);
+      else offers.push_back(offers.front());
+    }
+    const auto res = guests_.admin_set_shop_offers(state.identity, offers, *shop_rules, now, false);
+    if (!res.committed) {
+      reply("[ADMIN] 设置商店失败：" + res.error);
+      return true;
+    }
+    invalidate_shop_projection();
+    refresh_shop_projection(*catalog);
+    reply("[ADMIN] 已更新全服商店 10 格货架。");
+    return true;
+  }
+
+  if (verb == "/calculate-next-shop") {
+    if (!catalog) {
+      reply("[ADMIN] 目录尚未就绪。");
+      return true;
+    }
+    const auto now = unix_seconds();
+    const auto cached_settings = guests_.cached_world_settings();
+    const auto shop_rules = catalog->cached_effective_shop_rules(
+        cached_settings.cache_id, cached_settings.value->gameplay_tuning);
+    const auto current = guests_.shop(state.identity, *shop_rules, now);
+    const auto remaining = std::max<std::int64_t>(
+        0, static_cast<std::int64_t>(std::llround(current.next_refresh_at - now)));
+    reply("[ADMIN] 当前商店轮次 #" + std::to_string(current.rotation) + "，距离下次刷新还剩 " +
+          std::to_string(remaining / 3600) + "h " + std::to_string((remaining % 3600) / 60) +
+          "m " + std::to_string(remaining % 60) + "s。");
+    return true;
+  }
+
+  if (verb == "/dispell") {
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    std::size_t affected = 0;
+    for (const auto& id : targets) {
+      if (const auto sess = online(id); sess && sess->world && sess->playing) {
+        if (sess->world->dispell_player(sess->account)) ++affected;
+      }
+    }
+    reply("[ADMIN] 已净化并回满 " + std::to_string(affected) + " 名玩家的负面状态。");
+    return true;
+  }
+
+  if (verb == "/invulnerable") {
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    for (const auto& id : targets) {
+      const auto sess = online(id);
+      if (!sess || !sess->world) continue;
+      const bool enabled = sess->world->toggle_admin_invulnerable(sess->account);
+      const auto target_name = sess->name.empty() ? store::public_account_id(id) : sess->name;
+      reply("[ADMIN] " + target_name + " 无敌模式：" + (enabled ? "已开启" : "已关闭") + "。");
+    }
+    return true;
+  }
+
+  if (verb == "/uncollidable") {
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    for (const auto& id : targets) {
+      const auto sess = online(id);
+      if (!sess || !sess->world) continue;
+      const bool enabled = sess->world->toggle_admin_uncollidable(sess->account);
+      const auto target_name = sess->name.empty() ? store::public_account_id(id) : sess->name;
+      reply("[ADMIN] " + target_name + " 穿墙/无碰撞模式：" + (enabled ? "已开启" : "已关闭") + "。");
+    }
+    return true;
+  }
+
+  if (verb == "/skin") {
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：/skin <皮肤ID 0~255> [玩家=self]");
+      return true;
+    }
+    const auto parsed = parse_i64(tokens[1]);
+    if (!parsed || *parsed < 0 || *parsed > 255) {
+      reply("[ADMIN] 皮肤 ID 须为 0 ~ 255 的整数（0 表示恢复默认）。");
+      return true;
+    }
+    const auto targets = resolve_targets(2, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    for (const auto& id : targets) {
+      const auto sess = online(id);
+      if (!sess || !sess->world) continue;
+      sess->world->set_custom_flower_skin(sess->account, static_cast<std::uint8_t>(*parsed));
+    }
+    reply("[ADMIN] 已设置花朵皮肤 ID 为 " + std::to_string(*parsed) + "。");
+    return true;
+  }
+
+  if (verb == "/view-ghosts") {
+    reply("[ADMIN] 当前地图已实时同步所有阵亡花朵/幽灵状态。");
+    return true;
+  }
+
+  if (verb == "/complete-gallery") {
+    if (!catalog) {
+      reply("[ADMIN] 目录尚未就绪。");
+      return true;
+    }
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    std::vector<std::pair<std::uint32_t, std::uint8_t>> entries;
+    for (const auto& def : catalog->mobs()) {
+      if (def.role == world::MobRole::segment) continue;
+      const auto mob_id = world::client_mob(def.kind);
+      if (mob_id < 1 || mob_id > 84 || mob_id == 57) continue;
+      for (int r = 0; r <= store::limits::maximum_rarity; ++r) {
+        if (const auto rr = world::rarity_from_client(r); rr && def.rarities[*rr]) {
+          entries.emplace_back(mob_id, static_cast<std::uint8_t>(r));
+        }
+      }
+    }
+    std::size_t ok_count = 0;
+    for (const auto& id : targets) {
+      const auto res = guests_.admin_complete_gallery(state.identity, id, entries);
+      if (res.committed) {
+        refresh_admin_profile(id);
+        ++ok_count;
+      }
+    }
+    reply("[ADMIN] 已为 " + std::to_string(ok_count) + " 名玩家解锁全部怪物图鉴（共 " +
+          std::to_string(entries.size()) + " 项）。");
+    return true;
+  }
+
+  if (verb == "/reset-crystal") {
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    std::size_t ok_count = 0;
+    const auto now = unix_seconds();
+    for (const auto& id : targets) {
+      if (guests_.admin_reset_crystal(state.identity, id, now).committed) {
+        refresh_admin_profile(id);
+        ++ok_count;
+      }
+    }
+    reply("[ADMIN] 已为 " + std::to_string(ok_count) + " 名玩家重置水晶充能至 100%。");
+    return true;
+  }
+
+  if (verb == "/reset-coin-delay") {
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    std::size_t ok_count = 0;
+    for (const auto& id : targets) {
+      if (guests_.admin_reset_coin_delay(state.identity, id).committed) {
+        refresh_admin_profile(id);
+        ++ok_count;
+      }
+    }
+    reply("[ADMIN] 已为 " + std::to_string(ok_count) + " 名玩家重置 Trader / Oracle 冷却时间。");
+    return true;
+  }
+
+  if (verb == "/force-open-rift") {
+    reply("[ADMIN] 裂隙（Rift）为独立进程模式，当前世界服未内嵌裂隙实例。");
+    return true;
+  }
+
+  if (verb == "/tap") {
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    std::size_t affected = 0;
+    for (const auto& id : targets) {
+      if (const auto sess = online(id); sess && sess->world && sess->playing) {
+        if (sess->world->tap_player(sess->account)) ++affected;
+      }
+    }
+    reply("[ADMIN] 已将 " + std::to_string(affected) + " 名玩家的血量压至 1 HP。");
+    return true;
+  }
+
+  if (verb == "/make-extra-slot") {
+    const auto targets = resolve_targets(1, true);
+    if (targets.empty()) {
+      reply("[ADMIN] 未找到目标玩家。");
+      return true;
+    }
+    for (const auto& id : targets) {
+      const auto current = guests_.talents(id);
+      std::optional<std::uint32_t> next_slot;
+      for (std::uint32_t tid = 7; tid <= 11; ++tid) {
+        if (!current.contains(tid)) {
+          next_slot = tid;
+          break;
+        }
+      }
+      if (!next_slot) {
+        reply("[ADMIN] 玩家 " + guests_.name(id) + " 已拥有全部 10 个槽位。");
+        continue;
+      }
+      const auto key = "admin-slot:" + std::to_string(static_cast<std::int64_t>(unix_seconds() * 1000)) +
+                       ":" + std::to_string(*next_slot);
+      const auto res = guests_.change_talents(id, key, *next_slot, true, 0);
+      if (res.committed) {
+        refresh_admin_profile(id);
+        reply("[ADMIN] 已为 " + guests_.name(id) + " 解锁 1 个额外花瓣槽位。");
+      } else {
+        reply("[ADMIN] 解锁槽位失败（" + res.error + "，可先使用 /levelup 提升等级或重置天赋）。");
+      }
+    }
+    return true;
+  }
+
+  if (verb == "/disconnect") {
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：/disconnect <原因或代码2~10> <玩家...> 或 /disconnect <玩家>");
+      return true;
+    }
+    std::uint32_t code = wire::disconnect_reason::kicked;
+    std::size_t target_start = 1;
+    std::string reason_label = "kicked";
+    if (const auto parsed = parse_disconnect_code(tokens[1])) {
+      code = *parsed;
+      reason_label = tokens[1];
+      target_start = 2;
+    }
+    const auto targets = resolve_targets(target_start, false);
+    if (targets.empty()) {
+      reply("[ADMIN] 请指定要断开连接的目标玩家（或输入 self 断开自己）。");
+      return true;
+    }
+    std::size_t disconnected = 0;
+    for (const auto& id : targets) {
+      const auto out = kick_admin_player(id, "Admin /disconnect (" + reason_label + ")", code);
+      if (out.ok) ++disconnected;
+    }
+    guests_.admin_record_audit(
+        state.identity, "disconnect",
+        "使用 /disconnect (code=" + std::to_string(code) + ") 断开 " +
+            std::to_string(disconnected) + " 名玩家",
+        "disconnect", reason_label, false, "");
+    reply("[ADMIN] 已断开 " + std::to_string(disconnected) + " 名玩家连接（code=" +
+          std::to_string(code) + "）。");
+    return true;
+  }
+
+  if (verb == "/warp" || verb == "/goto") {
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：" + verb + " <地图|玩家|x y> [目标玩家]");
+      return true;
+    }
+    // Check coordinates: /warp x y [target]
+    if (tokens.size() >= 3 && parse_number(tokens[1]) && parse_number(tokens[2])) {
+      const core::Vec2 dest{*parse_number(tokens[1]), *parse_number(tokens[2])};
+      const auto targets = resolve_targets(3, true);
+      if (targets.empty() || !state.world) {
+        reply("[ADMIN] 目标不可用。");
+        return true;
+      }
+      const auto map_id = state.world->map().map_id();
+      std::size_t moved = 0;
+      for (const auto& id : targets) {
+        if (teleport_admin_player(id, map_id, dest).ok) ++moved;
+      }
+      reply("[ADMIN] 已传送 " + std::to_string(moved) + " 名玩家至 (" +
+            std::to_string(std::llround(dest.x)) + ", " + std::to_string(std::llround(dest.y)) + ")。");
+      return true;
+    }
+    // Map target
+    if (const auto map_id = resolve_map_name(tokens[1], router_, world_)) {
+      const auto targets = resolve_targets(2, true);
+      std::size_t moved = 0;
+      for (const auto& id : targets) {
+        if (teleport_admin_player(id, *map_id, std::nullopt).ok) ++moved;
+      }
+      reply("[ADMIN] 已将 " + std::to_string(moved) + " 名玩家传送至地图 " + *map_id + "。");
+      return true;
+    }
+    // Player target (/goto <player>)
+    if (const auto target_acc = resolve_account(tokens[1])) {
+      const auto target_sess = online(*target_acc);
+      if (!target_sess || !target_sess->world) {
+        reply("[ADMIN] 目标玩家不在线。");
+        return true;
+      }
+      core::Vec2 dest = target_sess->world->spawn_point();
+      if (target_sess->playing) {
+        if (const auto* tp = target_sess->world->players().find_account(target_sess->account)) {
+          if (const auto* body = target_sess->world->bodies().find(tp->body)) {
+            dest = body->position;
+          }
+        }
+      }
+      const auto out = teleport_admin_player(state.identity, target_sess->world->map().map_id(), dest);
+      reply(out.ok ? "[ADMIN] 已传送至 " + target_sess->name + " 身边。"
+                   : "[ADMIN] 传送失败：" + out.error);
+      return true;
+    }
+    reply("[ADMIN] 未找到地图或在线玩家：" + tokens[1]);
+    return true;
+  }
+
+  if (verb == "/bring") {
+    if (tokens.size() < 2 || !state.world) {
+      reply("[ADMIN] 用法：/bring <玩家...>");
+      return true;
+    }
+    const auto targets = resolve_targets(1, false);
+    const auto map_id = state.world->map().map_id();
+    const auto dest = state.playing ? self_position() : state.world->spawn_point();
+    std::size_t moved = 0;
+    for (const auto& id : targets) {
+      if (id == state.identity) continue;
+      if (teleport_admin_player(id, map_id, dest).ok) ++moved;
+    }
+    reply("[ADMIN] 已将 " + std::to_string(moved) + " 名玩家拉取至你身边。");
+    return true;
+  }
+
+  if (verb == "/kill") {
+    const auto targets = resolve_targets(1, true);
+    std::size_t killed = 0;
+    for (const auto& id : targets) {
+      if (kill_admin_player(id).ok) ++killed;
+    }
+    reply("[ADMIN] 已击杀 " + std::to_string(killed) + " 名在线玩家。");
+    return true;
+  }
+
+  if (verb == "/kill-mobs") {
+    if (!state.world) {
+      reply("[ADMIN] 当前未绑定世界实例。");
+      return true;
+    }
+    double radius = 0.0;
+    bool with_drops = false;
+    for (std::size_t i = 1; i < tokens.size(); ++i) {
+      const auto low = to_lower_ascii(tokens[i]);
+      if (low == "drops" || low == "true" || low == "1") {
+        with_drops = true;
+      } else if (low == "nodrops" || low == "false" || low == "0") {
+        with_drops = false;
+      } else if (const auto num = parse_number(tokens[i]); num && *num >= 0) {
+        radius = *num;
+      }
+    }
+    const auto count = state.world->kill_wild_mobs_in_radius(
+        self_position(), radius, with_drops, state.account);
+    guests_.admin_record_audit(
+        state.identity, "kill_mobs",
+        "击杀 " + state.world->map().map_id() + " 野生怪物 " + std::to_string(count) + " 只",
+        state.world->map().map_id(), state.world->map().map_id(), false, "");
+    reply("[ADMIN] 已清理/击杀 " + std::to_string(count) + " 只野生怪物" +
+          (with_drops ? "（结算掉落）。" : "（无掉落）。"));
+    return true;
+  }
+
+  if (verb == "/revive") {
+    const auto targets = resolve_targets(1, true);
+    std::size_t revived = 0;
+    for (const auto& id : targets) {
+      if (heal_admin_player(id).ok) ++revived;
+    }
+    reply("[ADMIN] 已复活/满血 " + std::to_string(revived) + " 名玩家。");
+    return true;
+  }
+
+  if (verb == "/levelup" || verb == "/set-level") {
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：" + verb + " <等级或增量> [玩家=self]");
+      return true;
+    }
+    const auto parsed = parse_i64(tokens[1]);
+    if (!parsed || *parsed < 0 || *parsed > static_cast<std::int64_t>(core::Progression::max_level)) {
+      reply("[ADMIN] 等级参数无效。");
+      return true;
+    }
+    const auto targets = resolve_targets(2, true);
+    const auto cap = guests_.progression().level_cap;
+    std::size_t updated = 0;
+    for (const auto& id : targets) {
+      const auto current_lvl = guests_.level(id);
+      const std::uint32_t next_lvl =
+          verb == "/set-level"
+              ? static_cast<std::uint32_t>(std::min<std::int64_t>(*parsed, cap))
+              : static_cast<std::uint32_t>(
+                    std::min<std::int64_t>(static_cast<std::int64_t>(current_lvl) + *parsed, cap));
+      const auto res = guests_.admin_merge_user(state.identity, id, {}, next_lvl);
+      if (res.committed) {
+        refresh_admin_profile(id);
+        ++updated;
+      }
+    }
+    reply("[ADMIN] 已调整 " + std::to_string(updated) + " 名玩家的等级。");
+    return true;
+  }
+
+  if (verb == "/reset-talents") {
+    const auto targets = resolve_targets(1, true);
+    std::size_t updated = 0;
+    for (const auto& id : targets) {
+      if (guests_.admin_reset_talents(state.identity, id).committed) {
+        refresh_admin_profile(id);
+        ++updated;
+      }
+    }
+    reply("[ADMIN] 已重置 " + std::to_string(updated) + " 名玩家的天赋。");
+    return true;
+  }
+
+  if (verb == "/one-of-everything") {
+    if (!catalog) {
+      reply("[ADMIN] 目录尚未就绪。");
+      return true;
+    }
+    std::optional<world::Rarity> single_rarity = world::Rarity::super;
+    bool all_rarities = false;
+    std::size_t target_start = 1;
+    if (tokens.size() >= 2) {
+      const auto low = to_lower_ascii(tokens[1]);
+      if (low == "all") {
+        all_rarities = true;
+        target_start = 2;
+      } else if (const auto parsed_r = parse_rarity(tokens[1])) {
+        single_rarity = *parsed_r;
+        target_start = 2;
+      }
+    }
+    const auto targets = resolve_targets(target_start, true);
+    std::vector<store::InventoryEntry> items;
+    for (const auto& def : catalog->petals()) {
+      const auto type = world::client_petal(def.kind);
+      if (type < 1 || type > store::limits::maximum_petal_type) continue;
+      if (all_rarities) {
+        for (int r = 0; r <= store::limits::maximum_droppable_rarity; ++r) {
+          if (const auto rr = world::rarity_from_client(r); rr && def.rarities[*rr]) {
+            items.push_back({type, r, 1});
+          }
+        }
+      } else if (single_rarity && def.rarities[*single_rarity]) {
+        items.push_back({type, static_cast<int>(world::client_rarity(*single_rarity)), 1});
+      }
+    }
+    std::size_t granted = 0;
+    for (const auto& id : targets) {
+      const auto res = guests_.admin_bulk_grant_user(
+          state.identity, id, std::nullopt, items, store::BulkGrantMode::add);
+      if (res.committed) {
+        refresh_admin_profile(id);
+        ++granted;
+      }
+    }
+    reply("[ADMIN] 已向 " + std::to_string(granted) + " 名玩家发放全图鉴花瓣（每项 ×1，共 " +
+          std::to_string(items.size()) + " 种）。");
+    return true;
+  }
+
+  if (verb == "/set-loadout") {
+    if (!catalog) {
+      reply("[ADMIN] 目录尚未就绪。");
+      return true;
+    }
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：/set-loadout <花瓣:稀有度> [花瓣:稀有度 ...]");
+      return true;
+    }
+    std::vector<store::InventoryEntry> grant_items;
+    std::vector<store::EquipmentEntry> equip_items;
+    const auto slots = guests_.equipment_slots(state.identity);
+    for (std::size_t i = 1; i < tokens.size() && equip_items.size() < slots; ++i) {
+      const auto [petal_part, rarity_part] = split_colon_spec(tokens[i]);
+      const auto found = find_petal_definition(*catalog, petal_part);
+      if (!found.match) {
+        reply("[ADMIN] 未找到花瓣：" + std::string(petal_part));
+        return true;
+      }
+      const auto r = rarity_part ? parse_rarity(*rarity_part) : std::optional{world::Rarity::super};
+      if (!r || !found.match->rarities[*r]) {
+        reply("[ADMIN] 花瓣稀有度无效：" + tokens[i]);
+        return true;
+      }
+      const auto type = world::client_petal(found.match->kind);
+      const int cr = static_cast<int>(world::client_rarity(*r));
+      equip_items.push_back({static_cast<std::uint32_t>(equip_items.size()), type, cr});
+      auto it = std::ranges::find_if(grant_items, [&](const auto& e) {
+        return e.type == type && e.rarity == cr;
+      });
+      if (it == grant_items.end()) grant_items.push_back({type, cr, 1});
+      else ++it->count;
+    }
+    (void)guests_.admin_bulk_grant_user(state.identity, state.identity, std::nullopt, grant_items,
+                                        store::BulkGrantMode::add);
+    const auto key = "admin-loadout:" + std::to_string(static_cast<std::int64_t>(unix_seconds() * 1000));
+    const auto res = guests_.change_equipment(state.identity, key, 0, equip_items);
+    if (!res.committed) {
+      reply("[ADMIN] 换装失败：" + res.error);
+      return true;
+    }
+    refresh_admin_profile(state.identity);
+    reply("[ADMIN] 已装备指定配装（共 " + std::to_string(equip_items.size()) + " 格）。");
+    return true;
+  }
+
+  if (verb == "/lock-in-hel") {
+    if (tokens.size() < 2) {
+      reply("[ADMIN] 用法：/lock-in-hel <玩家> [秒数=3600]");
+      return true;
+    }
+    const auto target_acc = resolve_account(tokens[1]);
+    if (!target_acc) {
+      reply("[ADMIN] 未找到玩家：" + tokens[1]);
+      return true;
+    }
+    std::int64_t seconds = 3600;
+    if (tokens.size() >= 3) {
+      if (const auto parsed = parse_i64(tokens[2]); parsed && *parsed > 0 && *parsed <= 86400 * 30) {
+        seconds = *parsed;
+      }
+    }
+    guests_.mark_in_hel(*target_acc, unix_seconds() + static_cast<double>(seconds));
+    refresh_admin_hel(*target_acc);
+    guests_.admin_record_audit(
+        state.identity, "lock_in_hel",
+        "将玩家禁足于地狱 " + std::to_string(seconds) + " 秒",
+        store::public_account_id(*target_acc), guests_.name(*target_acc), false, "");
+    reply("[ADMIN] 已将 " + guests_.name(*target_acc) + " 禁足于地狱 " +
+          std::to_string(seconds) + " 秒。");
+    return true;
+  }
+
+  if (verb == "/unlock-from-hel") {
+    const auto target_query = tokens.size() >= 2 ? tokens[1] : std::string("self");
+    const auto target_acc = resolve_account(target_query);
+    if (!target_acc) {
+      reply("[ADMIN] 未找到玩家：" + target_query);
+      return true;
+    }
+    const bool stay = tokens.size() >= 3 && to_lower_ascii(tokens[2]) == "stay";
+    const auto res = guests_.admin_release_hel(state.identity, *target_acc, !stay, unix_seconds());
+    if (!res.committed) {
+      reply("[ADMIN] 解除地狱禁足失败：" + res.error);
+      return true;
+    }
+    release_admin_hel(*target_acc, !stay);
+    reply("[ADMIN] 已解除 " + guests_.name(*target_acc) + " 的地狱禁足。");
+    return true;
+  }
+
+  if (verb == "/change-name") {
+    if (tokens.size() != 3) {
+      reply("[ADMIN] 用法：/change-name <原玩家名|self> <新昵称>");
+      return true;
+    }
+    const auto target_acc = resolve_account(tokens[1]);
+    if (!target_acc) {
+      reply("[ADMIN] 未找到玩家：" + tokens[1]);
+      return true;
+    }
+    const auto res = guests_.admin_set_name(state.identity, *target_acc, tokens[2]);
+    if (!res.committed) {
+      reply("[ADMIN] 改名失败：" + res.error);
+      return true;
+    }
+    if (const auto sess = online(*target_acc)) {
+      sess->name = tokens[2];
+      if (sess->world) sess->world->enqueue_name(sess->account, tokens[2]);
+    }
+    refresh_admin_profile(*target_acc);
+    reply("[ADMIN] 已将玩家昵称修改为 " + tokens[2] + "。");
+    return true;
+  }
+
+  if (verb == "/flush") {
+    const auto res = guests_.admin_flush(state.identity);
+    if (!res.committed) {
+      reply("[ADMIN] 刷盘失败：" + res.error);
+      return true;
+    }
+    if (activity_log_) activity_log_->flush(true);
+    reply("[ADMIN] 已执行数据库 WAL 与行为日志刷盘。");
+    return true;
+  }
+
+  // Remaining sandbox / destructive / unsupported native dev commands:
+  // acknowledge cleanly without leaking to public chat.
+  reply("[ADMIN] 指令 " + verb + " 在当前生产世界服已受保护或暂未启用。");
+  return true;
 }
 
 }  // namespace florr::app

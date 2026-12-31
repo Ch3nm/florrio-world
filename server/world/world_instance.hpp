@@ -467,21 +467,64 @@ class WorldInstance {
     return found == split_groups_.end() ? std::span<const core::AccountId>{}
                                         : std::span<const core::AccountId>{found->second.parts};
   }
-  [[nodiscard]] std::uint8_t flower_skin(core::AccountId account) const {
-    if (!account.valid() || split_groups_.empty()) return 0;
+  [[nodiscard]] bool player_can_split(core::AccountId account) const {
     const auto owner = owner_account(account);
-    const auto found = split_groups_.find(owner);
-    if (found == split_groups_.end() || found->second.parts.size() < 2) return 0;
-    const auto& parts = found->second.parts;
-    for (std::size_t idx = 0; idx < parts.size(); ++idx) {
-      if (parts[idx] == account) {
-        // Native client.wasm f616 clip variants: 9..10 for 2-part (Super),
-        // 11..13 for 3-part (Eternal/Unique).
-        return static_cast<std::uint8_t>((parts.size() == 2 ? 9u : 11u) + idx);
+    const auto* rec = players_.find_account(owner);
+    if (!rec || rec->phase != sim::PlayerPhase::alive || !rec->body.valid()) return false;
+    const auto* prof = profile(rec->body);
+    return prof != nullptr && prof->health > 0 && !prof->status.undead(elapsed_);
+  }
+  [[nodiscard]] std::uint8_t flower_skin(core::AccountId account) const {
+    if (!account.valid()) return 0;
+    const auto owner = owner_account(account);
+    if (!split_groups_.empty()) {
+      const auto found = split_groups_.find(owner);
+      if (found != split_groups_.end() && found->second.parts.size() >= 2) {
+        const auto& parts = found->second.parts;
+        for (std::size_t idx = 0; idx < parts.size(); ++idx) {
+          if (parts[idx] == account) {
+            // Native client.wasm f616 clip variants: 9..10 for 2-part (Super),
+            // 11..13 for 3-part (Eternal/Unique).
+            return static_cast<std::uint8_t>((parts.size() == 2 ? 9u : 11u) + idx);
+          }
+        }
+      }
+    }
+    if (!custom_flower_skins_.empty()) {
+      if (const auto custom = custom_flower_skins_.find(owner); custom != custom_flower_skins_.end()) {
+        return custom->second;
       }
     }
     return 0;
   }
+  [[nodiscard]] bool is_admin_invulnerable(core::AccountId account) const {
+    return !admin_invulnerable_.empty() && admin_invulnerable_.contains(owner_account(account));
+  }
+  bool toggle_admin_invulnerable(core::AccountId account) {
+    const auto owner = owner_account(account);
+    if (admin_invulnerable_.erase(owner) > 0) return false;
+    admin_invulnerable_.insert(owner);
+    return true;
+  }
+  [[nodiscard]] bool is_admin_uncollidable(core::AccountId account) const {
+    return !admin_uncollidable_.empty() && admin_uncollidable_.contains(owner_account(account));
+  }
+  bool toggle_admin_uncollidable(core::AccountId account) {
+    const auto owner = owner_account(account);
+    if (admin_uncollidable_.erase(owner) > 0) return false;
+    admin_uncollidable_.insert(owner);
+    return true;
+  }
+  void set_custom_flower_skin(core::AccountId account, std::uint8_t skin) {
+    const auto owner = owner_account(account);
+    if (skin == 0) custom_flower_skins_.erase(owner);
+    else custom_flower_skins_[owner] = skin;
+  }
+  bool dispell_player(core::AccountId account);
+  bool tap_player(core::AccountId account);
+  std::size_t kill_wild_mobs_in_radius(core::Vec2 center, double radius, bool with_drops,
+                                      core::AccountId killer = {});
+  core::EntityId spawn_sacrifice_mob(Mob kind, Rarity rarity, core::Vec2 position);
   bool sync_split_group(core::AccountId owner, core::ConnectionId base_connection,
                         std::size_t part_count, std::size_t active_index,
                         std::span<const Loadout> part_loadouts,
@@ -519,7 +562,25 @@ class WorldInstance {
     std::size_t drops{};
     std::size_t entities{};
   };
+  struct WorldStepBreakdown {
+    double inputs_ms{};
+    double petals_ms{};
+    double mobs_ms{};
+    double projectiles_ms{};
+    double contacts_ms{};
+    double drops_ms{};
+    double spawning_ms{};
+    double total_ms{};
+    std::size_t players{};
+    std::size_t wild_mobs{};
+    std::size_t drops{};
+    std::size_t projectiles{};
+    std::size_t entities{};
+  };
   [[nodiscard]] AdminEntityCounts admin_entity_counts() const;
+  [[nodiscard]] const WorldStepBreakdown& last_step_breakdown() const {
+    return last_step_breakdown_;
+  }
   [[nodiscard]] std::vector<core::Vec2> spawn_mobs_at(Mob kind, Rarity rarity,
                                                     core::Vec2 position, std::size_t count);
   [[nodiscard]] AdminSpawnBatch spawn_mobs_at_tracked(Mob kind, Rarity rarity,
@@ -913,6 +974,10 @@ class WorldInstance {
   sim::LifeAuthority authority_;
   sim::PlayerRegistry players_;
   std::vector<core::EntityId> orphaned_entities_;
+  std::map<core::AccountId, std::size_t> owner_drop_counts_;
+  bool try_merge_or_evict_owner_drop(Petal kind, Rarity rarity, core::Vec2 position,
+                                     core::AccountId owner, std::uint64_t count,
+                                     bool& skip_spawn);
   core::RngStreams rng_;
   CallbackDispatcher callback_dispatcher_;
   CombatRules combat_rules_;
@@ -974,6 +1039,9 @@ class WorldInstance {
   std::vector<MarkRequest> mark_requests_;
   std::map<core::AccountId, double> unrevivable_until_;
   std::map<core::AccountId, double> unrevivable_duration_;
+  std::set<core::AccountId> admin_invulnerable_;
+  std::set<core::AccountId> admin_uncollidable_;
+  std::map<core::AccountId, std::uint8_t> custom_flower_skins_;
   struct SplitGroup {
     std::vector<core::AccountId> parts;
     std::size_t active_index{};
@@ -1142,6 +1210,7 @@ class WorldInstance {
   void update_npc_chat(core::EntityId entity);
   void update_npcs(double dt);
   std::uint64_t tick_{};
+  WorldStepBreakdown last_step_breakdown_{};
   bool fixture_spawned_{};
   bool ecology_started_{};
   std::optional<fixtures::Kind> fixture_requested_;

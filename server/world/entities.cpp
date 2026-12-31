@@ -143,8 +143,16 @@ bool WorldInstance::erase_entity_impl(core::EntityId entity, bool compact_drops)
       // A newly freed position cancels any failed-placement backoff.
       slot.next_spawn = elapsed_ + slot.area->extra_spawn_delay;
     }
-    if (compact_drops && value.kind == EntityKind::drop) {
-      std::erase_if(drops_, [entity](const auto& drop) { return drop.entity == entity; });
+    if (value.kind == EntityKind::drop) {
+      if (value.owner.valid()) {
+        if (const auto it = owner_drop_counts_.find(value.owner); it != owner_drop_counts_.end()) {
+          if (it->second <= 1) owner_drop_counts_.erase(it);
+          else --it->second;
+        }
+      }
+      if (compact_drops) {
+        std::erase_if(drops_, [entity](const auto& drop) { return drop.entity == entity; });
+      }
     }
     profiles_.erase(entity);
   }

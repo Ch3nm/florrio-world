@@ -337,3 +337,104 @@ test('explicit Unique Mjolnir copies are adjustable while an omitted count retai
   assert.equal(explicit.petalNumCopies(94, 9), 2);
   assert.equal(explicit.petalNumCopies(94, 8), 3);
 });
+
+test('native guild leave predicate f2162 enables native Leave button for non-leader officers while keeping multi-member leaders disabled', async () => {
+  // Inject a temporary export for f2162 in the test VM so we exercise the real
+  // instantiated client.wasm predicate across officer, leader, solo-leader and member states.
+  const exportedSource = source.replace(
+    '    applyOfficerGuildLeave(bodies, imports.length, dispatcher);',
+    '    applyOfficerGuildLeave(bodies, imports.length, dispatcher);\n' +
+    '    exports.push({ name: "__test_can_leave_guild", kind: 0, index: 2162 });',
+  );
+  let native;
+  const heap = () => new Uint8Array(native.Nf.buffer);
+  const view = () => new DataView(native.Nf.buffer);
+  const runtime = {};
+  let refreshCalls = 0;
+  const window = {
+    __worldPolicy: { catalog: catalog('catalog') },
+    __worldGuildOfficerCanLeave: false,
+    __worldRefreshGuildState: () => { ++refreshCalls; },
+    async fetch() {
+      return { ok: true, arrayBuffer: async () => new Uint8Array(wasm).buffer };
+    },
+  };
+  vm.runInNewContext(exportedSource, { window, WebAssembly, TextEncoder, TextDecoder, performance });
+  window.__worldInstallCatalog(runtime);
+  const imports = { a: {} };
+  const module = new WebAssembly.Module(wasm);
+  for (const entry of WebAssembly.Module.imports(module)) imports.a[entry.name] = (...args) => {
+    const [a, b, c] = args, role = provenance.allowlist.imports[entry.name];
+    if (role === 'environSizesGet') { view().setUint32(a, 0, true); view().setUint32(b, 0, true); return 0; }
+    if (role === 'environGet') { view().setUint32(a, 0, true); return 0; }
+    if (role === 'memoryCopy') return void heap().copyWithin(a, b, b + c);
+    if (role === 'entropyFill') { heap().fill(7, a, a + b); return 0; }
+    if (role === 'selectorDispatch') {
+      const behavior = provenance.allowlist.selectors[a];
+      if (behavior === 'preferredLanguages') {
+        const bytes = Buffer.from('en-US\0'), at = native.Qf(bytes.length);
+        heap().set(bytes, at); return at;
+      }
+      if (behavior === 'dateNow') return provenance.environment.fixedUnixMilliseconds;
+      if (['performanceClockAvailable', 'localStorageGet', 'localStorageUnavailable',
+        'setDocumentLanguage', 'registerCustomLanguageUpload'].includes(behavior)) return 0;
+    }
+    throw new Error(`Unexpected import ${entry.name}: ${args}`);
+  };
+  native = (await new Promise((resolve, reject) => {
+    runtime.onAbort = reject;
+    runtime.instantiateWasm(imports, resolve);
+  })).exports;
+  native.Of();
+
+  // Wire minimal native guild + self identity memory structures read by f2162:
+  //   0x53034c = 1 (active), 0x530350 + 1036 = 1 (has guild), 0x530350 + 1044 -> ptr -> guild_entity
+  //   0x56675a = 1, 0x566758 = 1, 0x566759 = 1, 0x566750 = 1 (profile ready)
+  //   0x563930 = short std::string self_id ("abc123"), guild_entity + 3556 = short std::string leader_id
+  //   0x5ef700 = uint32 member_count
+  const guildPtrHolder = native.Qf(16);
+  const guildEntity = native.Qf(4096);
+  heap().fill(0, guildEntity, guildEntity + 4096);
+  view().setUint32(guildPtrHolder, guildEntity, true);
+  heap()[0x53034c] = 1;
+  view().setUint32(0x530350 + 1036, 1, true);
+  view().setUint32(0x530350 + 1044, guildPtrHolder, true);
+  heap()[0x56675a] = 1;
+  heap()[0x566758] = 1;
+  heap()[0x566759] = 1;
+  heap()[0x566750] = 1;
+
+  const writeShortString = (addr, text) => {
+    heap().fill(0, addr, addr + 12);
+    const enc = Buffer.from(text, 'utf8');
+    assert.ok(enc.length <= 10);
+    heap().set(enc, addr);
+    heap()[addr + 11] = enc.length;
+  };
+  writeShortString(0x563930, 'self_id');
+  writeShortString(guildEntity + 3556, 'self_id');
+  view().setUint32(0x5ef700, 12, true);
+
+  // 1. Real guild leader with 12 members -> native Leave button stays disabled (0).
+  window.__worldGuildOfficerCanLeave = false;
+  assert.equal(native.__test_can_leave_guild(), 0);
+  assert.ok(refreshCalls >= 1, 'f2162 bridge should trigger throttled guild state refresh');
+
+  // 2. Guild officer (projected with leader == self_id) with 12 members -> native Leave button ENABLED (1)!
+  window.__worldGuildOfficerCanLeave = true;
+  assert.equal(native.__test_can_leave_guild(), 1);
+
+  // 3. Real guild leader alone in guild (1 member) -> native Leave button ENABLED (1).
+  window.__worldGuildOfficerCanLeave = false;
+  view().setUint32(0x5ef700, 1, true);
+  assert.equal(native.__test_can_leave_guild(), 1);
+
+  // 4. Regular guild member (leader != self_id) with 12 members -> native Leave button ENABLED (1).
+  writeShortString(guildEntity + 3556, 'boss_id');
+  view().setUint32(0x5ef700, 12, true);
+  window.__worldGuildOfficerCanLeave = false;
+  assert.equal(native.__test_can_leave_guild(), 1);
+
+  native.Pf(guildEntity);
+  native.Pf(guildPtrHolder);
+});

@@ -2,10 +2,12 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace florr::app {
 
@@ -40,7 +42,7 @@ class TimingWindow {
 struct PhaseDurations {
   using Duration = TimingWindow::Clock::duration;
   Duration database{}, aoi{}, encoding{}, profile_read{}, world_projection{}, publish_control{}, freeze{},
-      snapshot_release{};
+      snapshot_release{}, social_finish{};
 };
 
 struct PhaseTimer {
@@ -49,12 +51,58 @@ struct PhaseTimer {
   ~PhaseTimer() { total += TimingWindow::Clock::now() - start; }
 };
 
+struct MapDiagnostic {
+  std::string map_id;
+  double inputs_ms{};
+  double petals_ms{};
+  double mobs_ms{};
+  double projectiles_ms{};
+  double contacts_ms{};
+  double drops_ms{};
+  double spawning_ms{};
+  double total_ms{};
+  std::size_t players{};
+  std::size_t wild_mobs{};
+  std::size_t drops{};
+  std::size_t projectiles{};
+  std::size_t entities{};
+};
+
+struct OverBudgetSpike {
+  std::int64_t ts_ms{};
+  std::string trigger;
+  double cycle_ms{};
+  double tick_ms{};
+  double publish_ms{};
+  double control_ms{};
+  double freeze_ms{};
+  double boundary_drain_ms{};
+  double max_boundary_wait_ms{};
+  double callback_wait_ms{};
+  double database_ms{};
+  std::size_t boundary_actions{};
+  std::size_t deferred_frames{};
+  std::size_t active_mounds{};
+  std::size_t online_players{};
+  std::size_t total_entities{};
+  std::size_t total_mobs{};
+  std::size_t total_drops{};
+  std::string slowest_map;
+  double slowest_map_ms{};
+  std::string slowest_map_phase;
+  double slowest_map_phase_ms{};
+};
+
 struct PhaseSummary {
   TimingSummary database, aoi, encoding;
   std::map<std::string, TimingSummary> maps;
   TimingSummary profile_read, world_projection, delivery;
   TimingSummary publish_control, freeze, callback_wait, boundary_wait, snapshot_release;
   std::size_t snapshot_worlds{}, snapshot_entities{}, snapshot_bytes{}, boundary_queue_peak{};
+  TimingSummary social_finish, boundary_drain;
+  std::size_t active_mounds{};
+  std::vector<MapDiagnostic> map_diagnostics;
+  std::vector<OverBudgetSpike> recent_spikes;
 };
 
 struct PipelineCycle {

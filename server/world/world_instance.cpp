@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -321,6 +322,12 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
       tick_ == std::numeric_limits<std::uint64_t>::max()) {
     throw std::invalid_argument("World step requires a bounded positive interval and tick");
   }
+  using StepClock = std::chrono::steady_clock;
+  const auto elapsed_ms = [](StepClock::time_point a, StepClock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  const auto t_start = StepClock::now();
+  last_step_breakdown_ = {};
   const auto tuning_version = gameplay_tuning_->version.load(std::memory_order_acquire);
   if (tuning_version != tick_tuning_version_) {
     std::lock_guard lock(gameplay_tuning_->mutex);
@@ -427,6 +434,8 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
   // then kept current by movement tracks plus spawn/erase hooks.
   update_statuses(dt, tasks);
   update_mana(dt, tasks);
+  const auto t_after_inputs = StepClock::now();
+  last_step_breakdown_.inputs_ms = elapsed_ms(t_start, t_after_inputs);
   update_petals(dt, tasks);
   pyramid_light_dirty_ = true;
   if (rescue_queue_.size() > 1) {
@@ -456,23 +465,32 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
       }
     }
   }
+  const auto t_after_petals = StepClock::now();
+  last_step_breakdown_.petals_ms = elapsed_ms(t_after_inputs, t_after_petals);
   update_mobs(dt, tasks);
   update_npcs(dt);
   apply_unique_corruption_aura();
+  const auto t_after_mobs = StepClock::now();
+  last_step_breakdown_.mobs_ms = elapsed_ms(t_after_petals, t_after_mobs);
   update_projectiles(dt, tasks);
   // Ground effects only enqueue damage and retire expired petals. Both passes
   // can use the same frozen positions; stale slots are checked against store_.
   rebuild_snapshot();
   update_ground_petals(dt, tasks);
   update_checkpoints();
+  const auto t_after_projectiles = StepClock::now();
+  last_step_breakdown_.projectiles_ms = elapsed_ms(t_after_mobs, t_after_projectiles);
   resolve_contacts(dt, tasks);
   apply_health_changes();
+  const auto t_after_contacts = StepClock::now();
+  last_step_breakdown_.contacts_ms = elapsed_ms(t_after_projectiles, t_after_contacts);
   update_drops(dt, tasks);
   settle_deaths(tasks);
   // Session reward batches never change pickup eligibility in this step.
   // Finish the independent scan before joining the ordered effect queue.
   if (use_drop_snapshot_ && defeat_batch_ && pickup_batch_) {
     collect_drops(tasks);
+    last_step_breakdown_.drops_ms = elapsed_ms(t_after_contacts, StepClock::now());
     if (rewards_pending()) {
       return [this] {
         const auto commit = [this] {
@@ -494,12 +512,14 @@ std::function<void()> WorldInstance::step_until_rewards(double dt, const TickTas
       if (callback_dispatcher_) callback_dispatcher_([this] { commit_pickups(); });
       else commit_pickups();
     }
+    last_step_breakdown_.drops_ms = elapsed_ms(t_after_contacts, StepClock::now());
   }
   finish_step();
   return {};
 }
 
 void WorldInstance::finish_step() {
+  const auto t_spawn_start = std::chrono::steady_clock::now();
   update_spawn_areas();
   refresh_relic_auras();
   // Most ticks and unobserved maps do not publish. Build the post-step
@@ -508,6 +528,31 @@ void WorldInstance::finish_step() {
   pyramid_light_dirty_ = true;
   std::erase_if(last_damage_, [this](const auto& entry) { return !store_.find(entry.first); });
   std::erase_if(contributions_, [this](const auto& entry) { return !store_.find(entry.first); });
+  last_step_breakdown_.spawning_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_spawn_start)
+          .count();
+  last_step_breakdown_.total_ms =
+      last_step_breakdown_.inputs_ms + last_step_breakdown_.petals_ms +
+      last_step_breakdown_.mobs_ms + last_step_breakdown_.projectiles_ms +
+      last_step_breakdown_.contacts_ms + last_step_breakdown_.drops_ms +
+      last_step_breakdown_.spawning_ms;
+  last_step_breakdown_.players = players_.present().size();
+  last_step_breakdown_.drops = drops_.size();
+  last_step_breakdown_.entities = store_.size();
+  std::size_t wild_mobs = 0;
+  std::size_t projectiles = 0;
+  for (const auto& [id, value] : profiles_) {
+    if (!store_.find(id)) continue;
+    if (value.kind == EntityKind::projectile) {
+      ++projectiles;
+    } else if (value.kind == EntityKind::mob && !value.owner_life.valid() &&
+               value.map_object == MapObjectKind::none) {
+      const auto* brain = mob_brains_.find(id);
+      if ((!brain || !brain->leader.valid()) && !value.health_owner.valid()) ++wild_mobs;
+    }
+  }
+  last_step_breakdown_.wild_mobs = wild_mobs;
+  last_step_breakdown_.projectiles = projectiles;
 }
 
 void WorldInstance::queue_chat(ChatEvent event) {

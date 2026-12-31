@@ -38,6 +38,11 @@ WorldRouter::TermiteMound* WorldRouter::open_termite_mound(
   worlds_.emplace(route, interior);
   // Sessions can still be publishing their return after the route closes.
   mound_sources_.emplace(interior, &source);
+  // Once a player enters the mound, clear the wild unentered idle timer; the
+  // mound lifecycle is now governed by its encounter deadline and occupancy.
+  if (auto* entrance_profile = source.profile(entrance)) {
+    entrance_profile->lifetime = 0;
+  }
   TermiteMound encounter;
   encounter.source = &source;
   encounter.interior = interior;
@@ -204,11 +209,37 @@ void WorldRouter::update_termite_mounds() {
     }
     mound.interior->credit_diggers(mound.contributions);
     if (!mound.closed) {
+      bool any_living_or_arriving = false;
+      for (const auto& [account, player] : mound.interior->players().present()) {
+        if (world_for(account) == mound.interior && player.phase == sim::PlayerPhase::alive) {
+          any_living_or_arriving = true;
+          break;
+        }
+      }
+      if (!any_living_or_arriving) {
+        for (const auto& [account, op] : active_transfers_) {
+          (void)account;
+          if (op && op->destination == mound.route) {
+            any_living_or_arriving = true;
+            break;
+          }
+        }
+      }
+      if (any_living_or_arriving) {
+        mound.occupied_once = true;
+        mound.empty_since = 0;
+      } else if (mound.occupied_once) {
+        if (mound.empty_since == 0) {
+          mound.empty_since = mound.source->elapsed();
+        }
+      }
+      const bool abandoned_timeout =
+          mound.empty_since > 0 && mound.source->elapsed() - mound.empty_since + 1e-9 >= 20.0;
       // Only wild termites count toward clearing; allied summons (e.g. Ant Egg
       // + Relic Termite Soldiers) must never block the mound from bursting.
       mound.cleared = !mound.interior->has_living_wild_termite();
       mound.closed = mound.cleared || !mound.source->profile(mound.entrance) ||
-                     mound.source->elapsed() + 1e-9 >= mound.deadline;
+                     abandoned_timeout || mound.source->elapsed() + 1e-9 >= mound.deadline;
     }
     if (!mound.closed) continue;
     std::vector<core::AccountId> disconnected_inside;

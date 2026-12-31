@@ -547,6 +547,19 @@ constexpr const char* migrations[] = {
     "FROM player_ui_preferences;"
     "DROP TABLE player_ui_preferences;"
     "ALTER TABLE player_ui_preferences_new RENAME TO player_ui_preferences;",
+
+    // Version 51: repair npc_accounts.crystal_debt rows left above experience/21 after
+    // level downgrades so affected players' Crystal energy resumes recharging normally.
+    "UPDATE npc_accounts "
+    "SET crystal_debt=MAX(0,COALESCE((SELECT experience FROM profiles WHERE profiles.account=npc_accounts.account),0)/21) "
+    "WHERE crystal_debt>MAX(0,COALESCE((SELECT experience FROM profiles WHERE profiles.account=npc_accounts.account),0)/21);",
+
+    // Version 52: add guild_affiliations table to support non-destructive affiliated sub-guilds.
+    "CREATE TABLE IF NOT EXISTS guild_affiliations("
+    "guild_id TEXT PRIMARY KEY REFERENCES guilds(id) ON DELETE CASCADE,"
+    "parent_guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,"
+    "CHECK(guild_id<>parent_guild_id));"
+    "CREATE INDEX IF NOT EXISTS guild_affiliations_parent ON guild_affiliations(parent_guild_id);",
 };
 constexpr int latest_schema = static_cast<int>(std::size(migrations));
 

@@ -969,6 +969,38 @@ AccountResponse handle_admin_request(std::string_view method, std::string_view t
       }
       return {200, audit_entries_json(guests.admin_audit_logs(limit, action_filter))};
     }
+    if (route == "/world/admin/activity") {
+      auto* log = sessions.activity_log();
+      if (!log || !log->enabled()) {
+        return {200, "{\"enabled\":false,\"entries\":[]}"};
+      }
+      std::size_t limit = 100;
+      if (const auto raw = query_param(target, "limit")) {
+        std::size_t parsed{};
+        const auto [end, ec] = std::from_chars(raw->data(), raw->data() + raw->size(), parsed);
+        if (ec == std::errc{} && end == raw->data() + raw->size() && parsed >= 1) {
+          limit = std::min<std::size_t>(parsed, 500);
+        }
+      }
+      const auto account_filter = query_param(target, "account").value_or(std::string_view{});
+      const auto event_filter = query_param(target, "event").value_or(std::string_view{});
+      const auto st = log->stats();
+      const auto lines = log->recent(limit, account_filter, event_filter);
+      std::string out =
+          "{\"enabled\":true,\"stats\":{\"writtenLines\":" + std::to_string(st.written_lines) +
+          ",\"aggregatedEvents\":" + std::to_string(st.aggregated_events) +
+          ",\"droppedEvents\":" + std::to_string(st.dropped_events) +
+          ",\"queued\":" + std::to_string(st.queued) +
+          ",\"retentionDays\":" + std::to_string(st.retention_days) +
+          ",\"windowMs\":" + std::to_string(st.window_ms) +
+          ",\"activeFile\":" + core::quote_json(st.active_file) + "},\"entries\":[";
+      for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (i) out += ',';
+        out += lines[i];
+      }
+      out += "]}";
+      return {200, std::move(out)};
+    }
     if (route == "/world/admin/starter-grant") {
       const auto grant = guests.starter_grant();
       return {200, "{\"version\":" + core::quote_json(std::to_string(grant.version)) +

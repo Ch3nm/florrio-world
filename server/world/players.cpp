@@ -722,6 +722,7 @@ bool WorldInstance::apply_input(const InputQueueEntry& entry, double dt, bool co
   const double speed = 312.5 * std::max(0.01, speed_scale);
   const auto* body_before = current ? store_.find(current->body) : nullptr;
   const auto previous_position = body_before ? body_before->position : core::Vec2{};
+  const bool uncollidable = current && is_admin_uncollidable(current->account);
   const auto status =
       continuing
           ? players_.continue_input(entry.connection, entry.life, dt, speed, 100.0, 1e-3)
@@ -731,8 +732,18 @@ bool WorldInstance::apply_input(const InputQueueEntry& entry, double dt, bool co
     return false;
   }
   const auto* player = players_.find_connection(entry.connection);
-  const auto* body = player ? store_.find(player->body) : nullptr;
+  auto* body = player ? store_.find(player->body) : nullptr;
   if (body) {
+    if (uncollidable && status == sim::InputApplyStatus::applied && entry.input.distance > 1e-3) {
+      const double scale = std::clamp(static_cast<double>(entry.input.distance) / 100.0, 0.0, 1.0);
+      const core::Vec2 delta{std::cos(static_cast<double>(entry.input.angle)) * speed * scale * dt,
+                             std::sin(static_cast<double>(entry.input.angle)) * speed * scale * dt};
+      const auto bounds = map_->bounds();
+      body->position = {std::clamp(previous_position.x + delta.x, bounds.min_x + player_radius,
+                                   bounds.max_x - player_radius),
+                        std::clamp(previous_position.y + delta.y, bounds.min_y + player_radius,
+                                   bounds.max_y - player_radius)};
+    }
     if (body->position != previous_position) refresh_entity_query(body->id);
     if (status == sim::InputApplyStatus::applied) {
       record(event::Move{entry.input.distance}, body->id, entry.life, body->position);
@@ -856,6 +867,11 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
   auto& group = split_groups_[owner];
   bool topology_changed = group.parts.size() != part_count;
   if (group.parts.empty()) {
+    // Never start a fresh split while the base body is dead or in Bandage fake-death.
+    if (!player_can_split(owner)) {
+      split_groups_.erase(owner);
+      return false;
+    }
     group.parts.push_back(owner);
   }
   while (group.parts.size() > part_count) {
@@ -865,13 +881,30 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
     expire_account(dropped);
   }
   core::Vec2 anchor = spawn_point();
-  const auto active_for_anchor = std::min(active_index, group.parts.size() - 1);
-  if (const auto* active_player = players_.find_account(group.parts[active_for_anchor])) {
-    if (const auto* active_body = store_.find(active_player->body)) {
-      anchor = active_body->position;
+  double anchor_health_ratio = 1.0;
+  bool anchor_alive = false;
+  auto consider_anchor = [&](core::AccountId candidate_account) {
+    const auto* candidate = players_.find_account(candidate_account);
+    const auto* candidate_body = candidate ? store_.find(candidate->body) : nullptr;
+    if (!candidate || !candidate_body) return false;
+    if (!anchor_alive) anchor = candidate_body->position;
+    if (candidate->phase != sim::PlayerPhase::alive) return false;
+    const auto* candidate_prof = profile(candidate->body);
+    if (!candidate_prof || candidate_prof->max_health <= 0 || candidate_prof->health <= 0 ||
+        candidate_prof->status.undead(elapsed_)) {
+      return false;
     }
-  } else if (const auto* base_body = store_.find(base->body)) {
-    anchor = base_body->position;
+    anchor = candidate_body->position;
+    anchor_health_ratio =
+        std::clamp(candidate_prof->health / candidate_prof->max_health, 0.01, 1.0);
+    anchor_alive = true;
+    return true;
+  };
+  const auto active_for_anchor = std::min(active_index, group.parts.size() - 1);
+  if (!consider_anchor(group.parts[active_for_anchor])) {
+    for (std::size_t idx = 0; idx < group.parts.size(); ++idx) {
+      if (idx != active_for_anchor && consider_anchor(group.parts[idx])) break;
+    }
   }
   const auto owner_name = names_.find(owner);
   const auto owner_level = player_level(owner);
@@ -894,6 +927,11 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
     }
     const auto* existing = players_.find_account(part_acc);
     if (!existing || existing->phase == sim::PlayerPhase::departed || !existing->body.valid()) {
+      // Never spawn brand-new living split clones unless a genuinely alive (non-undead)
+      // anchor flower exists.
+      if (!anchor_alive) {
+        continue;
+      }
       if (!catalog_->rift_mode()) {
         talents_.insert_or_assign(part_acc, ActiveTalents{part_talents[idx]});
         pending_talents_.erase(part_acc);
@@ -913,9 +951,10 @@ bool WorldInstance::sync_split_group(core::AccountId owner, core::ConnectionId b
         start_hel_second_chance_cooldown(part_acc);
         equip_initial_petals(joined.life);
         recompute_player_stats(joined.life);
-        profiles_.at(joined.body).health = profiles_.at(joined.body).max_health;
-        profiles_.at(joined.body).status.invulnerable_until =
-            elapsed_ + combat_rules_.respawn_protection;
+        auto& spawned_profile = profiles_.at(joined.body);
+        spawned_profile.health = std::clamp(
+            spawned_profile.max_health * anchor_health_ratio, 1.0, spawned_profile.max_health);
+        // Do not grant free respawn_protection invulnerability on split.
         recharge_petals(joined.life);
         record(event::Join{}, joined.body, joined.life, point);
       }
@@ -964,38 +1003,82 @@ void WorldInstance::clear_split_group(core::AccountId owner, bool preserve_activ
   }
   const auto group = std::move(found->second);
   split_groups_.erase(found);
-  if (preserve_active_position && group.active_index > 0 &&
-      group.active_index < group.parts.size()) {
-    const auto* active = players_.find_account(group.parts[group.active_index]);
-    const auto* active_body = active ? store_.find(active->body) : nullptr;
-    const auto* active_profile = active_body ? profile(active_body->id) : nullptr;
+  if (preserve_active_position && group.parts.size() > 1) {
     const auto* base = players_.find_account(owner);
-    if (active && active->phase == sim::PlayerPhase::alive && active_body && active_profile && base) {
-      const auto target_pos = active_body->position;
-      const double target_health = active_profile->health;
-      if (base->phase == sim::PlayerPhase::alive) {
-        if (players_.relocate(base->life, target_pos)) {
-          refresh_entity_query(base->body);
+    auto is_living_part = [&](core::AccountId acc) -> bool {
+      const auto* p = players_.find_account(acc);
+      if (!p || p->phase != sim::PlayerPhase::alive) return false;
+      const auto* prof = profile(p->body);
+      return prof && prof->max_health > 0 && prof->health > 0 && !prof->status.undead(elapsed_);
+    };
+    std::optional<std::size_t> survivor_idx;
+    if (group.active_index < group.parts.size() && is_living_part(group.parts[group.active_index])) {
+      survivor_idx = group.active_index;
+    } else if (is_living_part(owner)) {
+      survivor_idx = 0;
+    } else {
+      for (std::size_t idx = 1; idx < group.parts.size(); ++idx) {
+        if (is_living_part(group.parts[idx])) {
+          survivor_idx = idx;
+          break;
         }
-      } else if (base->phase == sim::PlayerPhase::dead && base->controller.valid()) {
-        const auto old_body = base->body;
-        const auto old_life = base->life;
-        const auto revived = players_.respawn(base->controller, old_life, target_pos);
-        if (revived.ok) {
-          remove_owned_entities(old_life);
-          profiles_.erase(old_body);
-          auto next = new_player_profile(owner, revived.life);
-          next.previous_position = target_pos;
-          next.status.invulnerable_until = elapsed_ + combat_rules_.respawn_protection;
-          profiles_[revived.body] = std::move(next);
-          refresh_entity_query(revived.body);
-          equip_initial_petals(revived.life);
-          recompute_player_stats(revived.life);
-          auto& prof = profiles_.at(revived.body);
-          prof.health = std::clamp(target_health, 1.0, prof.max_health);
-          unrevivable_until_.erase(owner);
-          unrevivable_duration_.erase(owner);
-          record(event::Respawn{}, revived.body, revived.life, target_pos);
+      }
+    }
+    if (base && survivor_idx && *survivor_idx > 0) {
+      const auto* active = players_.find_account(group.parts[*survivor_idx]);
+      const auto* active_body = active ? store_.find(active->body) : nullptr;
+      const auto* active_profile = active_body ? profile(active_body->id) : nullptr;
+      if (active && active_body && active_profile) {
+        const auto target_pos = active_body->position;
+        const double active_ratio =
+            std::clamp(active_profile->health / active_profile->max_health, 0.01, 1.0);
+        if (base->phase == sim::PlayerPhase::alive && is_living_part(owner)) {
+          if (players_.relocate(base->life, target_pos)) {
+            refresh_entity_query(base->body);
+          }
+          if (auto* base_prof = profile(base->body); base_prof && base_prof->max_health > 0) {
+            // Keep the lower health ratio across base and active clone so unsplit never heals.
+            const double base_ratio =
+                std::clamp(base_prof->health / base_prof->max_health, 0.01, 1.0);
+            const double merged_ratio = std::min(base_ratio, active_ratio);
+            base_prof->health =
+                std::clamp(base_prof->max_health * merged_ratio, 1.0, base_prof->max_health);
+          }
+        } else if (base->phase == sim::PlayerPhase::dead && base->controller.valid()) {
+          // Base corpse merges into the genuinely surviving sibling clone at its exact
+          // position and HP ratio, with NO free respawn_protection invulnerability.
+          const auto old_body = base->body;
+          const auto old_life = base->life;
+          const auto revived = players_.respawn(base->controller, old_life, target_pos);
+          if (revived.ok) {
+            remove_owned_entities(old_life);
+            profiles_.erase(old_body);
+            auto next = new_player_profile(owner, revived.life);
+            next.previous_position = target_pos;
+            profiles_[revived.body] = std::move(next);
+            refresh_entity_query(revived.body);
+            equip_initial_petals(revived.life);
+            recompute_player_stats(revived.life);
+            auto& prof = profiles_.at(revived.body);
+            prof.health = std::clamp(prof.max_health * active_ratio, 1.0, prof.max_health);
+            unrevivable_until_.erase(owner);
+            unrevivable_duration_.erase(owner);
+            record(event::Respawn{}, revived.body, revived.life, target_pos);
+          }
+        } else if (base->phase == sim::PlayerPhase::alive) {
+          // Base was in Bandage fake-death while a sibling clone was genuinely alive:
+          // carry over the surviving clone's position and HP without free invulnerability.
+          if (players_.relocate(base->life, target_pos)) {
+            refresh_entity_query(base->body);
+          }
+          if (auto* base_prof = profile(base->body); base_prof && base_prof->max_health > 0) {
+            base_prof->status.undead_until = 0;
+            base_prof->status.undead_duration = 0;
+            base_prof->status.undead_unrevivable = 0;
+            base_prof->status.undead_slot.reset();
+            base_prof->health =
+                std::clamp(base_prof->max_health * active_ratio, 1.0, base_prof->max_health);
+          }
         }
       }
     }
@@ -1068,6 +1151,169 @@ void WorldInstance::update_split_groups(double dt) {
       }
     }
   }
+}
+
+bool WorldInstance::dispell_player(core::AccountId account) {
+  const auto owner = owner_account(account);
+  const auto parts_span = split_parts(owner);
+  std::vector<core::AccountId> targets(parts_span.begin(), parts_span.end());
+  if (targets.empty()) targets.push_back(owner);
+  bool affected = false;
+  for (const auto part_acc : targets) {
+    unrevivable_until_.erase(part_acc);
+    unrevivable_duration_.erase(part_acc);
+    const auto* player = players_.find_account(part_acc);
+    if (!player) continue;
+    psionic_slots_.erase(player->life);
+    marked_lives_.erase(player->life);
+    auto* value = profile(player->body);
+    if (!value) continue;
+    affected = true;
+    auto& st = value->status;
+    st.poison_effects.clear();
+    st.poison_dps = 0;
+    st.poison_until = 0;
+    st.poison_duration = 0;
+    st.poison_source = {};
+    st.poison_life = {};
+    st.slow_factor = 1;
+    st.slow_until = 0;
+    st.slow_duration = 0;
+    st.slow_electric = false;
+    st.web_slow_factor = 1;
+    st.web_slow_electric = false;
+    st.armor_debuffs.clear();
+    st.armor_debuff = 0;
+    st.armor_debuff_until = 0;
+    st.armor_debuff_duration = 0;
+    st.healing_debuffs.clear();
+    st.heal_reduction = 0;
+    st.heal_reduction_until = 0;
+    st.heal_reduction_duration = 0;
+    st.undead_until = 0;
+    st.undead_duration = 0;
+    st.undead_unrevivable = 0;
+    st.undead_slot.reset();
+    st.shock_until = 0;
+    st.burrow_until = 0;
+    st.burrow_duration = 0;
+    st.corrupted_until = 0;
+    st.corrupted_duration = 0;
+    if (player->phase == sim::PlayerPhase::alive) {
+      value->health = value->max_health;
+    }
+  }
+  return affected;
+}
+
+bool WorldInstance::tap_player(core::AccountId account) {
+  const auto owner = owner_account(account);
+  core::AccountId active = owner;
+  if (const auto it = split_groups_.find(owner);
+      it != split_groups_.end() && !it->second.parts.empty()) {
+    active = it->second.parts[std::min(it->second.active_index, it->second.parts.size() - 1)];
+  }
+  const auto* player = players_.find_account(active);
+  if (!player || player->phase != sim::PlayerPhase::alive) {
+    player = players_.find_account(account);
+  }
+  if (!player || player->phase != sim::PlayerPhase::alive) return false;
+  auto* value = profile(player->body);
+  if (!value) return false;
+  value->status.shield = 0;
+  value->health = std::min(value->health, 1.0);
+  if (value->health <= 0) value->health = 1.0;
+  value->last_flash_tick = 0;
+  return true;
+}
+
+std::size_t WorldInstance::kill_wild_mobs_in_radius(core::Vec2 center, double radius,
+                                                    bool with_drops, core::AccountId killer) {
+  const bool bounded = std::isfinite(radius) && radius > 0;
+  const double radius_sq = bounded ? radius * radius : 0.0;
+  std::vector<core::EntityId> heads;
+  for (const auto& [id, value] : profiles_) {
+    if (value.kind != EntityKind::mob || value.owner_life.valid() ||
+        value.map_object != MapObjectKind::none) {
+      continue;
+    }
+    const auto* body = store_.find(id);
+    if (!body || !body->alive) continue;
+    const auto* brain = mob_brains_.find(id);
+    if ((brain && brain->leader.valid()) || value.health_owner.valid()) continue;
+    if (bounded && (body->position - center).squared_length() > radius_sq) continue;
+    heads.push_back(id);
+  }
+  if (heads.empty()) return 0;
+  if (!with_drops) {
+    return despawn_mobs(heads);
+  }
+  const auto killer_owner = killer.valid() ? owner_account(killer) : core::AccountId{};
+  for (const auto head : heads) {
+    if (auto* value = profile(head)) {
+      if (killer_owner.valid()) {
+        contributions_[head][killer_owner] += std::max(1.0, value->max_health);
+      }
+      value->status.shield = 0;
+      value->health = 0;
+    }
+  }
+  return heads.size();
+}
+
+core::EntityId WorldInstance::spawn_sacrifice_mob(Mob kind, Rarity rarity, core::Vec2 position) {
+  if (!catalog_) return {};
+  const auto* definition = catalog_->find_mob(kind);
+  if (!definition || definition->role == MobRole::segment) return {};
+  if (!definition->rarities[rarity]) {
+    bool found = false;
+    for (int r = static_cast<int>(client_rarity(rarity)); r >= 0; --r) {
+      if (const auto candidate = rarity_from_client(r);
+          candidate && definition->rarities[*candidate]) {
+        rarity = *candidate;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return {};
+  }
+  const auto required = static_cast<std::size_t>(std::max(1, behavior(kind).segment_count));
+  if (store_.size() + required > maximum_entities) return {};
+  auto placement = plan_mob_spawn(kind, rarity, position + core::Vec2{40, 0}, 1);
+  if (!placement) {
+    const double radius = sample_mob_radius(kind, rarity, 1);
+    std::optional<core::Vec2> point;
+    const double wall_radius = GardenMap::mob_wall_radius(radius);
+    if (position.finite() && !map_->mob_blocked(position, radius) &&
+        map_->reachable(position, wall_radius)) {
+      point = position;
+    } else if (!map_->shortcut(position)) {
+      point = position;
+    } else {
+      for (unsigned ring = 1; ring <= 16 && !point; ++ring) {
+        const double dist = 32.0 * ring;
+        for (unsigned s = 0; s < 16; ++s) {
+          const double angle = tau * s / 16.0;
+          const auto candidate = position + core::Vec2{std::cos(angle), std::sin(angle)} * dist;
+          if (candidate.finite() && !map_->shortcut(candidate) && !map_->blocked(candidate, 0)) {
+            point = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (point) placement = MobPlacement{*point, radius};
+  }
+  if (!placement) return {};
+  const auto summoned = spawn_mob_with_radius(kind, rarity, placement->position, placement->radius);
+  if (!summoned.valid()) return {};
+  if (auto* summoned_body = store_.find(summoned);
+      summoned_body && catalog_->mob_behavior(kind).segment_body == Mob::none) {
+    const double heading = rng_.unit(core::RngStream::ecology) * tau;
+    summoned_body->facing = {std::cos(heading), std::sin(heading)};
+  }
+  queue_chat(MobSacrificeAnnouncement{{kind, rarity}});
+  return summoned;
 }
 
 }  // namespace florr::world

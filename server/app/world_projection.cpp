@@ -1355,6 +1355,7 @@ std::vector<Bytes> world_delta_records(LogicalSession& state, PhaseDurations& ph
     if (split_handles != state.last_split_handles) {
       records.push_back(wire::view_split_entities_delta(view_handle, split_handles));
       state.last_split_handles = std::move(split_handles);
+      state.profile_refresh_pending = true;
     }
   }
   append_hel_scoreboard(state, records, deleted);

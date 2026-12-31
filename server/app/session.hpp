@@ -3,6 +3,7 @@
 #include "app/performance.hpp"
 #include "app/session_limits.hpp"
 #include "auth/passkey.hpp"
+#include "core/activity_log.hpp"
 #include "core/clock.hpp"
 #include "core/id.hpp"
 #include "sim/player_input.hpp"
@@ -114,6 +115,7 @@ struct LogicalSession {
   double chat_credit{8};
   std::chrono::steady_clock::time_point chat_refilled{std::chrono::steady_clock::now()};
   std::string client_ip;
+  std::string user_agent;
   bool chat_gameplay_verified{};
   std::chrono::steady_clock::time_point squad_auto_after{};
   std::uint64_t chat_messages{}, social_dropped{};
@@ -402,7 +404,8 @@ struct ServerLifecycleHooks {
                      std::string requested_by)>
       schedule_lifecycle;
   std::function<bool(std::string cancelled_by)> cancel_lifecycle;
-  std::function<std::size_t(core::AccountId, std::string_view reason)> kick_account;
+  std::function<std::size_t(core::AccountId, std::string_view reason, std::uint32_t disconnect_code)>
+      kick_account;
 };
 
 class Sessions {
@@ -476,6 +479,20 @@ class Sessions {
   void set_server_lifecycle_hooks(ServerLifecycleHooks hooks) {
     lifecycle_hooks_ = std::move(hooks);
   }
+  void set_activity_log(core::ActivityLog* log) { activity_log_ = log; }
+  [[nodiscard]] core::ActivityLog* activity_log() const { return activity_log_; }
+  void log_activity(const LogicalSession& state, std::string_view event,
+                    std::string detail_json = "{}") const;
+  void log_craft_activity(const LogicalSession& state, std::uint32_t petal_type, int rarity,
+                          std::uint32_t attempts, std::uint32_t successes, std::uint32_t consumed,
+                          std::uint32_t produced) const;
+  void log_km_activity(core::AccountId account, std::string_view map_id, std::uint32_t mob_type,
+                       int rarity, std::uint32_t xp) const;
+  void log_pickup_activity(core::AccountId account, std::string_view map_id,
+                           std::uint32_t petal_type, int rarity, std::int64_t count) const;
+  void log_raw_activity(std::string_view event, std::string_view account_pub, std::string_view name,
+                        std::string_view ip, std::string_view ua, std::string_view map,
+                        std::string detail_json) const;
   [[nodiscard]] ServerRuntimeStatus server_runtime_status() const;
   bool schedule_server_lifecycle(ScheduledLifecycle::Mode mode, std::uint32_t delay_seconds,
                                  std::string reason, std::string requested_by);
@@ -486,7 +503,9 @@ class Sessions {
     std::size_t count{};
     std::string map_id;
   };
-  AdminActionOutcome kick_admin_player(const std::string& identity, std::string_view reason);
+  AdminActionOutcome kick_admin_player(
+      const std::string& identity, std::string_view reason,
+      std::uint32_t disconnect_code = wire::disconnect_reason::kicked);
   std::size_t kick_banned_players();
   AdminActionOutcome kill_admin_player(const std::string& identity);
   AdminActionOutcome heal_admin_player(const std::string& identity);
@@ -504,7 +523,9 @@ class Sessions {
   struct GuildUiState {
     bool in_guild{};
     std::string name, tag, leader_name;
+    std::string parent_guild_name, parent_guild_tag;
     std::size_t total_members{};
+    std::size_t own_members{};
     std::size_t max_members{store::limits::maximum_guild_members};
     std::size_t page{};
     std::size_t page_count{1};
@@ -513,8 +534,11 @@ class Sessions {
     std::size_t max_officers{store::limits::maximum_guild_officers};
     bool is_leader{};
     bool is_officer{};
+    std::vector<std::string> sub_guild_names;
+    std::vector<std::string> leader_names;
     std::vector<std::string> officer_names;
     std::vector<std::string> member_names;
+    std::vector<std::string> member_raw_names;
   };
   struct GuildUiMutation {
     bool ok{};
@@ -526,6 +550,7 @@ class Sessions {
   GuildUiState set_guild_page(const std::string& identity, std::size_t page);
   GuildUiMutation set_guild_officer_by_name(const std::string& identity,
                                             std::string_view target_name, bool promote);
+  GuildUiMutation leave_guild_ui(const std::string& identity);
   GuildUiMutation execute_guild_command(const std::string& identity, std::string_view command);
   [[nodiscard]] store::PlayerUiPreferences ui_preferences(const std::string& identity) const;
   bool set_ui_preferences(const std::string& identity, std::optional<bool> auto_switch_talents,
@@ -563,6 +588,7 @@ class Sessions {
       loot_squad_snapshot_;
   RewardExecutor reward_executor_;
   ServerLifecycleHooks lifecycle_hooks_;
+  core::ActivityLog* activity_log_{};
   std::vector<store::PickupClaim> pickup_claims(std::span<const world::PickupRequest> requests);
   std::vector<store::DefeatReward> defeat_rewards(std::span<const world::MobDefeat> defeats);
   void refresh_levels(std::span<const world::MobDefeat> defeats);
@@ -630,6 +656,13 @@ class Sessions {
   std::map<std::uint64_t, Squad> squads_;
   std::map<std::string, std::uint64_t> squad_members_;
   std::map<std::string, SquadInvite> squad_invites_;
+  struct GuildMergeRequest {
+    std::string initiator;
+    std::string initiator_guild_id;
+    std::string target_guild_id;
+    std::chrono::steady_clock::time_point expires;
+  };
+  std::map<std::string, GuildMergeRequest> guild_merge_requests_;
   std::uint64_t next_squad_{1};
   struct HttpSocialBucket {
     double credit{8.0};
@@ -657,9 +690,11 @@ class Sessions {
   void social_notice(LogicalSession& state, std::string_view message);
   void receive_social(LogicalSession& state, std::uint32_t command,
                       std::span<const std::uint8_t> payload);
+  void receive_chat_command(LogicalSession& state, std::string_view raw);
   void chat_message(LogicalSession& state, std::string message, ChatChannel channel,
                     const std::string& target);
   bool handle_admin_chat_command(LogicalSession& state, std::string_view message);
+  bool handle_native_admin_slash_command(LogicalSession& state, std::string_view message);
   bool handle_guild_chat_command(LogicalSession& state, std::string_view message);
   bool invite_squad(LogicalSession& state, const std::string& target);
   void join_squad(Squad& squad, LogicalSession& state);
@@ -712,6 +747,7 @@ class Session {
   Result reject(std::uint32_t reason, std::string log_reason);
   void disconnect();
   void set_client_ip(std::string ip);
+  void set_client_meta(std::string ip, std::string ua);
   std::string diagnostic() const;
   core::AccountId account() const { return state_ ? state_->account : core::AccountId{}; }
   std::uint64_t group() const { return state_ ? state_->group : 0; }
@@ -728,6 +764,7 @@ class Session {
   wire::Codec codec_;
   std::shared_ptr<LogicalSession> state_;
   std::string client_ip_;
+  std::string user_agent_;
   std::uint64_t connection_{};
   bool identified_{}, closed_{};
   std::uint64_t received_{}, sent_{};

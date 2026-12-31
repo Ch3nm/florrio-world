@@ -63,7 +63,10 @@ bool Guests::save_social_settings(const std::string& token, const SocialSettings
 
 namespace {
 constexpr auto guild_tag_query =
-    "SELECT g.tag FROM guild_members m JOIN guilds g ON g.id=m.guild_id WHERE m.account=?1";
+    "SELECT CASE WHEN p.tag IS NOT NULL AND p.tag<>'' THEN p.tag || '/' || g.tag ELSE g.tag END "
+    "FROM guild_members m JOIN guilds g ON g.id=m.guild_id "
+    "LEFT JOIN guild_affiliations a ON a.guild_id=g.id "
+    "LEFT JOIN guilds p ON p.id=a.parent_guild_id WHERE m.account=?1";
 
 std::string member_guild(sqlite3* db, const std::string& account) {
   Statement query(db, "SELECT guild_id FROM guild_members WHERE account=?1", account);
@@ -71,15 +74,45 @@ std::string member_guild(sqlite3* db, const std::string& account) {
 }
 
 struct GuildReader {
+  struct AllianceCache {
+    std::string root_name;
+    std::string root_tag;
+    std::vector<std::string> sub_guild_names;
+    std::vector<std::string> sub_guild_tags;
+    std::vector<GuildMember> alliance_members;
+  };
   sqlite3* db;
-  Statement query{db, "SELECT id,name,tag,motd,leader FROM guilds WHERE id=?1"};
+  Statement query{db,
+                  "SELECT g.id,g.name,g.tag,g.motd,g.leader,COALESCE(a.parent_guild_id,'') "
+                  "FROM guilds g LEFT JOIN guild_affiliations a ON a.guild_id=g.id WHERE g.id=?1"};
+  Statement children_query{db,
+                           "SELECT g.id,g.name,g.tag,g.leader "
+                           "FROM guild_affiliations a JOIN guilds g ON g.id=a.guild_id "
+                           "WHERE a.parent_guild_id=?1 "
+                           "ORDER BY g.name COLLATE NOCASE,g.name,g.id"};
   Statement members{db, "SELECT p.account,p.name,p.experience,(o.account IS NOT NULL) "
                         "FROM guild_members m "
                         "JOIN profiles p ON p.account=m.account "
                         "LEFT JOIN guild_officers o ON o.account=m.account AND o.guild_id=m.guild_id "
                         "WHERE m.guild_id=?1 "
                         "ORDER BY p.name COLLATE NOCASE,p.name,p.account"};
+  std::map<std::string, AllianceCache> alliance_cache;
   explicit GuildReader(sqlite3* database) : db(database) {}
+
+  void load_direct_members(const std::string& guild_id, const std::string& guild_name,
+                           const std::string& guild_tag, const std::string& guild_leader,
+                           bool is_sub_guild, std::vector<GuildMember>& out) {
+    members.bind(1, guild_id);
+    while (members.step() == SQLITE_ROW) {
+      const auto account = column_text(members.value, 0);
+      const bool is_leader = account == guild_leader;
+      const bool officer = !is_leader && sqlite3_column_int(members.value, 3) != 0;
+      out.push_back({account, column_text(members.value, 1),
+                     sqlite3_column_int64(members.value, 2), officer, guild_id, guild_name,
+                     guild_tag, is_sub_guild, is_leader});
+    }
+    check(sqlite3_reset(members.value), db);
+  }
 
   std::optional<Guild> read(const std::string& id) {
     query.bind(1, id);
@@ -87,18 +120,88 @@ struct GuildReader {
       check(sqlite3_reset(query.value), db);
       return std::nullopt;
     }
-    Guild result{column_text(query.value, 0), column_text(query.value, 1),
-                 column_text(query.value, 2), column_text(query.value, 3),
-                 column_text(query.value, 4), {}};
-    members.bind(1, id);
-    while (members.step() == SQLITE_ROW) {
-      const auto account = column_text(members.value, 0);
-      const bool officer = account != result.leader && sqlite3_column_int(members.value, 3) != 0;
-      result.members.push_back({account, column_text(members.value, 1),
-                                sqlite3_column_int64(members.value, 2), officer});
-    }
-    check(sqlite3_reset(members.value), db);
+    Guild result;
+    result.id = column_text(query.value, 0);
+    result.name = column_text(query.value, 1);
+    result.tag = column_text(query.value, 2);
+    result.motd = column_text(query.value, 3);
+    result.leader = column_text(query.value, 4);
+    result.parent_guild_id = column_text(query.value, 5);
     check(sqlite3_reset(query.value), db);
+
+    const bool is_sub = !result.parent_guild_id.empty();
+    load_direct_members(result.id, result.name, result.tag, result.leader, is_sub, result.members);
+
+    const std::string root_id = is_sub ? result.parent_guild_id : result.id;
+    if (const auto cached = alliance_cache.find(root_id); cached != alliance_cache.end()) {
+      if (is_sub) {
+        result.parent_guild_name = cached->second.root_name;
+        result.parent_guild_tag = cached->second.root_tag;
+      } else {
+        result.sub_guild_names = cached->second.sub_guild_names;
+        result.sub_guild_tags = cached->second.sub_guild_tags;
+      }
+      result.alliance_members = cached->second.alliance_members;
+      return result;
+    }
+
+    struct SubInfo {
+      std::string id, name, tag, leader;
+    };
+    std::vector<SubInfo> subs;
+    children_query.bind(1, root_id);
+    while (children_query.step() == SQLITE_ROW) {
+      subs.push_back({column_text(children_query.value, 0), column_text(children_query.value, 1),
+                      column_text(children_query.value, 2), column_text(children_query.value, 3)});
+    }
+    check(sqlite3_reset(children_query.value), db);
+
+    // Standalone guilds (no parent and no sub-guilds) skip alliance assembly completely.
+    if (!is_sub && subs.empty()) {
+      return result;
+    }
+
+    AllianceCache cache;
+    std::string root_leader;
+    if (!is_sub) {
+      cache.root_name = result.name;
+      cache.root_tag = result.tag;
+      root_leader = result.leader;
+      cache.alliance_members = result.members;
+    } else {
+      query.bind(1, root_id);
+      if (query.step() == SQLITE_ROW) {
+        cache.root_name = column_text(query.value, 1);
+        cache.root_tag = column_text(query.value, 2);
+        root_leader = column_text(query.value, 4);
+      }
+      check(sqlite3_reset(query.value), db);
+      if (!cache.root_name.empty()) {
+        load_direct_members(root_id, cache.root_name, cache.root_tag, root_leader, false,
+                            cache.alliance_members);
+      }
+    }
+    cache.sub_guild_names.reserve(subs.size());
+    cache.sub_guild_tags.reserve(subs.size());
+    for (const auto& sub : subs) {
+      cache.sub_guild_names.push_back(sub.name);
+      cache.sub_guild_tags.push_back(sub.tag);
+      if (sub.id == result.id) {
+        cache.alliance_members.insert(cache.alliance_members.end(), result.members.begin(),
+                                      result.members.end());
+      } else {
+        load_direct_members(sub.id, sub.name, sub.tag, sub.leader, true, cache.alliance_members);
+      }
+    }
+    if (is_sub) {
+      result.parent_guild_name = cache.root_name;
+      result.parent_guild_tag = cache.root_tag;
+    } else {
+      result.sub_guild_names = cache.sub_guild_names;
+      result.sub_guild_tags = cache.sub_guild_tags;
+    }
+    result.alliance_members = cache.alliance_members;
+    alliance_cache.emplace(root_id, std::move(cache));
     return result;
   }
 };
@@ -106,6 +209,33 @@ struct GuildReader {
 std::optional<Guild> read_guild(sqlite3* db, const std::string& id) {
   if (id.empty()) return std::nullopt;
   return GuildReader(db).read(id);
+}
+
+std::size_t alliance_member_count(sqlite3* db, const std::string& guild_id) {
+  Statement root_query(
+      db,
+      "SELECT COALESCE(a.parent_guild_id, g.id) FROM guilds g "
+      "LEFT JOIN guild_affiliations a ON a.guild_id=g.id WHERE g.id=?1",
+      guild_id);
+  if (root_query.step() != SQLITE_ROW) return 0;
+  const auto root_id = column_text(root_query.value, 0);
+  Statement count_query(
+      db,
+      "SELECT count(*) FROM guild_members m "
+      "LEFT JOIN guild_affiliations a ON a.guild_id=m.guild_id "
+      "WHERE m.guild_id=?1 OR a.parent_guild_id=?1",
+      root_id);
+  return count_query.step() == SQLITE_ROW
+             ? static_cast<std::size_t>(sqlite3_column_int64(count_query.value, 0))
+             : 0;
+}
+
+std::string lower_ascii_copy(std::string_view input) {
+  std::string out(input);
+  for (auto& ch : out) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return out;
 }
 
 std::optional<std::string> social_name(sqlite3* db, const std::string& account) {
@@ -394,7 +524,7 @@ SocialResult Guests::invite_guild(const std::string& actor, const std::string& t
   }
   std::lock_guard lock(mutex_);
   return as_guild_manager(db_, actor, [&](const Guild& guild) {
-    if (guild.members.size() >= limits::maximum_guild_members) {
+    if (alliance_member_count(db_, guild.id) >= limits::maximum_guild_members) {
       return SocialError::guild_full;
     }
     if (const auto error = guild_join_error(db_, target, SocialError::target_not_found);
@@ -433,7 +563,7 @@ SocialResult Guests::accept_guild(const std::string& actor) {
   if (!current) {
     return {false, SocialError::guild_invite_expired};
   }
-  if (current->members.size() >= limits::maximum_guild_members) {
+  if (alliance_member_count(db_, current->id) >= limits::maximum_guild_members) {
     return {false, SocialError::guild_full};
   }
   join_guild(db_, actor, current->id);
@@ -549,6 +679,185 @@ SocialResult Guests::set_guild_motd(const std::string& actor, const std::string&
     run(db_, "UPDATE guilds SET motd=?1 WHERE id=?2", text, guild.id);
     return SocialError::none;
   });
+}
+
+GuildMergeResult Guests::merge_guilds(const std::string& target_leader,
+                                      const std::string& source_leader) {
+  GuildMergeResult result;
+  if (memory_) {
+    result.error = SocialError::not_in_guild;
+    return result;
+  }
+  if (target_leader == source_leader) {
+    result.error = SocialError::target_self;
+    return result;
+  }
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  const auto target = read_guild(db_, member_guild(db_, target_leader));
+  const auto source = read_guild(db_, member_guild(db_, source_leader));
+  if (!target || !source) {
+    result.error = SocialError::not_in_guild;
+    return result;
+  }
+  if (target->leader != target_leader || source->leader != source_leader) {
+    result.error = SocialError::must_be_leader;
+    return result;
+  }
+  if (target->id == source->id) {
+    result.error = SocialError::already_in_guild;
+    return result;
+  }
+  // Enforce a flat 1-level parent -> sub-guild hierarchy (no nesting or cycles).
+  if (!target->parent_guild_id.empty() || !source->parent_guild_id.empty()) {
+    result.error = SocialError::guild_already_affiliated;
+    return result;
+  }
+  if (!source->sub_guild_names.empty()) {
+    result.error = SocialError::guild_has_affiliates;
+    return result;
+  }
+  const auto target_total = alliance_member_count(db_, target->id);
+  if (target_total + source->members.size() > limits::maximum_guild_members) {
+    result.error = SocialError::guild_full;
+    return result;
+  }
+  result.target_guild_name = target->name;
+  result.target_guild_tag = target->tag;
+  result.source_guild_name = source->name;
+  result.source_guild_tag = source->tag;
+  result.migrated_accounts.reserve(source->members.size());
+  for (const auto& member : source->members) {
+    result.migrated_accounts.push_back(member.account);
+  }
+  run(db_, "INSERT INTO guild_affiliations(guild_id,parent_guild_id) VALUES(?1,?2)",
+      source->id, target->id);
+  if (const auto updated = read_guild(db_, target->id)) {
+    const auto& combined = updated->roster_members();
+    result.alliance_accounts.reserve(combined.size());
+    for (const auto& member : combined) {
+      result.alliance_accounts.push_back(member.account);
+    }
+  }
+  transaction.commit();
+  ++guild_revision_;
+  result.committed = true;
+  return result;
+}
+
+GuildMergeResult Guests::unmerge_guild(const std::string& actor, std::string_view sub_guild_query) {
+  GuildMergeResult result;
+  if (memory_) {
+    result.error = SocialError::not_in_guild;
+    return result;
+  }
+  std::lock_guard lock(mutex_);
+  Transaction transaction(db_);
+  const auto current = read_guild(db_, member_guild(db_, actor));
+  if (!current) {
+    result.error = SocialError::not_in_guild;
+    return result;
+  }
+  if (current->leader != actor) {
+    result.error = SocialError::must_be_leader;
+    return result;
+  }
+  const auto& before_members = current->roster_members();
+  result.alliance_accounts.reserve(before_members.size());
+  for (const auto& member : before_members) {
+    result.alliance_accounts.push_back(member.account);
+  }
+
+  if (!current->parent_guild_id.empty()) {
+    result.target_guild_name = current->parent_guild_name;
+    result.target_guild_tag = current->parent_guild_tag;
+    result.source_guild_name = current->name;
+    result.source_guild_tag = current->tag;
+    result.migrated_accounts.reserve(current->members.size());
+    for (const auto& member : current->members) {
+      result.migrated_accounts.push_back(member.account);
+    }
+    run(db_, "DELETE FROM guild_affiliations WHERE guild_id=?1", current->id);
+    transaction.commit();
+    ++guild_revision_;
+    result.committed = true;
+    return result;
+  }
+
+  struct SubGuildRow {
+    std::string id, name, tag, leader, leader_name;
+  };
+  std::vector<SubGuildRow> children;
+  {
+    Statement query(db_,
+                    "SELECT g.id,g.name,g.tag,g.leader,COALESCE(p.name,'') "
+                    "FROM guild_affiliations a "
+                    "JOIN guilds g ON g.id=a.guild_id "
+                    "LEFT JOIN profiles p ON p.account=g.leader "
+                    "WHERE a.parent_guild_id=?1 "
+                    "ORDER BY g.name COLLATE NOCASE,g.name,g.id",
+                    current->id);
+    while (query.step() == SQLITE_ROW) {
+      children.push_back({column_text(query.value, 0), column_text(query.value, 1),
+                          column_text(query.value, 2), column_text(query.value, 3),
+                          column_text(query.value, 4)});
+    }
+  }
+  if (children.empty()) {
+    result.error = SocialError::guild_not_affiliated;
+    return result;
+  }
+  result.available_sub_guilds.reserve(children.size());
+  for (const auto& child : children) {
+    result.available_sub_guilds.push_back("[" + child.tag + "] " + child.name);
+  }
+  const SubGuildRow* chosen = nullptr;
+  auto trimmed_query = sub_guild_query;
+  while (!trimmed_query.empty() && (trimmed_query.front() == ' ' || trimmed_query.front() == '\t')) {
+    trimmed_query.remove_prefix(1);
+  }
+  while (!trimmed_query.empty() && (trimmed_query.back() == ' ' || trimmed_query.back() == '\t')) {
+    trimmed_query.remove_suffix(1);
+  }
+  if (!trimmed_query.empty() && trimmed_query.front() == '@') {
+    trimmed_query.remove_prefix(1);
+  }
+  if (trimmed_query.empty()) {
+    if (children.size() == 1) {
+      chosen = &children[0];
+    } else {
+      result.error = SocialError::sub_guild_required;
+      return result;
+    }
+  } else {
+    const auto needle = lower_ascii_copy(trimmed_query);
+    for (const auto& child : children) {
+      if (lower_ascii_copy(child.name) == needle || lower_ascii_copy(child.tag) == needle ||
+          lower_ascii_copy(child.leader_name) == needle) {
+        chosen = &child;
+        break;
+      }
+    }
+    if (!chosen) {
+      result.error = SocialError::sub_guild_not_found;
+      return result;
+    }
+  }
+  if (const auto sub = read_guild(db_, chosen->id)) {
+    result.migrated_accounts.reserve(sub->members.size());
+    for (const auto& member : sub->members) {
+      result.migrated_accounts.push_back(member.account);
+    }
+  }
+  result.target_guild_name = current->name;
+  result.target_guild_tag = current->tag;
+  result.source_guild_name = chosen->name;
+  result.source_guild_tag = chosen->tag;
+  run(db_, "DELETE FROM guild_affiliations WHERE guild_id=?1", chosen->id);
+  transaction.commit();
+  ++guild_revision_;
+  result.committed = true;
+  return result;
 }
 
 std::vector<std::string> Guests::blocked_accounts(const std::string& actor) const {

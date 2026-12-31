@@ -1009,6 +1009,15 @@ AdminResult Guests::admin_update_starter(const std::string& actor, std::uint64_t
   return {true, {}, audit_id};
 }
 
+void clamp_crystal_debt_for_experience(sqlite3* db, const std::string& account,
+                                       std::int64_t experience) {
+  const auto max_debt = std::max<std::int64_t>(0, experience / 21);
+  run(db,
+      "UPDATE npc_accounts SET crystal_debt=?2 "
+      "WHERE account=?1 AND crystal_debt>?2",
+      account, max_debt);
+}
+
 AdminResult Guests::admin_update_user(const std::string& actor, const std::string& account,
                                       std::uint64_t version,
                                       const std::vector<InventoryEntry>& inventory,
@@ -1063,11 +1072,15 @@ AdminResult Guests::admin_update_user(const std::string& actor, const std::strin
   remap_equipment(db_, account, old_slots, new_slots, InventoryCheck::required);
   const bool exp_changed = level.has_value() && *level != previous_level;
   const bool stars_changed = stars.has_value() && *stars != previous_stars;
+  const auto next_exp = exp_changed ? core::level_experience_thresholds.at(*level - 1) : previous_exp;
   // Saving inventory alone preserves progress within the current level.
   run(db_, "UPDATE profiles SET version=version+1,experience=?2,"
            "stars=CASE WHEN ?3<0 THEN stars ELSE ?3 END WHERE account=?1", account,
-      exp_changed ? core::level_experience_thresholds.at(*level - 1) : previous_exp,
+      next_exp,
       stars ? static_cast<std::int64_t>(*stars) : -1);
+  if (exp_changed) {
+    clamp_crystal_debt_for_experience(db_, account, next_exp);
+  }
   std::string summary = "修改存档";
   std::vector<std::string> parts;
   if (!prev_inv.empty()) parts.push_back("花瓣 " + std::to_string(prev_inv.size()) + " 项");
@@ -1177,11 +1190,15 @@ AdminResult Guests::admin_merge_user(const std::string& actor, const std::string
     transaction.commit();
     return {true, {}, 0};
   }
+  const auto next_exp = exp_changed ? core::level_experience_thresholds.at(*level - 1) : previous_exp;
   remap_equipment(db_, account, old_slots, new_slots, InventoryCheck::required);
   run(db_, "UPDATE profiles SET version=version+1,experience=?2,"
            "stars=CASE WHEN ?3<0 THEN stars ELSE ?3 END WHERE account=?1",
-      account, exp_changed ? core::level_experience_thresholds.at(*level - 1) : previous_exp,
+      account, next_exp,
       target_stars ? static_cast<std::int64_t>(*target_stars) : -1);
+  if (exp_changed) {
+    clamp_crystal_debt_for_experience(db_, account, next_exp);
+  }
   std::string summary;
   if (stars_delta && inv_deltas.empty() && !exp_changed) {
     const std::int64_t applied =
@@ -1329,12 +1346,17 @@ BulkGrantResult Guests::admin_bulk_grant_user(const std::string& actor, const st
     transaction.commit();
     return {true, {}, 0, current_version, 0};
   }
+  const auto next_exp =
+      level_changed ? core::level_experience_thresholds.at(*level - 1) : previous_exp;
   remap_equipment(db_, account, old_slots, new_slots, InventoryCheck::required);
   run(db_, "UPDATE profiles SET version=version+1,experience=?2,"
            "stars=CASE WHEN ?3<0 THEN stars ELSE ?3 END WHERE account=?1",
       account,
-      level_changed ? core::level_experience_thresholds.at(*level - 1) : previous_exp,
+      next_exp,
       stars ? static_cast<std::int64_t>(*stars) : -1);
+  if (level_changed) {
+    clamp_crystal_debt_for_experience(db_, account, next_exp);
+  }
   const bool clearing = mode == BulkGrantMode::set && !items.empty() && items.front().count == 0;
   std::string summary = clearing ? "单人批量清空"
                         : mode == BulkGrantMode::min ? "单人批量补足"
@@ -1687,8 +1709,12 @@ BroadcastLevelResult Guests::admin_broadcast_level(
       remap_equipment(db_, account, old_slots, new_slots, InventoryCheck::required);
       ++result.talents_reset;
     }
+    const auto final_exp = exp_changed ? next_exp : prof.experience;
     run(db_, "UPDATE profiles SET version=version+1,experience=?2 WHERE account=?1", account,
-        exp_changed ? next_exp : prof.experience);
+        final_exp);
+    if (exp_changed) {
+      clamp_crystal_debt_for_experience(db_, account, final_exp);
+    }
     result.affected_tokens.push_back(account);
     undo_accounts.push_back({account, prof.experience, wipe_talents, before_talents});
   }
@@ -2081,6 +2107,148 @@ UndoResult Guests::admin_undo_audit(const std::string& actor, std::int64_t id, d
   transaction.commit();
   result.committed = true;
   return result;
+}
+
+AdminResult Guests::admin_reset_crystal(const std::string& actor, const std::string& account,
+                                        double now) {
+  if (memory_) return {false, "unavailable-in-rift", 0};
+  std::lock_guard lock(mutex_);
+  if (!administrator(db_, actor)) return {false, "admin-required", 0};
+  if (!has_profile(db_, account)) return {false, "unknown-user", 0};
+  Transaction transaction(db_);
+  run(db_,
+      "INSERT INTO npc_accounts(account,crystal_debt,crystal_updated_at) VALUES(?1,0,?2) "
+      "ON CONFLICT(account) DO UPDATE SET crystal_debt=0,crystal_updated_at=excluded.crystal_updated_at",
+      account, std::isfinite(now) && now >= 0 ? now : 0.0);
+  run(db_,
+      "UPDATE profiles SET version=CASE WHEN version<9223372036854775807 THEN version+1 "
+      "ELSE version END WHERE account=?1",
+      account);
+  const auto target_name = profile_name(db_, account);
+  const auto audit_id = insert_audit_row(db_, actor, "reset_crystal", "重置水晶充能债务",
+                                         public_account_id(account), target_name, false, "");
+  transaction.commit();
+  return {true, {}, audit_id};
+}
+
+AdminResult Guests::admin_reset_coin_delay(const std::string& actor, const std::string& account) {
+  if (memory_) return {false, "unavailable-in-rift", 0};
+  std::lock_guard lock(mutex_);
+  if (!administrator(db_, actor)) return {false, "admin-required", 0};
+  if (!has_profile(db_, account)) return {false, "unknown-user", 0};
+  Transaction transaction(db_);
+  run(db_,
+      "INSERT INTO npc_accounts(account,trade_ready_at,oracle_ready_at) VALUES(?1,0,0) "
+      "ON CONFLICT(account) DO UPDATE SET trade_ready_at=0,oracle_ready_at=0",
+      account);
+  run(db_,
+      "UPDATE profiles SET version=CASE WHEN version<9223372036854775807 THEN version+1 "
+      "ELSE version END WHERE account=?1",
+      account);
+  const auto target_name = profile_name(db_, account);
+  const auto audit_id = insert_audit_row(db_, actor, "reset_coin_delay", "重置交易/预言机冷却",
+                                         public_account_id(account), target_name, false, "");
+  transaction.commit();
+  return {true, {}, audit_id};
+}
+
+AdminResult Guests::admin_complete_gallery(
+    const std::string& actor, const std::string& account,
+    const std::vector<std::pair<std::uint32_t, std::uint8_t>>& entries) {
+  if (memory_) return {false, "unavailable-in-rift", 0};
+  std::lock_guard lock(mutex_);
+  if (!administrator(db_, actor)) return {false, "admin-required", 0};
+  if (!has_profile(db_, account)) return {false, "unknown-user", 0};
+  Transaction transaction(db_);
+  for (const auto& [type, rarity] : entries) {
+    if (type < 1 || type > 84 || type == 57 || rarity > limits::maximum_rarity) continue;
+    run(db_,
+        "INSERT INTO mob_defeats(account,type,rarity,count) VALUES(?1,?2,?3,1) "
+        "ON CONFLICT(account,type,rarity) DO UPDATE SET count=MAX(count,1)",
+        account, type, static_cast<int>(rarity));
+  }
+  run(db_,
+      "UPDATE profiles SET version=CASE WHEN version<9223372036854775807 THEN version+1 "
+      "ELSE version END WHERE account=?1",
+      account);
+  const auto target_name = profile_name(db_, account);
+  const auto audit_id = insert_audit_row(db_, actor, "complete_gallery", "解锁全部怪物图鉴",
+                                         public_account_id(account), target_name, false, "");
+  transaction.commit();
+  return {true, {}, audit_id};
+}
+
+AdminResult Guests::admin_set_name(const std::string& actor, const std::string& account,
+                                   const std::string& next_name) {
+  if (memory_) return {false, "unavailable-in-rift", 0};
+  if (!valid_nickname(next_name)) return {false, "invalid-name", 0};
+  std::lock_guard lock(mutex_);
+  if (!administrator(db_, actor)) return {false, "admin-required", 0};
+  if (!has_profile(db_, account)) return {false, "unknown-user", 0};
+  Statement dup(db_,
+                "SELECT account FROM profiles WHERE name=?1 COLLATE NOCASE AND account<>?2",
+                next_name, account);
+  if (dup.step() == SQLITE_ROW) return {false, "name-taken", 0};
+  Transaction transaction(db_);
+  const auto old_name = profile_name(db_, account);
+  run(db_,
+      "UPDATE profiles SET name=?2,"
+      "version=CASE WHEN version<9223372036854775807 THEN version+1 ELSE version END "
+      "WHERE account=?1",
+      account, next_name);
+  const auto audit_id = insert_audit_row(
+      db_, actor, "change_name",
+      "修改玩家昵称：" + (old_name.empty() ? std::string("(未命名)") : old_name) + " -> " + next_name,
+      public_account_id(account), next_name, false, "");
+  transaction.commit();
+  return {true, {}, audit_id};
+}
+
+AdminResult Guests::admin_lock_player_shop(const std::string& actor, const std::string& account,
+                                           const std::vector<ShopOffer>& offers) {
+  if (memory_) return {false, "unavailable-in-rift", 0};
+  if (offers.size() != 10) return {false, "invalid-shop-offers", 0};
+  for (const auto& offer : offers) {
+    if (offer.type < 1 || offer.type > limits::maximum_petal_type ||
+        offer.rarity < 4 || offer.rarity > 7 || offer.discount > 3) {
+      return {false, "invalid-shop-offers", 0};
+    }
+  }
+  std::lock_guard lock(mutex_);
+  if (!administrator(db_, actor)) return {false, "admin-required", 0};
+  if (!has_profile(db_, account)) return {false, "unknown-user", 0};
+  Transaction transaction(db_);
+  std::int64_t rotation = 0;
+  Statement rot(db_, "SELECT rotation FROM shop_rotation WHERE id=1");
+  if (rot.step() == SQLITE_ROW) rotation = sqlite3_column_int64(rot.value, 0);
+  run(db_,
+      "INSERT INTO locked_shops(account,rotation) VALUES(?1,?2) "
+      "ON CONFLICT(account) DO UPDATE SET rotation=excluded.rotation",
+      account, rotation);
+  run(db_, "DELETE FROM locked_shop_offers WHERE account=?1", account);
+  for (std::size_t slot = 0; slot < offers.size(); ++slot) {
+    run(db_,
+        "INSERT INTO locked_shop_offers(account,slot,type,rarity,discount) VALUES(?1,?2,?3,?4,?5)",
+        account, static_cast<int>(slot), offers[slot].type, offers[slot].rarity,
+        static_cast<int>(offers[slot].discount));
+  }
+  run(db_,
+      "UPDATE profiles SET version=CASE WHEN version<9223372036854775807 THEN version+1 "
+      "ELSE version END WHERE account=?1",
+      account);
+  const auto target_name = profile_name(db_, account);
+  const auto audit_id = insert_audit_row(db_, actor, "force_shop", "锁定玩家个人商店货架",
+                                         public_account_id(account), target_name, false, "");
+  transaction.commit();
+  return {true, {}, audit_id};
+}
+
+AdminResult Guests::admin_flush(const std::string& actor) {
+  if (memory_) return {false, "unavailable-in-rift", 0};
+  std::lock_guard lock(mutex_);
+  if (!administrator(db_, actor)) return {false, "admin-required", 0};
+  sqlite3_wal_checkpoint_v2(db_, "main", SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+  return {true, {}, 0};
 }
 
 }  // namespace florr::store
