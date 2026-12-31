@@ -472,7 +472,31 @@ std::optional<std::string> Sessions::social_target(std::string_view target) cons
   if (target.size() == 64) {
     if (const auto account = guests_.account_by_public_id(std::string(target))) return account;
   }
-  return guests_.account_by_name(std::string(target));
+  if (auto exact = guests_.account_by_name(std::string(target))) {
+    return exact;
+  }
+  // Guild roster displays affiliated sub-guild members as "Name (SubGuildName)".
+  // Native client Guild panel Squad invite (f3807 -> f1591) sends that displayed
+  // string directly as the target, so accept a verified " (SubGuildName)" suffix.
+  if (target.size() >= 4 && target.back() == ')') {
+    std::size_t search_end = target.size() - 1;
+    while (search_end > 0) {
+      const auto open = target.rfind(" (", search_end - 1);
+      if (open == std::string_view::npos || open == 0) break;
+      const auto raw_name = trim(target.substr(0, open));
+      const auto guild_hint = target.substr(open + 2, target.size() - open - 3);
+      if (!raw_name.empty() && !guild_hint.empty()) {
+        if (auto account = guests_.account_by_name(std::string(raw_name))) {
+          if (const auto guild = guests_.guild(*account);
+              guild && !guild->parent_guild_id.empty() && guild->name == guild_hint) {
+            return account;
+          }
+        }
+      }
+      search_end = open;
+    }
+  }
+  return std::nullopt;
 }
 void Sessions::queue_social(LogicalSession& state, Bytes command, std::uint32_t copies) {
   if (!copies) return;

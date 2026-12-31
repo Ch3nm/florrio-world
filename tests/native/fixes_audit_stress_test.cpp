@@ -328,6 +328,45 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
   }
   require(got_alliance_chat, "Main guild and sub-guild must share the same Guild chat channel");
 
+  // Leave any auto-matched squad (which also puts auto-join on a 30s cooldown) before testing
+  // explicit Guild panel Squad button invites using "Name (SubGuildName)" strings.
+  officer_a->send_cmd(client_command::ready, {1});
+  garden.step(0.05);
+  officer_a->poll();
+  leader_a->send_cmd(client_command::squad_leave, {});
+  officer_a->send_cmd(client_command::squad_leave, {});
+  member_b->send_cmd(client_command::squad_leave, {});
+  leader_a->poll();
+  officer_a->poll();
+  member_b->poll();
+  require(sessions.reward_squad(officer_a->session.account()).empty(),
+          "Pre-test squad cleared");
+
+  // Cross-guild direct Squad invite using the Guild panel's displayed "Name (SubGuildName)" string!
+  // Native client f3807 -> f1591 sends guild->member_names[idx] when clicking Squad on a member row.
+  officer_a->send_cmd(client_command::squad_invite,
+                      wire::Writer{}.cstring("MemberB (WrongGuild)").bytes);
+  member_b->send_cmd(client_command::squad_accept, {});
+  officer_a->poll();
+  member_b->poll();
+  require(sessions.reward_squad(officer_a->session.account()).empty(),
+          "Mismatched sub-guild suffix must not resolve target");
+
+  officer_a->send_cmd(client_command::squad_invite,
+                      wire::Writer{}.cstring("MemberB (BetaGuild)").bytes);
+  member_b->send_cmd(client_command::squad_accept, {});
+  officer_a->poll();
+  member_b->poll();
+  const auto cross_squad = sessions.reward_squad(officer_a->session.account());
+  require(cross_squad.size() == 2 &&
+              std::ranges::find(cross_squad, officer_a->session.account()) != cross_squad.end() &&
+              std::ranges::find(cross_squad, member_b->session.account()) != cross_squad.end(),
+          "Main guild clicking Guild panel Squad on 'MemberB (BetaGuild)' must directly form squad");
+  member_b->send_cmd(client_command::squad_leave, {});
+  officer_a->poll();
+  member_b->poll();
+  require(sessions.reward_squad(officer_a->session.account()).empty(), "Squad dissolved cleanly");
+
   // Anti-nesting: BetaGuild (already sub-guild) cannot accept another sub-guild or re-merge!
   auto leader_c = mk("LeaderC");
   auto member_c = mk("MemberC");
@@ -369,6 +408,30 @@ void test_officer_leave_and_guild_merge(const std::filesystem::path& dir) {
               guests.guild_tag(leader_b->identity) == "AL/BT" &&
               guests.guild_tag(leader_c->identity) == "AL/CP",
           "Multi-sub-guild flower tags must show AL for main guild and AL/BT, AL/CP for sub-guilds");
+
+  // Sub-guild 1 (BetaGuild) <-> Sub-guild 2 (CapGuild) direct Squad via Guild panel display name!
+  leader_c->send_cmd(client_command::ready, {1});
+  garden.step(0.05);
+  leader_c->poll();
+  member_b->send_cmd(client_command::squad_leave, {});
+  leader_c->send_cmd(client_command::squad_leave, {});
+  member_b->poll();
+  leader_c->poll();
+  member_b->send_cmd(client_command::squad_invite,
+                     wire::Writer{}.cstring("LeaderC (CapGuild)").bytes);
+  leader_c->send_cmd(client_command::squad_accept, {});
+  member_b->poll();
+  leader_c->poll();
+  const auto sub_to_sub_squad = sessions.reward_squad(member_b->session.account());
+  require(sub_to_sub_squad.size() == 2 &&
+              std::ranges::find(sub_to_sub_squad, member_b->session.account()) !=
+                  sub_to_sub_squad.end() &&
+              std::ranges::find(sub_to_sub_squad, leader_c->session.account()) !=
+                  sub_to_sub_squad.end(),
+          "Sub-guild 1 clicking Guild panel Squad on Sub-guild 2 ('LeaderC (CapGuild)') must form squad");
+  leader_c->send_cmd(client_command::squad_leave, {});
+  member_b->poll();
+  leader_c->poll();
   // At 200 alliance total, inviting a new player into BetaGuild must ALSO be rejected as guild_full!
   const auto extra_tok = guests.identify("").token;
   require(guests.set_name(extra_tok, "ExtraGuy").committed, "extra name");
