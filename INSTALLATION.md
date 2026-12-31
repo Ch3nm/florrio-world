@@ -1,80 +1,76 @@
-# 全新安装与启动
+# Fresh Installation and Startup
 
-本文介绍如何从零安装并在本机启动 florrio-world，分别提供 Windows（WSL2）、Linux 和 macOS 的步骤。完成后，在浏览器打开 `http://localhost:8490/` 即可进入原版客户端。
+This guide covers how to install `florrio-world` from scratch and run it locally, with specific instructions for Windows (via WSL2), Linux, and macOS. Once set up, you can access the original client by opening `http://localhost:8490/` in your web browser.
 
-本项目同时运行 Node.js 本地 HTTP / WebSocket 代理和 C++20 服务端；`npm start` 会自动启动两者。
+The project runs both a local Node.js HTTP/WebSocket proxy and a C++20 server; executing `npm start` will automatically launch both components.
 
-## 环境依赖
+## Prerequisites
 
-| 依赖 | 要求与用途 | 获取方式 |
+| Dependency | Requirements & Purpose | How to Obtain |
 | --- | --- | --- |
-| Git | 获取项目源码 | Linux 包管理器；macOS Command Line Tools |
-| Node.js 与 npm | Node.js **22 或以上**；npm 随 Node.js 安装 | 本文使用 Linux / WSL 的 nvm 或 macOS 的 Homebrew 安装 Node.js 22 |
-| CMake | **3.20 或以上** | 系统包管理器或 Homebrew |
-| C++ 编译器与构建工具 | 支持 **C++20** 的编译器，以及 Make 等构建工具 | Ubuntu 的 `build-essential`；macOS 的 Xcode Command Line Tools |
-| SQLite3 开发库 | 包括头文件及链接库，用于本地存档 | Ubuntu 的 `libsqlite3-dev`；Homebrew 的 `sqlite` |
-| OpenSSL 开发库 | **3.0 或以上**，需要 Crypto 组件 | Ubuntu 的 `libssl-dev`；Homebrew 的 `openssl@3` |
-| Boost 头文件 | 项目锁定为 **1.86.0** | 首次 CMake 配置时自动下载并校验，无需另行安装 |
-| 浏览器 | 能运行 WebAssembly / WebGL 的浏览器，可使用 Chrome 或 Edge | 浏览器官方安装渠道；Windows 可直接使用已有的 Edge |
+| Git | For fetching the project source code | Linux package manager; macOS Command Line Tools |
+| Node.js & npm | Node.js **version 22 or higher**; npm is included with Node.js | Use `nvm` (on Linux/WSL) or Homebrew (on macOS) to install Node.js 22 |
+| CMake | **Version 3.20 or higher** | System package manager or Homebrew |
+| C++ Compiler & Build Tools | A compiler supporting **C++20**, plus build tools like Make | `build-essential` on Ubuntu; Xcode Command Line Tools on macOS |
+| SQLite3 Development Libraries | Includes header files and linkable libraries for local data storage | `libsqlite3-dev` on Ubuntu; `sqlite` via Homebrew |
+| OpenSSL Development Libraries | **Version 3.0 or higher** (requires the Crypto component) | `libssl-dev` on Ubuntu; `openssl@3` via Homebrew |
+| Boost Header Files | Project is locked to **version 1.86.0** | Automatically downloaded and verified during the initial CMake configuration; no manual installation required |
+| Web Browser | Must support WebAssembly/WebGL (e.g., Chrome or Edge) | Official browser installation channels; Windows users can use the pre-installed Edge |
 
-首次安装需要联网获取源码、npm 包和 Boost。SQLite 是嵌入式数据库，不需要另外启动数据库服务。Python 3 用于地图编译、数据生成和录像分析等维护任务，普通构建和启动无需安装。
+An internet connection is required for the initial installation to fetch the source code, npm packages, and Boost. SQLite is an embedded database, so no separate database service needs to be started. Python 3 is used for maintenance tasks—such as map compilation, data generation, and replay analysis—but is not required for standard builds or startup. ## Windows: Using WSL2 + Ubuntu
 
-## Windows：使用 WSL2 + Ubuntu
+This tutorial uses the Linux toolchain within WSL2 to run the service, which can then be accessed via a Windows web browser. Please note that this is not a guide for building natively using PowerShell or MSVC.
 
-本教程使用 WSL2 中的 Linux 工具链运行服务，并用 Windows 浏览器访问。以下不是原生 PowerShell / MSVC 构建教程。
+### 1. Installing WSL2
 
-### 1. 安装 WSL2
-
-使用 Windows 11，或 Windows 10 2004（内部版本 19041）及以上版本。以管理员身份打开 **PowerShell**，执行：
+Ensure you are using Windows 11, or Windows 10 version 2004 (build 19041) or higher. Open **PowerShell** as an administrator and execute the following command:
 
 ```powershell
 wsl --install -d Ubuntu-24.04
 ```
 
-按提示重启电脑，打开开始菜单中的 Ubuntu 24.04，完成 Linux 用户名和密码设置。输入密码时终端不显示字符，属于正常现象。
+Restart your computer when prompted. Then, open "Ubuntu 24.04" from the Start menu to complete the setup of your Linux username and password. (Note: It is normal for no characters to appear in the terminal while you are typing your password.)
 
-在 PowerShell 中检查：
+Verify the installation in PowerShell:
 
 ```powershell
 wsl --list --verbose
 ```
 
-确认 `Ubuntu-24.04` 的 `VERSION` 为 `2`；如为 `1`，执行：
+Confirm that the `VERSION` for `Ubuntu-24.04` is `2`. If it is `1`, run the following command:
 
 ```powershell
 wsl --set-version Ubuntu-24.04 2
 ```
 
-如果系统提示虚拟化未启用，按 WSL 官方安装说明启用固件中的虚拟化及 Windows 的虚拟机平台功能后重试。
+If the system indicates that virtualization is not enabled, please refer to the official WSL installation documentation to enable virtualization in your computer's firmware (BIOS/UEFI) and activate the "Virtual Machine Platform" feature in Windows, then try again.
 
-### 2. 在 Ubuntu 中安装并启动
+### 2. Installation and Startup in Ubuntu
 
-接下来所有安装、克隆、构建和启动命令都在 **Ubuntu 终端**中执行。完整执行下方 [Linux 安装步骤](#linuxubuntu--debian)，使用 Ubuntu 的用户主目录保存项目，例如 `~/florrio-world`。不要混用 Windows 安装的 Node.js、npm 或 CMake。
+All subsequent commands—including installation, cloning, building, and starting the service—must be executed within the **Ubuntu terminal**. Follow the [Linux installation steps](#linuxubuntu--debian) provided below. It is recommended to save the project in your Ubuntu home directory (e.g., `~/florrio-world`). Do not mix tools (such as Node.js, npm, or CMake) installed on Windows with those in the Linux environment.
 
-运行 `npm start` 后保持 Ubuntu 终端打开，在 **Windows 浏览器**访问：
+After running `npm start`, keep the Ubuntu terminal open and access the service via a **Windows web browser** at:
 
 ```text
 http://localhost:8490/
 ```
 
-以后可以从开始菜单打开 Ubuntu，或在 PowerShell 中执行 `wsl -d Ubuntu-24.04`，再按[日常启动](#日常启动停止与存档)操作。
+In the future, you can launch Ubuntu from the Start menu or by running `wsl -d Ubuntu-24.04` in PowerShell, then proceed with the steps for [daily startup, shutdown, and archiving](#日常启动停止与存档). For official instructions on installing WSL and configuring network access, please refer to the [Microsoft WSL installation documentation](https://learn.microsoft.com/windows/wsl/install) and the [WSL networking documentation](https://learn.microsoft.com/windows/wsl/networking).
 
-WSL 安装及本机网络访问的官方说明见 [Microsoft WSL 安装文档](https://learn.microsoft.com/windows/wsl/install)和 [WSL 网络文档](https://learn.microsoft.com/windows/wsl/networking)。
+## Linux: Ubuntu / Debian
 
-## Linux：Ubuntu / Debian
+The following guide uses **Ubuntu 24.04 LTS** as an example; it also applies to Ubuntu 24.04 running within WSL2. For other Debian-based distributions, you may use the same package names, but please ensure that the software versions meet the requirements mentioned above. For other Linux distributions, please use your respective package manager to install the equivalent development packages.
 
-以下以 **Ubuntu 24.04 LTS** 为例，也适用于 WSL2 中的 Ubuntu 24.04。其他 Debian 系发行版可以使用相同包名，但应先确认软件版本满足上面的要求；其他发行版需用自己的包管理器安装等价开发包。
+### 1. Install Compilation and System Dependencies
 
-### 1. 安装编译与系统依赖
-
-打开终端执行：
+Open your terminal and execute the following:
 
 ```sh
 sudo apt update
 sudo apt install -y git curl ca-certificates build-essential cmake libsqlite3-dev libssl-dev
 ```
 
-检查工具是否就绪：
+Verify that the tools are ready:
 
 ```sh
 git --version
@@ -82,11 +78,11 @@ cmake --version
 c++ --version
 ```
 
-CMake 应为 3.20 或以上。Ubuntu 24.04 默认工具链提供所需的 C++20 支持和 OpenSSL 3 开发库。
+CMake must be version 3.20 or higher. The default toolchain in Ubuntu 24.04 provides the necessary C++20 support and the OpenSSL 3 development libraries.
 
-### 2. 安装 Node.js 22 与 npm
+### 2. Install Node.js 22 and npm
 
-使用 [nvm 官方项目](https://github.com/nvm-sh/nvm)安装并管理 Node.js，避免发行版仓库中的 Node.js 版本过低：
+Use the [official nvm project](https://github.com/nvm-sh/nvm) to install and manage Node.js, as the versions provided in distribution repositories are often outdated:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh -o /tmp/florrio-world-nvm-install.sh
@@ -100,9 +96,9 @@ node --version
 npm --version
 ```
 
-`node --version` 应输出 `v22.x.x`。安装脚本会配置 shell 启动文件；如果新终端里找不到 `nvm` 或 `node`，重新执行上面的 `export NVM_DIR=...` 和 `. "$NVM_DIR/nvm.sh"`，再运行 `nvm use 22`。不要使用 `sudo npm`。
+`node --version` should output `v22.x.x`. The installation script configures your shell startup files. If `nvm` or `node` cannot be found in a new terminal session, re-run the `export NVM_DIR=...` and `. "$NVM_DIR/nvm.sh"` commands mentioned above, then execute `nvm use 22`. Do not use `sudo npm`.
 
-### 3. 获取项目并首次构建
+### 3. Retrieve the Project and Perform the Initial Build
 
 ```sh
 cd ~
@@ -114,32 +110,30 @@ npm run build
 npm start
 ```
 
-如果仓库需要权限，请先确保 Git 能访问该仓库。`npm ci` 按锁文件安装 Node.js 依赖；`verify:reference` 检查随仓库保存的原版客户端资源；首次 `build` 会下载锁定版本的 Boost，再编译服务端和原生测试程序。
+If the repository requires authentication, ensure that Git has the necessary access permissions. `npm ci` installs Node.js dependencies based on the lock file; `verify:reference` checks the original client assets included with the repository; the initial `build` step downloads a specific version of Boost and compiles the server along with the native test programs.
 
-启动成功后终端会输出 `World original client: http://localhost:8490/`。保持终端运行，在本机浏览器打开这个地址。Windows / WSL 用户使用 Windows 浏览器打开同一地址。
+Once successfully started, the terminal will display: `World original client: http://localhost:8490/`. Keep the terminal running and open this URL in your local web browser. If you are using Windows or WSL, open the same URL in a web browser on your Windows system.
 
 ## macOS
 
-以下使用 Xcode Command Line Tools 和 Homebrew。Apple Silicon 与 Intel Mac 的 Homebrew 安装路径不同，下面通过 `brew --prefix` 获取依赖位置。
+The following steps utilize Xcode Command Line Tools and Homebrew. Since Homebrew installation paths differ between Apple Silicon and Intel-based Macs, the commands below use `brew --prefix` to locate dependencies.
 
-### 1. 安装编译工具与 Homebrew
+### 1. Install Build Tools and Homebrew
 
-打开“终端”，执行：
+Open "Terminal" and execute:
 
 ```sh
 xcode-select --install
 ```
 
-在弹窗中完成 Command Line Tools 安装；如果提示已安装，继续下一步。它提供 Apple Clang、Make 和 Git 等工具。
-
-如果尚未安装 Homebrew，按 [Homebrew 官网](https://brew.sh/)安装：
+Follow the prompts in the pop-up window to complete the installation of the Command Line Tools. If you are notified that they are already installed, proceed to the next step. These tools include Apple Clang, Make, and Git. If you have not yet installed Homebrew, follow the instructions on the [official Homebrew website](https://brew.sh/) or run the following commands:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh -o /tmp/florrio-world-homebrew-install.sh
 /bin/bash /tmp/florrio-world-homebrew-install.sh
 ```
 
-安装结束后，执行安装器输出的 **Next steps** 中配置 `brew shellenv` 的命令，使当前终端和后续终端都能使用 `brew`。然后检查：
+Once the installation is complete, execute the commands provided under "Next steps" in the installer's output to configure `brew shellenv`. This ensures that the `brew` command is available in your current terminal session and all future sessions. Then, verify the installations:
 
 ```sh
 brew --version
@@ -147,7 +141,7 @@ clang++ --version
 git --version
 ```
 
-### 2. 安装 Node.js、CMake 与开发库
+### 2. Install Node.js, CMake, and Development Libraries
 
 ```sh
 brew install node@22 cmake openssl@3 sqlite
@@ -157,9 +151,9 @@ npm --version
 cmake --version
 ```
 
-`node@22` 的可执行文件需要加入 `PATH`。上面的 `export` 对当前终端生效；使用 macOS 默认 zsh 时，把同样一行加入 `~/.zshrc`，新终端即可直接使用 Node.js 22。使用其他 shell 时添加到相应的启动文件。
+The `node@22` executable needs to be added to your `PATH`. The `export` command above applies only to the current terminal session. If you are using the default macOS shell (zsh), add this same line to your `~/.zshrc` file so that Node.js 22 is available in new terminal sessions. If you are using a different shell, add it to the corresponding shell configuration file.
 
-### 3. 获取项目并首次构建
+### 3. Clone the Project and Perform the Initial Build
 
 ```sh
 cd ~
@@ -168,163 +162,155 @@ cd florrio-world
 npm ci
 npm run verify:reference
 cmake -S . -B build/world/native -DCMAKE_BUILD_TYPE=Release \
-  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
-  -DCMAKE_PREFIX_PATH="$(brew --prefix sqlite)"
+-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+-DCMAKE_PREFIX_PATH="$(brew --prefix sqlite)"
 cmake --build build/world/native --parallel 4
 npm start
 ```
 
-首次配置时显式传入 Homebrew 的 OpenSSL 和 SQLite 路径，帮助 CMake 找到开发库。这两条 CMake 命令完成 `npm run build` 对应的配置和编译工作，结果同样位于 `build/world/native/`。后续未更换依赖位置时，可以直接使用 `npm run build`，CMake 会保留缓存中的查找路径。
+During the initial configuration, we explicitly provide the paths for OpenSSL and SQLite (installed via Homebrew) to help CMake locate these development libraries. These two CMake commands handle the configuration and compilation steps equivalent to `npm run build`, with the output also placed in `build/world/native/`. As long as the locations of your dependencies remain unchanged, you can simply use `npm run build` moving forward; CMake will retain the search paths in its cache.
 
-保持终端运行，在浏览器打开 `http://localhost:8490/`。
+Keep the terminal running and open `http://localhost:8490/` in your browser.
 
-## 日常启动、停止与存档
+## Routine Startup, Shutdown, and Archiving
 
-安装完成后，再次启动只需在项目根目录执行：
+After installation is complete...
+
+Once setup is complete, you can start the project again by running the following commands in the project root directory:
 
 ```sh
 cd ~/florrio-world
 npm start
 ```
 
-如果克隆到其他位置，请使用实际目录。启动入口会自动启动 C++ 服务端并代理客户端连接，不需要另开终端手动启动 `world_host`。编译产物必须已存在；修改 C++ 源码后先执行 `npm run build`。
+If you cloned the repository to a different location, please use that actual directory path. The entry point automatically launches the C++ server and proxies client connections, so there is no need to open a separate terminal to start `world_host` manually. Compiled artifacts must already exist; if you modify the C++ source code, run `npm run build` first.
 
-- **访问地址**：本机使用 `http://localhost:8490/` 或 `http://127.0.0.1:8490/`；其他设备通过下方的监听 IP 配置访问。请通过 HTTP 服务打开，不要双击 `web/index.html`。
-- **开始游戏**：按原版客户端提示使用游客流程；如果出现 Passkey 提示，可选择原生的 Skip。Passkey 使用说明见 [Passkey 注册与登录](docs/protocol/passkeys.md)，HTTP IP 页面使用游客流程。
-- **停止服务**：在运行 `npm start` 的终端按 `Ctrl+C`，入口会关闭本地代理及其 C++ 子进程。
-- **服务端存档**：默认位于项目内的 `data/local/guests.sqlite`，首次运行会创建。备份时先停止服务，再复制整个 `data/local/` 目录。游客身份还依赖浏览器本地数据，恢复数据库后应使用原浏览器配置及相同访问地址。
-- **WSL 文件位置**：例如 Linux 中的 `~/florrio-world/data/local/`；可在该目录执行 `explorer.exe .` 用 Windows 资源管理器打开。
-- **监听范围**：Node.js 入口默认绑定 `127.0.0.1`；通过 `--host` 或 `WORLD_PREVIEW_HOST` 可指定监听 IP。C++ 后端由入口代理，仍使用自动分配的回环端口。
-- **注册保护**：`/register` 的新账号注册须填写图形验证码，5 分钟有效，校验一次后失效。应用不设每 IP 注册冷却或验证码刷新限速；防刷由外层 Nginx 按真实客户端 IP 执行，见[注册限流配置](docs/accounts.md#nginx-注册防刷)。验证码按随机 ID 独立保存，不绑定 IP，多名用户经同一代理访问不会互相覆盖。登录、密码重置及游戏内游客/Passkey 流程不受注册验证码影响。验证码仅保存在进程内，重启后清空。
+- **Access URL**: Use `http://localhost:8490/` or `http://127.0.0.1:8490/` on your local machine. For other devices, use the configured listening IP address. Please access the game via the HTTP service; do not open `web/index.html` by double-clicking the file directly.
+- **Starting the Game**: Follow the prompts in the original client to proceed as a guest. If a "Passkey" prompt appears, you can select the native "Skip" option. For details on using Passkeys, see [Passkey Registration and Login](docs/protocol/passkeys.md); when accessing via the HTTP IP, please use the guest flow.
+- **Stopping the Service**: Press `Ctrl+C` in the terminal where `npm start` is running. The entry point will shut down the local proxy and its C++ child process.
+- **Server Save Data**: By default, this is stored in `data/local/guests.sqlite` within the project directory; the file is created upon the first run. To back up your data, stop the service first, then copy the entire `data/local/` directory. Since guest accounts also rely on local browser data, ensure you use the same browser configuration and access URL when restoring the database.
+- **WSL File Location**: For example, `~/florrio-world/data/local/` in a Linux environment. You can run `explorer.exe .` from within that directory to open it in Windows File Explorer.
+- **Listening Scope**: The Node.js entry point binds to `127.0.0.1` by default. You can specify a different listening IP using the `--host` flag or the `WORLD_PREVIEW_HOST` environment variable. The C++ backend is proxied by the entry point and continues to use an automatically assigned loopback port. - **Registration Protection**: New account registrations via `/register` require a CAPTCHA. The CAPTCHA is valid for 5 minutes and expires after a single verification. The application itself does not enforce a registration cooldown per IP or rate-limit CAPTCHA refreshes; anti-spam measures are handled at the Nginx layer based on the client's actual IP address—see [Registration Rate Limiting (Nginx)](docs/accounts.md#nginx-注册防刷). CAPTCHAs are stored independently using random IDs and are not bound to specific IP addresses, ensuring that multiple users accessing via the same proxy do not overwrite each other's CAPTCHA data. Login, password reset, and in-game guest/Passkey flows are unaffected by this registration CAPTCHA. CAPTCHAs are stored only in-memory and are cleared upon process restart.
 
-### 独立 Rift 模式
+### Standalone Rift Mode
 
-同一套构建可使用 `npm start -- --rift` 启动 Rift，不读写任何 SQLite 数据库，也不提供管理、注册或 Bug 页面。与主服同时运行时指定不同端口，例如 `npm start -- --rift --port 8492 --rift-main-url http://localhost:8490/`。一局结束后，死亡玩家须点 Continue 并由客户端确认回到主页；所有玩家均已退出游戏或断线，且奖励凭据已确认收到后进程关闭。部署、复活和奖励公钥配置见 [Rift 独立模式](docs/rift.md)。
+The same build can be launched in "Rift" mode using `npm start -- --rift`. In this mode, the application does not read from or write to any SQLite databases, nor does it provide administrative, registration, or bug-reporting pages. When running alongside the main server, a different port must be specified—for example: `npm start -- --rift --port 8492 --rift-main-url http://localhost:8490/`. Once a session concludes, defeated players must select "Continue" and have their client confirm a return to the main menu. The process will shut down only after all players have exited the game or disconnected, and all reward credentials have been confirmed as received. For configuration details regarding deployment, respawning, and reward public keys, see [Rift Standalone Mode](docs/rift.md).
 
-### 清理旧存档记录
+### Cleaning Up Legacy Save Data
 
-新版服务端首次打开旧存档时自动升级到 v31，删除 `pickup_outbox`、`pickup_operations`、`mob_defeat_events`、`economy_operations` 和 `npc_operation_results` 五张表及其全部历史记录。玩家的库存、经验、累计击杀、NPC 冷却和锻造归属继续持久保存。重启后玩家通过完整库存同步恢复物品，旧拾取动画不会补发。
+When an existing save file is opened for the first time in a newer version of the server, it is automatically upgraded to v31. This process deletes five specific database tables—`pickup_outbox`, `pickup_operations`, `mob_defeat_events`, `economy_operations`, and `npc_operation_results`—along with all their historical records. Player inventory, experience, cumulative kill counts, NPC cooldowns, and forging ownership remain persisted. Upon restart, players will recover their items through a full inventory synchronization; however, legacy "item pickup" animations will not be re-triggered.
 
-游戏进程在内存中管理这五类记录，每 10 秒尝试清理已完成且无需重试的记录。主连接与奖励线程共享同一份缓存。每份存档应只由一个游戏进程提供服务。
+The game process manages these five categories of records in-memory, attempting to purge completed records (that do not require retries) every 10 seconds. The main connection thread and the reward thread share the same cache. Each save file should be served by only one game process at any given time. Pages released by deleting tables can be reused by SQLite, meaning the file size may remain unchanged. After an upgrade, you can run `npm run db:cleanup` to preview—in read-only mode—the space occupied by free pages, rows with zero-balance inventory, and expired guild invitations. To shrink the file, stop all services using the save file, then run `npm run db:cleanup -- --apply`. For custom save files, you can append `--db /path/to/guests.sqlite` after the `--` separator. The script acquires an exclusive lock, creates a backup of the current save file in a `backups/` directory next to the database, and performs a `VACUUM` operation after cleanup. Compaction can also be performed even if only free pages are present.
 
-删表释放的页面可由 SQLite 复用，文件大小可能维持原值。升级后运行 `npm run db:cleanup` 可只读预览空闲页占用、零余额库存行和过期公会邀请。要收缩文件，先停止使用该存档的所有服务，再运行 `npm run db:cleanup -- --apply`。自定义存档可在 `--` 后追加 `--db /path/to/guests.sqlite`。脚本申请独占锁，在数据库旁的 `backups/` 中备份当前存档，清理后执行 `VACUUM`。只有空闲页时也可执行压缩。
+The offline tool also supports save files from versions v6 through v30. For these versions, the script performs additional cleanup: it removes delivered loot notifications, settled "old-world" loot and kill-deduplication records, session-based economic transactions (along with their corresponding NPC outcomes), and "Sacrifice" operations. Pending loot deliveries (and their associated ledgers) that are still required by older server versions, as well as operation keys in other formats, are preserved until the migration to v31.
 
-离线工具还支持 v6 至 v30 存档。对这些版本，脚本会额外清理已投递的拾取通知、已结算的旧世界拾取和击杀去重记录、会话经济操作及对应 NPC 结果、Sacrifice 操作。旧版服务端仍需的待投递拾取及其账本、其他格式的操作键会保留至 v31 迁移。
+Both the preview and the actual cleanup process will report any existing foreign key anomalies within the save file. Before committing changes, the script compares the anomalies present before and after the cleanup; if any new anomalies are detected, the entire operation is rolled back. If legacy anomalies persist after the cleanup, the script will list the affected tables and the number of affected entries—for example, "bug reward" vouchers linked to missing administrator profiles will be preserved, and a notification will be provided.
 
-预览和正式清理都会报告存档里已有的外键异常。脚本在提交前逐项对比清理前后的异常，发现新增异常就回滚。若清理后仍有历史异常，脚本会列出涉及的表和数量，例如管理员档案缺失的 Bug 奖励凭证会保留并提示。
+### Changing the Port
 
-### 修改端口
-
-在 Linux、macOS 或 WSL 的终端中：
+In a terminal on Linux, macOS, or WSL, run:
 
 ```sh
 WORLD_PREVIEW_PORT=8492 npm start
 ```
 
-随后访问 `http://localhost:8492/`。这是浏览器访问的入口端口；C++ 后端由入口自动分配本机端口，无需另行设置。
+Then, access `http://localhost:8492/`. This is the entry port for browser access; the C++ backend is automatically assigned a local port by the entry service, requiring no additional configuration.
 
-### 指定监听 IP，允许局域网访问
+### Specifying a Listen IP (Allowing LAN Access)
 
 ```sh
 npm start -- --host 0.0.0.0 --port 8490
 ```
 
-`0.0.0.0` 表示监听所有 IPv4 网卡。假设服务器的局域网 IP 为 `192.168.1.20`，其他设备访问 `http://192.168.1.20:8490/`。也可只监听该网卡：
+`0.0.0.0` instructs the application to listen on all available IPv4 network interfaces. Assuming the server's LAN IP is `192.168.1.20`, other devices can access it via `http://192.168.1.20:8490/`. You can also restrict the server to listen only on that specific network interface:
 
 ```sh
 npm start -- --host 192.168.1.20
-# 环境变量形式；命令行参数优先
+# Alternatively, using environment variables (command-line arguments take precedence)
 WORLD_PREVIEW_HOST=0.0.0.0 WORLD_PREVIEW_PORT=8490 npm start
 ```
 
-IPv6 示例为 `npm start -- --host ::1`，访问 `http://[::1]:8490/`；监听所有 IPv6 网卡可使用 `--host ::`。浏览器、服务发现和 WebSocket 使用相同的页面地址与端口，客户端无需另填服务器 IP。
+For IPv6, use `npm start -- --host ::1` and access it via `http://[::1]:8490/`; to listen on all IPv6 interfaces, use `--host ::`. The browser, service discovery, and WebSocket all utilize the same address and port, so clients do not need to manually enter the server's IP.
 
-如需直接运行 C++ 主机，其监听参数同样为 `build/world/native/world_host --host 127.0.0.1 --port 8491`。日常运行仍使用 `npm start`，由 Node 入口提供原版客户端资源。
+If you need to run the C++ host directly, the corresponding listening parameters are: `build/world/native/world_host --host 127.0.0.1 --port 8491`. For routine operation, continue using `npm start`, which leverages the Node.js entry point to provide the original client assets.
 
-### 修改等级上限与天赋点倍率
+### Modifying the Level Cap and Talent Point Multiplier
 
 ```sh
 npm start -- --level-cap 320 --tp-multiplier 2
 ```
 
-`--level-cap` 默认为 `200`，范围为 `1..320`；`--tp-multiplier` 默认为 `1`，接受正整数。
-可单独设置任一参数，直接运行 `world_host` 也支持这两个参数。启动日志和 `/world/health` 中的
-`levelCap`、`tpMultiplier` 是本次生效的值。切换配置后刷新客户端即可，无需修改 Wasm 原件。
-降低上限不会删减已存经验。天赋点计算与已有存档的处理见[等级与天赋点](docs/talents.md#等级与天赋点)。
+The default value for `--level-cap` is `200` (valid range: `1–320`), and the default for `--tp-multiplier` is `1` (must be a positive integer).
+These parameters can be set individually; they are also supported when running `world_host` directly. The values ​​currently in effect are displayed in the startup logs and under `levelCap` and `tpMultiplier` in the `/world/health` endpoint. After changing the configuration, simply refresh the client—no modifications to the original Wasm files are required.
+Lowering the level cap will not remove any existing experience points. For details on how talent points are calculated and how existing save data is handled, please refer to [Levels and Talent Points](docs/talents.md#等级与天赋点). ### Modifying Simulation and Publication Intervals
 
-### 修改模拟与发布间隔
-
-tick 和 publish 默认均为 30 ms，可在每次启动时独立指定：
+Both the `tick` and `publish` intervals default to 30 ms. You can specify custom values ​​for each at startup:
 
 ```sh
 npm start -- --tick-ms 30 --publish-ms 60
 ```
 
-`--tick-ms` 是模拟步长，`--publish-ms` 是向客户端发布世界状态的间隔，均为正整数毫秒。
-省略的参数沿用默认值，设置仅对本次运行生效。发布在模拟步结束时检查，实际频率不会高于 tick 频率。
-直接运行 C++ 主机时同样支持这两个参数；启动日志 `simulation.stepMs/publishMs` 记录实际生效值。
+`--tick-ms` defines the simulation step duration, while `--publish-ms` sets the interval for broadcasting the world state to clients; both must be positive integers (in milliseconds). Omitted parameters will revert to their default values, and these settings apply only to the current execution. Since publication checks occur at the end of a simulation step, the actual publication frequency cannot exceed the tick frequency. These parameters are also supported when running the C++ host directly. The startup logs—specifically `simulation.stepMs` and `publishMs`—will display the values ​​currently in effect.
 
-### 验证安装
+### Verifying the Installation
 
-可在另一个终端中，从项目根目录执行：
+From the project root directory, you can run the following commands in a separate terminal:
 
 ```sh
 npm run verify:reference
 curl --fail http://localhost:8490/world/health
 ```
 
-第二条命令要求服务正在运行；修改过端口时也要修改这里的地址。应返回服务端健康信息 JSON，其中：
+The second command requires the service to be running; if you have changed the port, ensure the address is updated accordingly. It should return a JSON object containing the server's health information:
 
-- `buildTime`：本次服务端构建的 UTC 时间（ISO 8601），同时提供 `buildType` 和 `compiler`。
-- `sourceSha256`：按仓库相对路径列出的逐文件 SHA256，覆盖 `server/` 的 C++ 源码与头文件、CMake 配置和依赖锁文件。构建时嵌入二进制，运行时不依赖源码目录；增量构建会刷新，源码和构建身份未变时保留原构建时间。设置 `SOURCE_DATE_EPOCH` 时按该时间生成，以支持可复现构建。
-- `environment`：当前运行系统、内核发行版本、内核版本详情和 CPU 架构。
-- `cpu`：CPU 型号、逻辑核心数和物理核心数；无法探测的型号为 `unknown`，核心数为 `null`。支持 macOS 和 Linux（含 WSL2）。
-- `worldThreads` 是地图模拟和玩家投影共用的并行线程上限，自动模式已解析为具体数值。`worldWorkerThreads` 是当前已创建的工作线程数，单图多人投影也可使用多个工作线程。
-- `cpu.usagePercent`：运行主机的整体 CPU 利用率（`0`–`100`）；`cpu.cores` 按逻辑核心列出 `id` 和 `usagePercent`，不是仅统计本服务进程。每秒读取系统计数器，以相邻两次采样间的忙碌时间比例计算；Linux 的 idle 和 iowait 均视为空闲。`sampleWindowMs` 是实际采样窗口，`sampleAgeMs` 是样本距当前的时间。首个采样窗口尚未完成或数据不可用时，利用率为 `null`；接口读取最近样本，不等待采样。
+- `buildTime`: The UTC timestamp (ISO 8601) of the server build, along with the `buildType` and `compiler` used.
+- `sourceSha256`: A list of SHA256 hashes for individual files (relative to the repository root), covering C++ source and header files within the `server/` directory, as well as CMake configurations and dependency lock files. These hashes are embedded into the binary during the build process; the runtime does not depend on the source directory. Incremental builds will refresh these values, while the original `buildTime` is preserved if both the source code and build identity remain unchanged. If `SOURCE_DATE_EPOCH` is set, the build will use that timestamp to support reproducible builds.
+- `environment`: Details regarding the current operating system, kernel release, kernel version, and CPU architecture.
+- `cpu`: Information on the CPU model, as well as the number of logical and physical cores. If a model cannot be detected, it is reported as `unknown`; if the core count cannot be determined, it is reported as `null`. This is supported on macOS and Linux (including WSL2).
+- `worldThreads`: The upper limit for parallel threads used for both world simulation and player projection; in automatic mode, this value is resolved to a specific integer. `worldWorkerThreads` represents the number of worker threads currently created; multiple worker threads may also be utilized for scenarios involving multi-user projection within a single world.
+- `cpu.usagePercent`: The overall CPU utilization of the host machine (`0`–`100`). `cpu.cores` lists the `id` and `usagePercent` for each logical core—this metric covers the entire host, not just the current service process. System counters are read every second, and utilization is calculated based on the ratio of "busy" time between two consecutive samples; on Linux, both `idle` and `iowait` states are considered "idle." `sampleWindowMs` indicates the actual duration of the sampling window, while `sampleAgeMs` represents the time elapsed since the sample was taken. If the first sampling window has not yet completed or data is unavailable, the utilization value will be `null`. The API returns the most recent sample without waiting for a new one to be collected.
 
-管理员可在 `/admin` 的「性能」页查看线程、CPU 和执行耗时，页面可见时每 2 秒刷新。
-数据接口为 `GET /world/admin/performance`，沿用管理页的 Bearer 身份验证，仅管理员可读。
-线程和 CPU 字段与健康接口口径相同。
+Administrators can view thread, CPU, and execution time metrics on the "Performance" page under `/admin`. This page refreshes every 2 seconds while visible.
+The data API endpoint is `GET /world/admin/performance`, which requires the same Bearer authentication used for the admin interface and is accessible only to administrators.
+The definitions for thread and CPU fields are consistent with those used in the health check API.
 
-`tick` 统计所有已加载世界的一次模拟步骤（包含并行工作线程的等待），
-`publish` 统计一次发布中所有连接的状态投影和发送入队，不包含异步网络写入等待。
-两者独立记录单调时钟耗时，`budgetMs` 分别使用实际生效的 `--tick-ms` 和 `--publish-ms`。
-最近 60 秒内各保留最多 65,536 个样本；`p50Ms`、`p95Ms`、`p99Ms` 使用 nearest-rank 分位数，
-`overBudgetPercent` 是耗时严格大于预算的样本占比（`0`–`100`），另有 `samples` 和 `overBudgetSamples`。
-没有样本时分位数和超预算比例均为 `null`，不显示为零。
-
-需要进一步验证时：
+`tick` tracks the duration of a single simulation step across all loaded worlds (including time spent waiting for parallel worker threads).
+`publish` tracks the duration of a single "publish" cycle, covering state projection for all connected clients and the enqueuing of data for transmission (excluding time spent waiting for asynchronous network I/O).
+Both metrics are recorded independently using a monotonic clock. The `budgetMs` value corresponds to the effective `--tick-ms` or `--publish-ms` configuration, respectively.
+Up to 65,536 samples are retained for each metric over the last 60 seconds. Percentiles (`p50Ms`, `p95Ms`, `p99Ms`) are calculated using the "nearest-rank" method.
+`overBudgetPercent` represents the percentage of samples where the execution time strictly exceeded the budget (`0`–`100`); the API also provides the total count of samples (`samples`) and the count of samples that exceeded the budget (`overBudgetSamples`).
+If no samples are available, the percentile and "over-budget" percentage values ​​will be `null` (rather than displayed as zero). For further verification:
 
 ```sh
 npm run test:unit
 npm run test:wire
 ```
 
-浏览器自动验收 `npm run test:browser` 另外需要安装 Chrome，可通过 `WORLD_BROWSER` 指定可执行文件路径。普通启动不需要先运行浏览器自动验收，也无需额外执行 Playwright 浏览器下载。
+For automated browser-based acceptance testing (`npm run test:browser`), you must have Chrome installed; you can specify the path to the executable using the `WORLD_BROWSER` environment variable. Standard startup does not require running these automated browser tests, nor is it necessary to download the Playwright browser binaries.
 
-## 常见问题
+## FAQ
 
-| 现象 | 处理方式 |
+| Issue | Solution |
 | --- | --- |
-| `node` / `npm` / `cmake` 找不到，或 Node.js 低于 22 | 按当前系统的步骤安装并加载 PATH；WSL 内使用 Linux 工具，macOS 加载 `node@22` 的 PATH。 |
-| CMake 找不到 SQLite3 或 OpenSSL | Ubuntu 安装 `libsqlite3-dev` 和 `libssl-dev`，仅有命令行程序不够；macOS 重跑带 `OPENSSL_ROOT_DIR` 和 `CMAKE_PREFIX_PATH` 的配置命令。 |
-| Boost 下载超时或失败 | 确认能访问 `archives.boost.io` 并重试构建；也可使用下方的离线压缩包方式。 |
-| `world_host` 无法启动、提示 `ENOENT` | 确认从项目根目录运行且已成功编译，检查 `build/world/native/world_host` 是否存在；Windows 用户按 WSL 路线执行。 |
-| `EADDRINUSE` | 入口端口已被占用，停止占用程序，或用 `WORLD_PREVIEW_PORT=8492 npm start` 切换端口。 |
-| 页面一直 Loading | 确认终端中服务仍在运行，使用当前启动入口提供的客户端；检查 `verify:reference` 结果及浏览器控制台错误。 |
-| 原版资源校验失败或缺失 | 恢复同一提交中的 `reference/` 文件，重新运行 `npm run verify:reference`；不能用其他版本的 JS / WASM 替换快照。 |
-| 编译进程因内存不足退出 | 使用 `cmake --build build/world/native --parallel 1` 降低并发。 |
-| WSL 中健康检查成功，但 Windows 浏览器打不开 | 先排除 Windows 上的同端口冲突、代理和 WSL localhost 转发配置问题，参考上面的 WSL 网络文档。 |
+| `node`, `npm`, or `cmake` not found, or Node.js version is below 22 | Install the required tools for your system and add them to your PATH. For WSL, use the Linux-native versions; for macOS, ensure the PATH includes `node@22`. |
+| CMake cannot find SQLite3 or OpenSSL | On Ubuntu, install `libsqlite3-dev` and `libssl-dev` (command-line tools alone are insufficient). On macOS, re-run the configuration command, specifying `OPENSSL_ROOT_DIR` and `CMAKE_PREFIX_PATH`. |
+| Boost download times out or fails | Verify that you can access `archives.boost.io` and retry the build; alternatively, use the offline archive method provided below. |
+| `world_host` fails to start with an `ENOENT` error | Ensure you are running the command from the project root and that the build was successful; check if `build/world/native/world_host` exists. Windows users should follow the WSL setup instructions. |
+| `EADDRINUSE` | The port is already in use. Stop the process occupying the port, or switch to a different port using `WORLD_PREVIEW_PORT=8492 npm start`. |
+| Page remains stuck on "Loading" | Confirm that the service is still running in your terminal and that you are using the client associated with the current startup entry point. Check the output of `verify:reference` and any errors in your browser's console. |
+| Original asset verification fails or files are missing | Restore the `reference/` files from the same commit and re-run `npm run verify:reference`. Do not replace the snapshots with JS/WASM files from a different version. |
+| Build process terminates due to insufficient memory | Reduce concurrency by running `cmake --build build/world/native --parallel 1`. |
+| Health check passes in WSL, but the page won't open in a Windows browser | Check for port conflicts on Windows, proxy settings, or issues with WSL localhost forwarding; refer to the WSL networking documentation provided above. |
 
-### 使用预先下载的 Boost 压缩包
+### Using a Pre-downloaded Boost Archive
 
-在能联网的机器上，从项目锁文件 `cmake/dependencies.lock.json` 记录的官方地址下载 **`boost_1_86_0.tar.bz2`**，保持压缩包原样，将其复制到目标机器。配置时指定绝对路径，例如：
+On a machine with internet access, download **`boost_1_86_0.tar.bz2`** from the official URL specified in the project's lock file (`cmake/dependencies.lock.json`). Keep the archive in its original format and copy it to the target machine. During configuration, provide the absolute path to the file, for example:
 
 ```sh
 cmake -S . -B build/world/native -DCMAKE_BUILD_TYPE=Release \
-  -DWORLD_BOOST_ARCHIVE=/absolute/path/to/boost_1_86_0.tar.bz2
+-DWORLD_BOOST_ARCHIVE=/absolute/path/to/boost_1_86_0.tar.bz2
 cmake --build build/world/native --parallel 4
 npm start
 ```
 
-将 `/absolute/path/to/boost_1_86_0.tar.bz2` 替换为实际文件路径；包含空格时给整个路径加双引号。macOS 首次配置时还需加上前文的 OpenSSL / SQLite 参数。CMake 会按锁文件验证 SHA-256；此方式仅替代 Boost 下载，其他依赖仍需事先安装。
+Replace `/absolute/path/to/boost_1_86_0.tar.bz2` with the actual file path; if the path contains spaces, enclose it in double quotes. For the initial configuration on macOS, you must also include the OpenSSL/SQLite parameters mentioned earlier. CMake will verify the SHA-256 checksum against the lock file; this method only replaces the Boost download step—all other dependencies must still be installed beforehand.
