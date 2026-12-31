@@ -2567,6 +2567,7 @@ function renderPerformance(data) {
   };
   addPhase('数据库回调', '模拟期间累计', data.databaseCallbacks);
   addPhase('发布准备', '转图、锻造、档案与输入', data.publishControl);
+  addPhase('档案批量读取', '发布前 WAL 读取', data.publishProfileRead);
   addPhase(
     '发布冻结',
     data.pipeline?.snapshotOwnedBytesEstimate
@@ -2580,14 +2581,107 @@ function renderPerformance(data) {
   );
   addPhase('模拟回调等待', '含上一轮发布占用', data.simulationCallbackWait);
   addPhase('冻结数据回收', '本轮发布结束', data.snapshotRelease);
-  addPhase('请求边界等待', '等待模拟结束后应用', data.boundaryRequestWait);
+  addPhase('请求边界等待', `峰值队列 ${data.pipeline?.boundaryQueuePeak ?? 0}`, data.boundaryRequestWait);
+  addPhase('边界队列执行', '帧边界应用收包与HTTP', data.boundaryDrain);
   addPhase('世界投影', '发布墙钟耗时', data.worldProjection);
+  addPhase('社会/公会收尾', '公会标签与频道投影', data.socialFinish);
+  addPhase('会话投递', '写入发送队列', data.delivery);
   addPhase('视野查询', '每次发布累计', data.aoi);
   addPhase('快照编码', '每次发布累计', data.snapshotEncoding);
   for (const [map, summary] of Object.entries(data.maps ?? {})) {
     addPhase(map, '地图模拟，含等待', summary);
   }
   $('performance-phases').replaceChildren(...rows);
+
+  const moundEl = $('performance-mound-count');
+  if (moundEl) {
+    moundEl.textContent = `活跃蚁丘实例：${data.pipeline?.activeMounds ?? 0}`;
+  }
+  const mapDiagBody = $('performance-map-breakdown');
+  const mapDiagEmpty = $('performance-map-breakdown-empty');
+  if (mapDiagBody) {
+    const diags = [...(data.mapDiagnostics ?? [])].sort((a, b) => (b.totalMs ?? 0) - (a.totalMs ?? 0));
+    const frag = document.createDocumentFragment();
+    for (const d of diags) {
+      const tr = document.createElement('tr');
+      const phases = [
+        d.inputsMs, d.petalsMs, d.mobsMs, d.projectilesMs, d.contactsMs, d.dropsMs, d.spawningMs,
+      ];
+      const hot = Math.max(...phases.filter(Number.isFinite), 0);
+      const cells = [
+        { text: d.map, num: false },
+        { text: (d.players ?? 0).toLocaleString('zh-CN'), num: true },
+        { text: (d.wildMobs ?? 0).toLocaleString('zh-CN'), num: true },
+        { text: (d.drops ?? 0).toLocaleString('zh-CN'), num: true },
+        { text: (d.entities ?? 0).toLocaleString('zh-CN'), num: true },
+        ...phases.map((v) => ({ text: metric(v, '', 2), num: true, hot: hot >= 2 && v === hot })),
+        { text: metric(d.totalMs, ' ms', 2), num: true, hot: (d.totalMs ?? 0) > (data.tick?.budgetMs ?? 55) },
+      ];
+      for (const c of cells) {
+        const td = document.createElement(c.num ? 'td' : 'th');
+        if (c.num) td.className = 'number' + (c.hot ? ' over-budget' : '');
+        td.textContent = c.text;
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    mapDiagBody.replaceChildren(frag);
+    if (mapDiagEmpty) mapDiagEmpty.hidden = diags.length > 0;
+  }
+
+  const spikesBody = $('performance-spikes');
+  const spikesEmpty = $('performance-spikes-empty');
+  const spikesSummary = $('performance-spikes-summary');
+  if (spikesBody) {
+    const spikes = data.recentSpikes ?? [];
+    if (spikesSummary) {
+      spikesSummary.textContent = spikes.length ? `共捕获 ${spikes.length} 条尖峰` : '无超预算尖峰';
+    }
+    const triggerLabels = {
+      cycle: '整轮超预算',
+      tick: 'Tick 超预算',
+      boundary_wait: '边界等待超预算',
+      boundary_drain: '边界执行慢',
+    };
+    const phaseLabels = {
+      inputs: '输入/状态',
+      petals: '花瓣',
+      mobs: '怪物AI',
+      projectiles: '弹幕',
+      contacts: '碰撞/伤害',
+      drops: '掉落结算',
+      spawning: '刷怪',
+    };
+    const frag = document.createDocumentFragment();
+    for (const s of spikes) {
+      const tr = document.createElement('tr');
+      const timeText = typeof s.iso === 'string' && s.iso.length >= 19 ? s.iso.slice(11, 23) : '—';
+      const bottleneck = s.slowestMap
+        ? `${s.slowestMap} (${metric(s.slowestMapMs, 'ms', 1)}) · ${phaseLabels[s.slowestMapPhase] || s.slowestMapPhase} ${metric(s.slowestMapPhaseMs, 'ms', 1)}`
+        : '—';
+      const loadText = `${s.onlinePlayers ?? 0}人 / ${s.totalMobs ?? 0}怪 / ${s.totalDrops ?? 0}掉 / ${s.activeMounds ?? 0}丘`;
+      const cells = [
+        { text: timeText, num: false },
+        { text: triggerLabels[s.trigger] || s.trigger, num: false, hot: true },
+        { text: metric(s.cycleMs, ' ms', 1), num: true, hot: (s.cycleMs ?? 0) > (data.cycle?.budgetMs ?? 55) },
+        { text: metric(s.tickMs, ' ms', 1), num: true, hot: (s.tickMs ?? 0) > (data.tick?.budgetMs ?? 55) },
+        { text: metric(s.publishMs, ' ms', 1), num: true },
+        { text: `${metric(s.maxBoundaryWaitMs, 'ms', 1)} / ${metric(s.boundaryDrainMs, 'ms', 1)} (${s.boundaryActions ?? 0})`, num: true },
+        { text: metric(s.databaseMs, ' ms', 1), num: true },
+        { text: bottleneck, num: false },
+        { text: loadText, num: true },
+      ];
+      for (const c of cells) {
+        const td = document.createElement('td');
+        td.className = (c.num ? 'number' : '') + (c.hot ? ' over-budget' : '');
+        td.textContent = c.text;
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    spikesBody.replaceChildren(frag);
+    if (spikesEmpty) spikesEmpty.hidden = spikes.length > 0;
+  }
   const interval = data.tickInterval?.meanMs;
   $('performance-tick-rate').textContent = metric(interval > 0 ? 1000 / interval : null, ' Hz', 2);
   $('performance-tick-interval').textContent = metric(data.tickInterval?.p99Ms, ' ms', 3);

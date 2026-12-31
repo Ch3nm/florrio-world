@@ -130,6 +130,32 @@
     }
   }
 
+  // Build 52618cae: f2162 decides whether the native Guild Leave button (and its
+  // native confirmation modal's Leave button) is enabled. Officers are projected
+  // as leader so the native Kick UI appears, so OR f2162's leader member-count
+  // check with bridge selector 0x70000030 (true only for non-leader officers).
+  function applyOfficerGuildLeave(bodies, imported, dispatcher) {
+    const body = bodies[2162 - imported];
+    if (!body) fail('missing guild leave predicate f2162');
+    const ops = code(body).instructions;
+    const targets = ops.filter((op, i) =>
+      op.op === 0x49 &&
+      ops[i - 1]?.op === 0x41 && ops[i - 1].args[0] === 2 &&
+      ops[i - 2]?.op === 0x28 &&
+      ops[i - 3]?.op === 0x41 && ops[i - 3].args[0] === 6223616);
+    if (targets.length !== 1) fail('unrecognized guild leave predicate in f2162');
+    const { at, end } = targets[0];
+    const patch = concat(
+      [0x49],
+      [0x41, ...leb(0x70000030, true)],
+      [0x41, 0],
+      [0x41, 0],
+      [0x10, ...leb(dispatcher)],
+      [0x72],
+    );
+    bodies[2162 - imported] = concat(body.subarray(0, at), patch, body.subarray(end));
+  }
+
   function instrument(bytes, policy) {
     const cursor = { at: 8 }, sections = new Map();
     if (bytes.length < 8 || new DataView(bytes.buffer, bytes.byteOffset, 8).getUint32(0, true) !== 0x6d736100)
@@ -161,6 +187,7 @@
     };
     const dispatcher = imports.findIndex((entry) => entry.module === 'a' && entry.field === 'a');
     if (dispatcher < 0 || imports[dispatcher].type !== type([0x7f, 0x7f, 0x7f], [0x7f])) fail('missing native dispatch bridge');
+    applyOfficerGuildLeave(bodies, imports.length, dispatcher);
     const call = (index) => [0x10, ...leb(index)];
     const constant = (value) => [0x41, ...leb(value, true)];
     const get = (n) => [0x20, ...leb(n)];
@@ -520,6 +547,10 @@
         analysis = instrument(wasm, policy);
         const original = imports.a.a;
         const wrapped = { ...imports, a: { ...imports.a, a: (selector, a, b) => {
+          if (selector === 0x70000030) {
+            window.__worldRefreshGuildState?.();
+            return window.__worldGuildOfficerCanLeave ? 1 : 0;
+          }
           if (selector >= 0x70000000 && selector <= 0x7000002f) return callback(selector, a, b) ?? original(selector, a, b);
           return original(selector, a, b);
         } } };
